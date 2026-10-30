@@ -12,12 +12,17 @@ from arclet.letoderea.context import Contexts
 
 from plugins.llm_chat.models import ChatScope, ScopePersonaSelection
 from plugins.llm_chat.companion import store, dialogue_store
+from utils.companion_core.speech import SpeechScore, SpeechGateResult
 from utils.companion_core.dialogue import DialogueDecision, ambient_deadline, decision_deadlines
 from plugins.llm_chat.companion.persistence import transaction
 from plugins.llm_chat.companion.dialogue_models import CompanionDialogue
 from plugins.llm_chat.companion.dialogue_manager import DialogueManager, DialogueOutcome
 
 pytest_plugins = ["companion_helpers"]
+
+
+async def allow_speech(_scope, _mode, _inputs):
+    return SpeechGateResult("scored", SpeechScore(4, 1), 75)
 
 
 async def enable(database, *, channel="companion-group"):
@@ -51,7 +56,9 @@ async def test_normal_resolution_is_read_only_and_never_runs(companion_db, nativ
         calls.append(batch)
         return DialogueOutcome()
 
-    manager = DialogueManager(config(), runner, session_factory=companion_db.factory, clock=Clock())
+    manager = DialogueManager(
+        config(), runner, session_factory=companion_db.factory, clock=Clock(), speech_gate=allow_speech
+    )
     try:
         assert not await manager.admit(native_transport.session(), Contexts(), directed=True)
         assert await native_rows(companion_db, ChatScope) == []
@@ -73,14 +80,18 @@ async def test_ambient_two_second_quiet_batch_keeps_real_member_sessions(compani
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     alice = native_transport.session(user="platform-alice", message="alice-ambient")
     bob = native_transport.session(user="platform-bob", message="bob-ambient")
-    alice_ctx, bob_ctx = Contexts(), Contexts()
+    alice_ctx, bob_ctx = Contexts({"$event": alice.event}), Contexts({"$event": bob.event})
     try:
         assert await manager.admit(alice, alice_ctx, directed=False)
         clock.advance(seconds=1)
         assert await manager.admit(bob, bob_ctx, directed=False)
+        alice_ctx.clear()
+        bob_ctx.clear()
         clock.advance(seconds=1)
         await checkpoint(manager)
         assert calls == []
@@ -89,7 +100,7 @@ async def test_ambient_two_second_quiet_batch_keeps_real_member_sessions(compani
         await until(lambda: len(calls) == 1 and not manager.active(native_scope.id))
         batch = calls[0]
         assert [item.session for item in batch.inputs] == [alice, bob]
-        assert [item.ctx for item in batch.inputs] == [alice_ctx, bob_ctx]
+        assert [item.ctx["$event"] for item in batch.inputs] == [alice.event, bob.event]
         assert [item.session.user.id for item in batch.inputs] == ["platform-alice", "platform-bob"]
         assert batch.scope.id == native_scope.id
         assert batch.mode.mode == "companion"
@@ -107,7 +118,9 @@ async def test_continuous_ambient_burst_cannot_move_past_five_second_cap(compani
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         for second in range(5):
             if second:
@@ -161,6 +174,7 @@ async def test_live_push_direct_priority_and_bounded_overflow_never_duplicate(co
         max_pending_inputs=2,
         max_batch_inputs=1,
         max_live_inputs=1,
+        speech_gate=allow_speech,
     )
     overflow = None
     try:
@@ -168,6 +182,9 @@ async def test_live_push_direct_priority_and_bounded_overflow_never_duplicate(co
         await asyncio.wait_for(entered.wait(), 5)
         bob = native_transport.session(user="platform-bob", message="live")
         await manager.admit(bob, Contexts(), directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
+        await until(lambda: len(accepted) == 1)
         assert [item.session for item in accepted] == [bob]
         await manager.admit(native_transport.session(message="queued-ambient"), Contexts(), directed=False)
         await manager.admit(native_transport.session(message="queued-direct"), Contexts(), directed=True)
@@ -207,7 +224,9 @@ async def test_observe_is_unread_gate_not_an_idle_model_poll(companion_db, nativ
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("observe", 30))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(message="first"), Contexts(), directed=True)
         await until(lambda: len(calls) == 1 and not manager.active(native_scope.id))
@@ -241,7 +260,9 @@ async def test_direct_input_wakes_observation_or_wait_early(companion_db, native
         calls.append(batch)
         return DialogueOutcome(DialogueDecision(action, 60) if len(calls) == 1 else DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(message="initial"), Contexts(), directed=True)
         await until(lambda: len(calls) == 1 and not manager.active(native_scope.id))
@@ -266,7 +287,9 @@ async def test_explicit_wait_restores_once_without_replaying_old_user_input(comp
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("wait", 60), confirmed_deliveries=1)
 
-    first = DialogueManager(config(), first_runner, clock=clock, session_factory=companion_db.factory)
+    first = DialogueManager(
+        config(), first_runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     await first.admit(anchor, Contexts(), directed=True)
     await until(lambda: len(calls) == 1 and not first.active(native_scope.id))
     await first.aclose()
@@ -287,6 +310,7 @@ async def test_explicit_wait_restores_once_without_replaying_old_user_input(comp
         clock=clock,
         session_factory=companion_db.factory,
         restore_session=restore,
+        speech_gate=allow_speech,
     )
     try:
         await resumed.start()
@@ -320,7 +344,9 @@ async def test_begun_and_unknown_work_have_no_automatic_replay(companion_db, nat
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("wait", 1), status="unknown")
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.start()
         clock.advance(hours=1)
@@ -352,7 +378,9 @@ async def test_mode_and_persona_changes_fence_old_batches_and_restored_waits(com
         await release.wait()
         return DialogueOutcome(DialogueDecision("wait", 30))
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(), Contexts(), directed=True)
         await asyncio.wait_for(entered.wait(), 5)
@@ -376,7 +404,9 @@ async def test_mode_and_persona_changes_fence_old_batches_and_restored_waits(com
         resumed_calls.append(batch)
         return DialogueOutcome()
 
-    resumed = DialogueManager(config(), resumed_runner, clock=Clock(), session_factory=companion_db.factory)
+    resumed = DialogueManager(
+        config(), resumed_runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await resumed.start()
         await checkpoint(resumed)
@@ -403,7 +433,9 @@ async def test_channels_and_private_peers_have_independent_owners(companion_db, 
         await release.wait()
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(), Contexts(), directed=True)
         await manager.admit(
@@ -441,7 +473,9 @@ async def test_opportunity_uses_same_owner_and_queues_live_input_without_replayi
             await release.wait()
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         assert await manager.offer_opportunity(
             native_scope.id,
@@ -477,7 +511,9 @@ async def test_shutdown_fences_inherited_callbacks_and_does_not_restore_begun_wo
         await asyncio.Event().wait()
         return DialogueOutcome()
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     await manager.admit(native_transport.session(), Contexts(), directed=True)
     await asyncio.wait_for(entered.wait(), 5)
     await manager.aclose()
@@ -516,7 +552,9 @@ async def test_restoration_invalidates_persisted_alarm_without_explicit_cancel(
     async def runner(batch):
         return DialogueOutcome(DialogueDecision("wait", 60))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     await manager.admit(native_transport.session(), Contexts(), directed=True)
     await until(lambda: not manager.active(native_scope.id))
     await manager.aclose()
@@ -538,6 +576,7 @@ async def test_restoration_invalidates_persisted_alarm_without_explicit_cancel(
         clock=clock,
         session_factory=companion_db.factory,
         restore_session=restore,
+        speech_gate=allow_speech,
     )
     try:
         await resumed.start()
@@ -559,7 +598,9 @@ async def test_offline_wait_keeps_one_intent_until_transport_is_available(compan
     async def initial_runner(batch):
         return DialogueOutcome(DialogueDecision("wait", 1))
 
-    first = DialogueManager(config(), initial_runner, clock=clock, session_factory=companion_db.factory)
+    first = DialogueManager(
+        config(), initial_runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     await first.admit(native_transport.session(), Contexts(), directed=True)
     await until(lambda: not first.active(native_scope.id))
     await first.aclose()
@@ -581,6 +622,7 @@ async def test_offline_wait_keeps_one_intent_until_transport_is_available(compan
         clock=clock,
         session_factory=companion_db.factory,
         restore_session=restore,
+        speech_gate=allow_speech,
     )
     try:
         await resumed.start()
@@ -619,6 +661,7 @@ async def test_full_ambient_backlog_keeps_a_reserved_direct_priority_slot(compan
         session_factory=companion_db.factory,
         max_pending_inputs=1,
         max_batch_inputs=1,
+        speech_gate=allow_speech,
     )
     try:
         await manager.admit(native_transport.session(message="root"), Contexts(), directed=True)
@@ -670,7 +713,9 @@ async def test_wait_and_new_opportunity_refresh_context_after_real_chat(companio
             return DialogueOutcome(DialogueDecision("wait", 1))
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(message="live-root"), Contexts(), directed=True)
         await until(lambda: len(calls) == 1 and not manager.active(native_scope.id))
@@ -717,6 +762,7 @@ async def test_retained_session_cannot_consume_offline_no_input_intent(
         clock=clock,
         session_factory=companion_db.factory,
         restore_session=restore,
+        speech_gate=allow_speech,
     )
     try:
         await manager.admit(native_transport.session(message="retained-root"), Contexts(), directed=True)
@@ -772,6 +818,7 @@ async def test_fitting_live_direct_input_bypasses_oversized_ambient_head(compani
         clock=clock,
         session_factory=companion_db.factory,
         max_batch_chars=8,
+        speech_gate=allow_speech,
     )
     try:
         await manager.admit(native_transport.session(message="root", content="root"), Contexts(), directed=True)
@@ -795,37 +842,51 @@ async def test_fitting_live_direct_input_bypasses_oversized_ambient_head(compani
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("close", [False, True])
-async def test_cancellation_before_execute_first_step_settles_claim(companion_db, native_transport, close):
+async def test_cancellation_before_execute_first_step_settles_claim(companion_db, native_transport, monkeypatch, close):
     native_scope = await enable(companion_db)
     calls = []
+    claimed, release = asyncio.Event(), asyncio.Event()
+    original_begin = dialogue_store.begin
+
+    async def held_begin(*args, **kwargs):
+        token = await original_begin(*args, **kwargs)
+        claimed.set()
+        await release.wait()
+        return token
+
+    monkeypatch.setattr(dialogue_store, "begin", held_begin)
 
     async def runner(batch):
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("wait", 1))
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
+    stopping = None
     try:
-        await manager.admit(native_transport.session(message="not-started"), Contexts(), directed=False)
-        owner = manager._owners[native_scope.id]
-        # The ambient clock is not due, so only this explicit launch can claim it.
-        # _launch returns before the newly created execution task's first step.
-        await manager._launch(owner)
-        task = owner.task
-        assert task is not None
-        assert not task.done()
-        assert not owner.executing
-        if close:
-            await manager.aclose()
-        else:
-            await manager.cancel_scope(native_scope.id)
-            await asyncio.wait_for(task, 5)
+        await manager.admit(native_transport.session(message="not-started"), Contexts(), directed=True)
+        await asyncio.wait_for(claimed.wait(), 5)
+        row = (await native_rows(companion_db, CompanionDialogue))[0]
+        assert row.status == "running"
+        assert row.run_token is not None
+        # Cancellation lands after the native claim commits but before a runner
+        # exists; the launch must still settle the claim without starting work.
+        stopping = asyncio.create_task(manager.aclose() if close else manager.cancel_scope(native_scope.id))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(stopping, 5)
+        await asyncio.wait_for(manager.drain(), 5)
         row = (await native_rows(companion_db, CompanionDialogue))[0]
         assert calls == []
         assert row.status == "cancelled"
         assert row.run_token is None
         assert row.wake_at is None
     finally:
+        release.set()
         await manager.aclose()
+        if stopping is not None:
+            await asyncio.gather(stopping, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -850,7 +911,9 @@ async def test_cancel_during_sqlite_locked_finish_drains_owned_settlement(
         await release.wait()
         return DialogueOutcome(DialogueDecision("wait", 1), confirmed_deliveries=len(receipts))
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(), Contexts(), directed=True)
         await asyncio.wait_for(entered.wait(), 5)
@@ -899,7 +962,9 @@ async def test_cancel_after_finish_commit_terminalizes_only_its_own_alarm(
     async def runner(batch):
         return DialogueOutcome(DialogueDecision("wait", 1), confirmed_deliveries=1)
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(), Contexts(), directed=True)
         await asyncio.wait_for(committed.wait(), 5)
@@ -953,7 +1018,9 @@ async def test_owner_creation_and_replacement_revalidate_mode_after_concurrent_s
         calls.append(batch)
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     first = second = None
     try:
         await manager.start()
@@ -1032,6 +1099,7 @@ async def test_deferred_initial_and_live_inputs_requeue_once_after_settlement(co
         session_factory=companion_db.factory,
         max_pending_inputs=2,
         max_live_inputs=1,
+        speech_gate=allow_speech,
     )
     try:
         await manager.admit(root, contexts[0], directed=False)
@@ -1081,7 +1149,9 @@ async def test_cancel_discards_deferred_unapplied_input_without_readmitting(comp
         deferred.set()
         await asyncio.Event().wait()
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(native_transport.session(message="root"), Contexts(), directed=True)
         await asyncio.wait_for(entered.wait(), 5)
@@ -1177,7 +1247,9 @@ async def test_idle_or_absent_owner_cancel_cannot_clear_new_running_claim(
         await run_release.wait()
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     cancelling = None
     try:
         await manager.start()

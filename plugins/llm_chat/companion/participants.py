@@ -201,6 +201,11 @@ class CompanionParticipantRegistry:
         return result
 
     def attribute_message(self, session: object, message: ChatMessage) -> ChatMessage:
+        from ..steering import current_steering
+        from .dialogue_steering import DialogueSteeringState
+
+        steering = current_steering()
+        group_context = steering.speech_context(session) if isinstance(steering, DialogueSteeringState) else {}
         author = self.host_author(session)
         # Drop any author/profile claim in serialized user data, then overwrite
         # it from the exact registered event. No field here grants tool access.
@@ -213,6 +218,7 @@ class CompanionParticipantRegistry:
                 "participant_ref": author["participant_ref"],
                 "reply_to_ref": self._inputs[id(session.event)].reply_to_ref,
                 "companion_participant_context": self.participant_context(session),
+                **group_context,
             },
         )
 

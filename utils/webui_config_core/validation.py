@@ -14,6 +14,7 @@ from .templates import TEMPLATE, environment_reference, expand_environment_templ
 _SENSITIVE_FIELDS = frozenset(
     {
         "api_key",
+        "companion_decision_api_key",
         "token",
         "password",
         "access_token",
@@ -129,6 +130,19 @@ def _validate_companion_limits(plugin: Mapping[str, object], path: str) -> None:
             normalize_limits({field.name: value})
         except CompanionPolicyError as exc:
             raise ConfigValidationError(str(exc), path=f"{path}.{key}") from None
+
+    from utils.companion_core.speech import (
+        DEFAULT_DECISION_TIMEOUT,
+        DEFAULT_SPEAKING_THRESHOLD,
+        validate_speech_settings,
+    )
+
+    threshold = plugin.get("companion_speaking_threshold", DEFAULT_SPEAKING_THRESHOLD)
+    timeout = plugin.get("companion_decision_timeout", DEFAULT_DECISION_TIMEOUT)
+    try:
+        validate_speech_settings(threshold, timeout)
+    except ValueError as exc:
+        raise ConfigValidationError(str(exc), path=path) from None
 
 
 def _validate_values(value: object, env: Mapping[str, str], path: str, active: set[int]) -> None:

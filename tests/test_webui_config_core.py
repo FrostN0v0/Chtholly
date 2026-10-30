@@ -195,3 +195,25 @@ def test_companion_limits_accept_yaml_numeric_wrappers_without_boolean_coercion(
     candidate["plugins"]["llm_chat"]["companion_daily_contacts"] = True
     with pytest.raises(ConfigValidationError):
         prepare_config(candidate, {}, {})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("companion_speaking_threshold", True),
+        ("companion_speaking_threshold", -1),
+        ("companion_speaking_threshold", 101),
+        ("companion_speaking_threshold", "75"),
+        ("companion_decision_timeout", False),
+        ("companion_decision_timeout", 0),
+        ("companion_decision_timeout", 31),
+        ("companion_decision_timeout", float("inf")),
+    ],
+)
+def test_invalid_speech_gate_settings_never_reach_persistence(field, value):
+    source = source_config()
+    candidate = deepcopy(source)
+    candidate["plugins"]["llm_chat"] = {field: value}
+    with pytest.raises(ConfigValidationError):
+        prepare_config(candidate, source, ENV)
+    assert source == source_config()

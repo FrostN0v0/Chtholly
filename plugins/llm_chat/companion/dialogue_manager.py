@@ -13,14 +13,17 @@ from arclet.entari import Session
 from arclet.entari.logger import log
 from arclet.letoderea.context import Contexts
 
-from utils.companion_core.dialogue import DialogueDecision, ambient_deadline
+from utils.companion_core.speech import DEFAULT_SPEAKING_THRESHOLD, SpeechGateResult
+from utils.companion_core.dialogue import DialogueDecision
 
-from . import dialogue_store
+from . import dialogue_store, dialogue_admission
 from .types import ModeSnapshot
 from ..models import ChatScope
 from .internal import settle_owned
+from .speech_gate import CompanionSpeechGate
 from .dialogue_store import DialogueSchedule
 from ..session_manager import scope_identity
+from .dialogue_admission import SpeechGate, AdmissionState, DialogueAdmission
 
 _LOGGER = log.wrapper("[llm_chat.companion.dialogue]")
 
@@ -36,6 +39,7 @@ class DialogueInput:
     directed: bool
     received_at: datetime
     sequence: int = 0
+    speech: SpeechGateResult | None = field(default=None, repr=False)
     characters: int = field(init=False)
 
     def __post_init__(self) -> None:
@@ -141,6 +145,7 @@ class _Owner:
     stopped: bool = False
     transport_blocked: bool = False
     faulted: bool = False
+    admission: AdmissionState = field(default_factory=AdmissionState)
 
 
 class DialogueManager:
@@ -152,6 +157,7 @@ class DialogueManager:
         clock: Callable[[], datetime] = _now,
         session_factory: Any = None,
         restore_session: Callable[[ChatScope], Awaitable[Session | None]] | None = None,
+        speech_gate: SpeechGate | None = None,
         max_pending_inputs: int = 128,
         max_batch_inputs: int = 16,
         max_batch_chars: int = 32000,
@@ -187,6 +193,21 @@ class DialogueManager:
         self._loop: asyncio.Task[None] | None = None
         self._started = False
         self._closed = False
+        self._owned_gate: CompanionSpeechGate | None = None
+        if speech_gate is None:
+            self._owned_gate = CompanionSpeechGate(config)
+            speech_gate = self._owned_gate
+        self._admission = DialogueAdmission(
+            speech_gate,
+            threshold=getattr(config, "companion_speaking_threshold", DEFAULT_SPEAKING_THRESHOLD),
+            current=lambda owner: not self._closed and not owner.stopped and self._owners.get(owner.scope.id) is owner,
+            wake=self.wake,
+            push=self._push_pending,
+            tasks=self._tasks,
+            session_factory=session_factory,
+            max_inputs=max_batch_inputs,
+            max_chars=max_batch_chars,
+        )
 
     def wake(self) -> None:
         if not self._closed:
@@ -270,6 +291,7 @@ class DialogueManager:
             direct_slot = incoming.directed and not any(item.directed for item in owner.pending)
             if len(owner.pending) < self._max_pending or (direct_slot and len(owner.pending) == self._max_pending):
                 owner.pending.append(incoming)
+                dialogue_admission.changed(owner)
                 if message_id:
                     owner.seen_message_ids.add(message_id)
                     owner.message_order.append(message_id)
@@ -309,6 +331,7 @@ class DialogueManager:
                     owner.pending[index] = DialogueInput(
                         session, ctx, directed, previous.received_at, previous.sequence
                     )
+                dialogue_admission.changed(owner, invalidate=True)
                 self.wake()
                 return
         batch = owner.batch
@@ -366,6 +389,10 @@ class DialogueManager:
         expected = owner.schedule if owner is not None else None
         if owner is not None:
             owner.stopped = True
+            gate_task = owner.admission.task
+            dialogue_admission.cancel(owner)
+            if gate_task is not None:
+                await asyncio.gather(gate_task, return_exceptions=True)
             owner.pending.clear()
             owner.opportunity = None
             owner.admitter = None
@@ -398,12 +425,17 @@ class DialogueManager:
             )
         self.wake()
 
-    def _candidate(self, owner: _Owner) -> int:
-        return next((index for index, item in enumerate(owner.pending) if item.directed), 0)
+    def _candidate(self, owner: _Owner) -> int | None:
+        return next(
+            (index for index, item in enumerate(owner.pending) if dialogue_admission.direct_input(item)),
+            next((index for index, item in enumerate(owner.pending) if dialogue_admission.eligible(owner, item)), None),
+        )
 
     def _fitting_candidate(self, owner: _Owner, budget: int, excluded: set[int] | None = None) -> int | None:
         ambient = None
         for index, item in enumerate(owner.pending):
+            if not dialogue_admission.eligible(owner, item):
+                continue
             if item.characters <= budget and (excluded is None or item.sequence not in excluded):
                 if item.directed:
                     return index
@@ -415,7 +447,7 @@ class DialogueManager:
         item = owner.pending[index]
         del owner.pending[index]
         owner.space.set()
-        return item
+        return dialogue_admission.consume(owner, item)
 
     def _take(
         self,
@@ -429,7 +461,14 @@ class DialogueManager:
         characters = 0
         while owner.pending and len(taken) < limit:
             index = (
-                (self._candidate(owner) if not taken else 0)
+                (
+                    self._candidate(owner)
+                    if not taken
+                    else next(
+                        (index for index, item in enumerate(owner.pending) if dialogue_admission.eligible(owner, item)),
+                        None,
+                    )
+                )
                 if allow_oversized_root
                 else (self._fitting_candidate(owner, budget - characters))
             )
@@ -474,15 +513,7 @@ class DialogueManager:
         if owner.predecessor is not None and not owner.predecessor.done():
             return None
         if owner.pending:
-            if any(item.directed for item in owner.pending):
-                return now
-            due = ambient_deadline(
-                min(item.received_at for item in owner.pending),
-                max(item.received_at for item in owner.pending),
-            )
-            if owner.schedule is not None and owner.schedule.not_before is not None:
-                due = max(due, owner.schedule.not_before)
-            return due
+            return now if self._candidate(owner) is not None else None
         if owner.transport_blocked:
             return None
         if owner.opportunity is not None:
@@ -502,9 +533,13 @@ class DialogueManager:
         # Live feedback advances context_revision without replacing this owner.
         owner.scope, owner.mode = resolved
         opportunity = owner.opportunity if not owner.pending else None
+        candidate = self._candidate(owner)
+        expected_input = bool(owner.pending)
+        if expected_input and candidate is None:
+            return
         anchor = (
-            owner.pending[self._candidate(owner)].session
-            if owner.pending
+            owner.pending[candidate].session
+            if candidate is not None
             else (opportunity.session if opportunity is not None and opportunity.session is not None else owner.session)
         )
         if self._restore_session is not None and (not owner.pending or anchor is None):
@@ -528,7 +563,7 @@ class DialogueManager:
         if run_token is None:
             owner.faulted = True
             return
-        if owner.stopped or self._closed:
+        if owner.stopped or self._closed or (expected_input and self._candidate(owner) is None):
             await settle_owned(
                 dialogue_store.finish(
                     owner.mode,
@@ -540,8 +575,11 @@ class DialogueManager:
                     session_factory=self._factory,
                 )
             )
+            if not owner.stopped:
+                owner.schedule = None
             return
         inputs = self._take(owner, self._max_batch, self._max_chars)
+        dialogue_admission.changed(owner, invalidate=True)
         opportunity = None if inputs else owner.opportunity
         trigger = "input" if inputs else ("opportunity" if opportunity is not None else "wait")
         if inputs:
@@ -675,6 +713,7 @@ class DialogueManager:
                 if owner.opportunity_key is not None:
                     owner.used_opportunities.append(owner.opportunity_key)
                 owner.opportunity_key = None
+                dialogue_admission.changed(owner, invalidate=True)
                 if owner.deferred and not owner.stopped and not self._closed and not owner.faulted:
                     # At most one batch + its live allowance is held separately;
                     # keep original Sessions/context and never readmit mid-batch.
@@ -683,6 +722,11 @@ class DialogueManager:
                             (*owner.pending, *owner.deferred.values()),
                             key=lambda item: item.sequence,
                         )
+                    )
+                    # These sources were admitted but never applied; returning
+                    # them does not revoke that completed admission decision.
+                    owner.admission.approved.update(
+                        (item.sequence, item.speech) for item in owner.deferred.values() if item.speech is not None
                     )
                 owner.admitted.clear()
                 owner.deferred.clear()
@@ -700,8 +744,14 @@ class DialogueManager:
                     due = self._due(owner, now)
                     if due is not None and due <= now:
                         await self._launch(owner)
+                    assessment_due = self._admission.due(owner)
+                    if assessment_due is not None and assessment_due <= now:
+                        self._admission.start(owner)
                 deadlines = [
-                    due for owner in self._owners.values() if (due := self._due(owner, self._clock())) is not None
+                    due
+                    for owner in self._owners.values()
+                    for due in (self._due(owner, self._clock()), self._admission.due(owner))
+                    if due is not None
                 ]
                 self._settled.set()
                 timeout = max(0.0, (min(deadlines) - self._clock()).total_seconds()) if deadlines else None
@@ -731,6 +781,7 @@ class DialogueManager:
             tasks = tuple(self._tasks)
             for owner in self._owners.values():
                 owner.stopped = True
+                dialogue_admission.cancel(owner)
                 owner.admitter = None
                 owner.admitted.clear()
                 owner.deferred.clear()
@@ -744,6 +795,8 @@ class DialogueManager:
             await asyncio.gather(*tasks, return_exceptions=True)
             if self._loop is not None:
                 await asyncio.gather(self._loop, return_exceptions=True)
+            if self._owned_gate is not None:
+                await self._owned_gate.aclose()
 
 
 def _matches_scope(scope: ChatScope, session: Session) -> bool:

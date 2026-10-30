@@ -66,6 +66,18 @@ class LLMChatConfig(BasicConfModel, extra="forbid"):
                 "output_tokens": self.companion_output_tokens,
             }
         )
+        from utils.companion_core.speech import validate_speech_settings
+
+        validate_speech_settings(self.companion_speaking_threshold, self.companion_decision_timeout)
+        if self.companion_decision_api_key is not None and not isinstance(self.companion_decision_api_key, str):
+            raise ValueError("companion_decision_api_key must be a string or null")
+
+    companion_decision_api_key: str | None = field(default=None, repr=False)
+    """Official OpenAI Decisions credential; use an OPENAI_DECISIONS_API_KEY environment reference."""
+    companion_speaking_threshold: float = 75.0
+    """Minimum normalized Decisions score for unaddressed companion-group admission, from 0 to 100."""
+    companion_decision_timeout: float = 5.0
+    """Total seconds allowed for bounded group context and one official Decisions request."""
 
     companion_model: str | None = None
     """Model for private companion reflection; None uses the current chat model."""

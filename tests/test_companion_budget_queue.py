@@ -21,6 +21,7 @@ from plugins.llm_chat.identity import ChatIdentity
 from plugins.llm_chat.steering import steering_scope
 from plugins.llm_chat.companion import store, dialogue_execution
 from plugins.llm_chat.generation import generate_chat_response
+from utils.companion_core.speech import SpeechScore, SpeechGateResult
 from plugins.llm_chat.image_inputs import ImageInputs, ImageInputError
 from utils.companion_core.dialogue import DialogueDecision
 from plugins.llm_chat.prepared_media import prepare_media
@@ -34,6 +35,10 @@ from plugins.llm_chat.companion.dialogue_steering import DialogueSteeringState
 
 pytest_plugins = ["companion_helpers"]
 _PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
+
+
+async def allow_speech(_scope, _mode, _inputs):
+    return SpeechGateResult("scored", SpeechScore(4, 1), 75)
 
 
 def identity(session):
@@ -161,7 +166,7 @@ async def test_preparation_failure_returns_initial_and_live_sources_without_requ
     root = native_transport.session(message="preparation-root")
     initial = native_transport.session(user="platform-bob", message="preparation-initial")
     live = native_transport.session(user="platform-carol", message="preparation-live")
-    initial_ctx, live_ctx = Contexts(), Contexts()
+    initial_ctx, live_ctx = Contexts({"$event": initial.event}), Contexts({"$event": live.event})
     entered, release = asyncio.Event(), asyncio.Event()
     original_register = CompanionParticipantRegistry.register_input
     registrations, calls = [], []
@@ -185,19 +190,23 @@ async def test_preparation_failure_returns_initial_and_live_sources_without_requ
         if len(calls) == 1:
             return await dialogue_execution.run_dialogue_batch(config(), batch, tool_schemas=(), clock=Clock())
         assert {id(item.session) for item in batch.inputs} == {id(initial), id(live)}
-        assert next(item for item in batch.inputs if item.session is initial).ctx is initial_ctx
-        assert next(item for item in batch.inputs if item.session is live).ctx is live_ctx
+        assert next(item for item in batch.inputs if item.session is initial).ctx["$event"] is initial.event
+        assert next(item for item in batch.inputs if item.session is live).ctx["$event"] is live.event
         return DialogueOutcome(DialogueDecision("end"))
 
     clock = Clock()
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(root, Contexts(), directed=False)
         await manager.admit(initial, initial_ctx, directed=False)
+        initial_ctx.clear()
         clock.advance(seconds=2)
         manager.wake()
         await asyncio.wait_for(entered.wait(), 10)
         await manager.admit(live, live_ctx, directed=True)
+        live_ctx.clear()
         release.set()
         async with asyncio.timeout(10):
             while manager.active(native_scope.id):
@@ -606,7 +615,9 @@ async def test_real_owner_consumes_oversized_root_refusal_without_automatic_requ
                 await state.prepare_first_request(prepared)
         return DialogueOutcome(status="failed")
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         assert await manager.admit(source, Contexts(), directed=True)
         async with asyncio.timeout(10):
@@ -663,7 +674,9 @@ async def test_real_owner_receives_exact_source_again_after_native_cumulative_ov
                 finished.set()
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=Clock(), session_factory=companion_db.factory)
+    manager = DialogueManager(
+        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+    )
     try:
         await manager.admit(root, Contexts(), directed=True)
         await asyncio.wait_for(entered.wait(), 10)

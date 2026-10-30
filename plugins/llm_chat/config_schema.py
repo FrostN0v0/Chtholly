@@ -8,6 +8,25 @@ from .config import LLMChatConfig, PersonaConfig
 _CONFIG_SCHEMA_TEXT = {
     "default_persona": ("默认角色", "未选择角色或已选角色被删除时使用的角色键，必须存在于角色配置中。"),
     "personas": ("角色配置", "按唯一角色键配置名称、人格、外观与配套参考图；在聊天中使用 llmchat persona 切换。"),
+    "companion_decision_api_key": (
+        "OpenAI Decisions API Key",
+        (
+            "\u4ec5\u8bbf\u95ee OpenAI \u5b98\u65b9 Decisions API\uff0c\u4e0d\u590d\u7528\u804a\u5929\u7f51\u5173\u3002"
+            "\u8bf7\u4f7f\u7528 OPENAI_DECISIONS_API_KEY \u73af\u5883\u53d8\u91cf\u5f15\u7528\u3002"
+        ),
+    ),
+    "companion_speaking_threshold": (
+        "\u966a\u4f34\u63a5\u8bdd\u9608\u503c",
+        (
+            "0\u2013100\uff0c\u8d8a\u9ad8\u8d8a\u5b89\u9759\u3002"
+            "\u53ea\u7b5b\u9009\u672a\u660e\u786e\u5bfb\u5740 Bot \u7684\u966a\u4f34\u7fa4\u804a\u8f93\u5165\uff1b"
+            "\u5206\u6570\u4e0d\u662f\u53d1\u8a00\u6982\u7387\u3002"
+        ),
+    ),
+    "companion_decision_timeout": (
+        "\u966a\u4f34\u63a5\u8bdd\u8bc4\u5206\u8d85\u65f6",
+        "\u4e0a\u4e0b\u6587\u8bfb\u53d6\u4e0e\u4e00\u6b21\u5b98\u65b9\u8bc4\u5206\u7684\u603b\u671f\u9650\uff08\u79d2\uff09\uff1b\u5931\u8d25\u4e0d\u81ea\u52a8\u91cd\u8bd5\u6216\u56de\u9000\u5230\u4e3b\u6a21\u578b\u3002",
+    ),
     "companion_model": (
         "\u81ea\u4e3b\u590d\u76d8\u6a21\u578b",
         (
@@ -288,6 +307,9 @@ def localize_llm_chat_schema(schema: dict[str, Any]) -> dict[str, Any]:
         title, description = _CONFIG_SCHEMA_TEXT[name]
         property_schema["title"] = title
         property_schema["description"] = description
+    properties["companion_decision_api_key"].update(format="password", writeOnly=True)
+    properties["companion_speaking_threshold"].update(minimum=0, maximum=100)
+    properties["companion_decision_timeout"].update(exclusiveMinimum=0, maximum=30)
     properties["companion_daily_contacts"].update(minimum=0)
     properties["channel_context_messages"].update(minimum=1, maximum=50)
     persona_ref = properties["personas"]["additionalProperties"]["$ref"]

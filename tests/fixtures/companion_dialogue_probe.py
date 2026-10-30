@@ -8,11 +8,15 @@ import json
 import time
 import asyncio
 from pathlib import Path
+import builtins
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 import importlib
+from contextlib import ExitStack
 from collections import Counter
+from unittest.mock import patch
 
+import httpx
 from creart import it
 from satori import At, Text, User, Event, Login, Quote, Channel, EventType, ChannelType
 from launart import Launart, Service
@@ -31,6 +35,9 @@ from graia.amnesia.builtins.aiohttp import AiohttpClientService
 
 from utils.companion_core import LifeState, ContactProposal, ReflectionProposal
 from utils.relationship_core.models import AXIS_KEYS
+
+REJECTED_AMBIENT = "Please wait while we compare paint swatches"
+AMBIENT_SUPPLEMENT = "Probe extra detail"
 
 
 def response(model, *, content=None, calls=()):
@@ -66,7 +73,95 @@ def current_inputs(payload):
     return result
 
 
+def read_only_group_contexts(payload):
+    result = []
+    for message in payload["messages"]:
+        content = message.get("content")
+        if message["role"] != "user" or not isinstance(content, str):
+            continue
+        try:
+            value = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, dict) and "read_only_group_context" in value:
+            context = value["read_only_group_context"]
+            assert isinstance(context, dict), context
+            result.append(context)
+    return result
+
+
 async def main():
+    decision_requests = []
+    factories = []
+
+    async def decisions_response(request):
+        assert request.method == "POST"
+        assert str(request.url) == "https://api.openai.com/v1/decisions"
+        assert request.headers["authorization"] == "Bearer synthetic-decisions-probe-key"
+        assert request.headers["content-type"] == "application/json"
+        payload = json.loads(await request.aread())
+        assert payload["model"] == "gpt-6-luna"
+        assert len(payload["questions"]) == 1
+        question = payload["questions"][0]
+        assert question["name"] == "speak"
+        assert question["type"] == "score"
+        assert len(question["levels"]) == 5
+        evidence = json.loads(payload["input"].split("\n", 1)[1])
+        decision_requests.append(evidence)
+        texts = [item["text"] for item in evidence["incoming"]["messages"]]
+        score = 1.0 if REJECTED_AMBIENT in texts else 3.0
+        return httpx.Response(
+            200,
+            json={
+                "id": f"decision-probe-{len(decision_requests)}",
+                "object": "decision",
+                "model": "gpt-6-luna",
+                "answers": [{"type": "score", "name": "speak", "score": score, "confidence": 0.95}],
+                "usage": {"input_tokens": 120, "output_tokens": 12, "total_tokens": 132},
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(decisions_response), trust_env=False, follow_redirects=False
+    ) as decisions_http:
+        with ExitStack() as patches:
+            original_import = builtins.__import__
+            patched_modules = set()
+
+            def import_with_decisions(name, globals=None, locals=None, fromlist=(), level=0):
+                module = original_import(name, globals, locals, fromlist, level)
+                if module.__name__.endswith(".companion.speech_gate") and module.__name__ not in patched_modules:
+                    client_type = module.DecisionsClient
+
+                    def decisions_factory():
+                        client = client_type(client=decisions_http)
+                        factories.append(client)
+                        return client
+
+                    # Native Entari imports use their own package name. Patch the
+                    # public factory as soon as that module loads, before the
+                    # default manager constructs its owned CompanionSpeechGate.
+                    def restore_factory():
+                        try:
+                            if module.DecisionsClient is decisions_factory:
+                                module.DecisionsClient = client_type
+                        except ReferenceError:
+                            # Native unload already discarded this weak module.
+                            return
+
+                    module.DecisionsClient = decisions_factory
+                    patches.callback(restore_factory)
+                    patched_modules.add(module.__name__)
+                return module
+
+            patches.enter_context(patch.object(builtins, "__import__", import_with_decisions))
+            await probe(decision_requests)
+            assert len(factories) == 1, "Native default speech gate did not use the public Decisions factory"
+            assert not decisions_http.is_closed, "The injected HTTP client is caller-owned"
+    assert decisions_http.is_closed
+
+
+async def probe(decision_requests):
     set_event_loop(asyncio.get_running_loop())
     root = Path(__file__).resolve().parents[2]
     hold = os.environ.get("COMPANION_PROBE_HOLD") == "1"
@@ -106,6 +201,8 @@ async def main():
                 "model": "dialogue",
                 "eval_model": "evaluation",
                 "companion_model": "reflection",
+                "companion_decision_api_key": "synthetic-decisions-probe-key",
+                "companion_speaking_threshold": 75,
                 "memory_enabled": False,
                 "image_tags_enabled": False,
                 "web_search_enabled": False,
@@ -119,7 +216,8 @@ async def main():
     counts = Counter()
     requests = []
     wire = []
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release, supplement_visible = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    steering_module = None
     clock_module = None
     original_datetime = None
 
@@ -176,11 +274,27 @@ async def main():
         requests.append((phase, payload))
         names = {item["function"]["name"] for item in payload.get("tools", [])}
         assert ("companion_dialogue" in names) == (phase != "normal"), names
+        if phase in {"normal", "private", "host"}:
+            assert read_only_group_contexts(payload) == [], payload["messages"]
         if phase == "group" and counts[phase] == 1:
             admitted = current_inputs(payload)
             assert {item["content"] for item in admitted} == {"Probe alpha", "Probe beta"}, admitted
             assert len({item["speaker_id"] for item in admitted}) == 2
+            contexts = read_only_group_contexts(payload)
+            assert len(contexts) == 1, contexts
+            prior = contexts[0]
+            assert prior["kind"] == "prior_group_facts", prior
+            assert prior["read_only"] is True, prior
+            assert prior["history"]["status"] == "available", prior
+            assert [item["text"] for item in prior["history"]["messages"]] == [REJECTED_AMBIENT], prior
+            assert REJECTED_AMBIENT not in {item["content"] for item in admitted}
+            state = steering_module.current_steering()
+            assert state is not None
             entered.set()
+            async with asyncio.timeout(30):
+                while len(state.inputs) < 3:
+                    await asyncio.sleep(0.01)
+            supplement_visible.set()
             await release.wait()
             return response(
                 model, calls=[call("send_msg", {"segments": [{"type": "text", "text": "Stale candidate"}]}, "stale")]
@@ -195,18 +309,35 @@ async def main():
         if phase == "host":
             assert current_inputs(payload) == []
         if phase == "followup":
+            host_text = MessageChain.of(wire[-1]["content"]).extract_plain_text().strip()
+            assert host_text, payload["messages"]
             assert any(
-                message["role"] == "assistant" and "Shared painting idea" in str(message.get("content"))
+                message["role"] == "assistant" and host_text in str(message.get("content"))
                 for message in payload["messages"]
             ), payload["messages"]
+            contexts = read_only_group_contexts(payload)
+            assert len(contexts) == 1, contexts
+            assert "That painting idea sounds good" not in json.dumps(contexts)
         calls = [call("send_msg", {"segments": [{"type": "text", "text": text}]}, f"send-{phase}")]
         if phase != "normal":
             inputs = current_inputs(payload)
             if phase == "followup":
                 inputs = inputs[-1:]
             if phase == "group":
-                assert {item["content"] for item in inputs} == {"Probe alpha", "Probe beta", "Probe correction"}, inputs
-                assert len({item["speaker_id"] for item in inputs}) == 3
+                assert {item["content"] for item in inputs} == {
+                    "Probe alpha",
+                    "Probe beta",
+                    AMBIENT_SUPPLEMENT,
+                    "Probe correction",
+                }, inputs
+                assert len({item["speaker_id"] for item in inputs}) == 4
+                contexts = read_only_group_contexts(payload)
+                assert len(contexts) == 2, contexts
+                assert all(context["read_only"] is True for context in contexts)
+                assert [len(context["history"]["messages"]) for context in contexts] == [1, 3], contexts
+                assert all(REJECTED_AMBIENT in json.dumps(context) for context in contexts)
+                assert AMBIENT_SUPPLEMENT not in json.dumps(contexts)
+                assert "Probe correction" not in json.dumps(contexts)
                 calls = [
                     call(
                         "send_msg",
@@ -290,7 +421,7 @@ async def main():
         )
 
     async def scenario():
-        nonlocal phase, clock_module, original_datetime, clock_offset
+        nonlocal phase, clock_module, original_datetime, clock_offset, steering_module
         await asyncio.wait_for(plugin_service.status.wait_for("blocking"), 30)
         await asyncio.wait_for(app.status.wait_for("blocking"), 30)
         companion = manager.get_component("llm_chat.companion.service")
@@ -298,13 +429,14 @@ async def main():
         from entari_plugin_user.utils import get_user
 
         # Exercise existing members; concurrent first-enrollment DDL/DML is not this probe's contract.
-        for user_id in ("normal-user", "alpha", "beta", "gamma", "peer"):
+        for user_id in ("normal-user", "alpha", "beta", "gamma", "delta", "peer"):
             await get_user("test", User(user_id, name="Shared display name"))
         package = type(companion).__module__.rsplit(".", 2)[0]
         session_manager = importlib.import_module(f"{package}.session_manager")
         models = importlib.import_module(f"{package}.models")
         store = importlib.import_module(f"{package}.companion.store")
         personality = importlib.import_module(f"{package}.personality")
+        steering_module = importlib.import_module(f"{package}.steering")
         clock_module = importlib.import_module(type(companion).__module__)
         original_datetime = clock_module.datetime
 
@@ -334,34 +466,54 @@ async def main():
         assert counts["normal"] == 1, (counts, wire)
         assert len(wire) == 1, (counts, wire)
 
-        phase = "group"
+        assert decision_requests == [], decision_requests
+
+        phase = "rejected"
         scope = await enable("group")
+        await es.publish(event("group", "peer", "group-rejected", REJECTED_AMBIENT))
+        await finish(scope)
+        await companion.dialogues.drain()
+        assert counts["rejected"] == 0, (counts, wire)
+        assert len(wire) == 1, (counts, wire)
+        assert len(decision_requests) == 1, decision_requests
+        assert [item["text"] for item in decision_requests[0]["incoming"]["messages"]] == [REJECTED_AMBIENT]
+
+        phase = "group"
         await es.publish(event("group", "alpha", "group-a", "Probe alpha"))
         await es.publish(event("group", "beta", "group-b", "Probe beta"))
         await asyncio.wait_for(entered.wait(), 30)
+        assert len(decision_requests) == 2, decision_requests
+        await es.publish(event("group", "delta", "group-d", AMBIENT_SUPPLEMENT))
+        await asyncio.wait_for(supplement_visible.wait(), 30)
+        assert len(decision_requests) == 3, decision_requests
+        assert [item["text"] for item in decision_requests[-1]["incoming"]["messages"]] == [AMBIENT_SUPPLEMENT]
         await es.publish(event("group", "gamma", "group-c", "Probe correction", directed=True))
         release.set()
         await finish(scope)
         assert counts["group"] == 2, (counts, wire)
-        assert len(wire) == 4, (counts, wire)
+        assert len(wire) == 5, (counts, wire)
+        assert len(decision_requests) == 3, "Directed steering must bypass Decisions"
         assert "Stale candidate" not in json.dumps(wire)
-        assert "Companion reply" in wire[-1]["content"]
         group_chains = [MessageChain.of(item["content"]) for item in wire[1:]]
-        assert [[item.id for item in chain.get(Quote)] for chain in group_chains] == [
-            ["group-a"],
-            ["group-b"],
-            ["group-c"],
-        ]
-        assert [[item.id for item in chain.get(At)] for chain in group_chains] == [["alpha"], ["beta"], ["gamma"]]
+        assert {
+            (tuple(item.id for item in chain.get(Quote)), tuple(item.id for item in chain.get(At)))
+            for chain in group_chains
+        } == {
+            (("group-a",), ("alpha",)),
+            (("group-b",), ("beta",)),
+            (("group-c",), ("gamma",)),
+            (("group-d",), ("delta",)),
+        }
 
         phase = "private"
         private_scope = await enable("private")
         await es.publish(event("private", "peer", "private-a", "Private input"))
         await finish(private_scope)
         assert counts["private"] == 1, (counts, wire)
-        assert len(wire) == 5, (counts, wire)
+        assert len(wire) == 6, (counts, wire)
+        assert len(decision_requests) == 3, "Private companion input must bypass Decisions"
         assert wire[-1]["channel_id"] == "private"
-        assert "Private reply" in wire[-1]["content"]
+        assert MessageChain.of(wire[-1]["content"]).extract_plain_text().strip()
         await companion.drain()
 
         phase = "host"
@@ -376,7 +528,8 @@ async def main():
         await companion.claim_ready()
         await asyncio.wait_for(companion.drain(), 30)
         assert counts["host"] == 1, (counts, wire)
-        assert len(wire) == 6, wire
+        assert len(wire) == 7, wire
+        assert len(decision_requests) == 3, "Autonomous reflection must bypass ambient speaking admission"
         contact = (await store.read_contact_history(host_scope.id, "alpha"))[0]
         assert contact["status"] == "delivered"
         async with get_session() as db:
@@ -388,7 +541,8 @@ async def main():
         await es.publish(event("group", "peer", "host-followup", "That painting idea sounds good"))
         await finish(host_scope)
         assert counts["followup"] == 1, (counts, wire)
-        assert len(wire) == 7, (counts, wire)
+        assert len(wire) == 8, (counts, wire)
+        assert len(decision_requests) == 4, decision_requests
         async with get_session() as db:
             turns = list(
                 (await db.scalars(select(models.AgentTurn).where(models.AgentTurn.trigger_kind == "message"))).all()
@@ -409,8 +563,10 @@ async def main():
             sources = [
                 json.loads(item.payload_json)["host_author"] for item in events if item.event_type == "user_input"
             ]
-            assert {item["source_message_id"] for item in sources} == {"group-a", "group-b", "group-c"}, sources
-            assert len({item["user_id"] for item in sources}) == 3
+            assert {item["source_message_id"] for item in sources} == {"group-a", "group-b", "group-d", "group-c"}, (
+                sources
+            )
+            assert len({item["user_id"] for item in sources}) == 4
             assert len([item for item in events if item.event_type == "assistant_output"]) == 1
         sys.stdout.write(
             json.dumps(
@@ -423,6 +579,12 @@ async def main():
                     "stale_candidate_sent": False,
                     "private_native_route": True,
                     "host_to_live_history": True,
+                    "low_score_no_generation": True,
+                    "official_decisions_admission": True,
+                    "ambient_supplement_admitted": True,
+                    "read_only_prior_group_context": True,
+                    "directed_private_bypass": True,
+                    "official_decisions_requests": len(decision_requests),
                     "real_native_receipts": len(wire),
                     "distinct_group_authors": len(sources),
                 }

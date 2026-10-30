@@ -15,6 +15,7 @@ _COMPANION_PRIVATE_FIELDS = frozenset(
         "host_author",
         "own_text",
         "companion_participant_context",
+        "read_only_group_context",
         "user_id",
         "platform_user_id",
         "participant_ref",

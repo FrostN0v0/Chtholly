@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 import asyncio
 from collections.abc import Callable, Sequence
@@ -30,6 +31,11 @@ class DialogueSteeringState(SteeringState):
         self._order.setdefault(id(root.session.event), -1)
         self._directed = {id(item.session.event): item.directed for item in initial}
         self._directed.setdefault(id(root.session.event), root.directed)
+        self._group_context = {
+            id(item.session.event): item.speech.context
+            for item in initial
+            if item.speech is not None and item.speech.context
+        }
         self.prepared: PreparedAgentTurn | None = None
         self.status = "failed"
         self.initial_applied = False
@@ -144,6 +150,18 @@ class DialogueSteeringState(SteeringState):
     def directed(self, session: Session) -> bool:
         return self._directed.get(id(session.event), False)
 
+    def speech_context(self, session: object) -> dict[str, object]:
+        event_id = id(getattr(session, "event", None))
+        if self.closed or self._withdrawn or event_id in self._deferred_events:
+            return {}
+        context = self._group_context.get(event_id)
+        if not context:
+            return {}
+        value = json.loads(context)
+        if not isinstance(value, dict):
+            raise ValueError("Invalid read-only companion group context")
+        return {"read_only_group_context": value}
+
     def admit(self, item: DialogueInput) -> bool:
         if self._budget_cutoff is not None and not item.directed:
             return False
@@ -156,6 +174,8 @@ class DialogueSteeringState(SteeringState):
                 self._order.pop(event_id)
                 self._directed.pop(event_id)
             return False
+        if item.speech is not None and item.speech.context:
+            self._group_context[event_id] = item.speech.context
         return True
 
     async def prepare_first_request(self, prepared: PreparedAgentTurn) -> None:
