@@ -8,11 +8,13 @@ import asyncio
 from collections.abc import Callable
 
 from satori import ChannelType
+from arclet.entari.config import EntariConfig
 
 from utils.companion_core.speech import (
     DEFAULT_DECISION_TIMEOUT,
     DEFAULT_SPEAKING_THRESHOLD,
     SpeechScore,
+    SpeechPersona,
     SpeechGateResult,
     SpeechDecisionError,
     validate_speech_settings,
@@ -21,6 +23,7 @@ from utils.companion_core.speech import (
 from ..perception import PerceptionProvider, get_channel_perception
 from .speech_context import build_speech_evidence
 from .decisions_client import DecisionsClient
+from ..core.personality import resolve_persona
 
 if TYPE_CHECKING:
     from .types import ModeSnapshot
@@ -37,6 +40,36 @@ def _same_group_scope(scope: ChatScope, session: Any) -> bool:
         and session.account.self_id == scope.account_id
         and session.channel.id == scope.channel_id
         and (not scope.guild_id or getattr(guild, "id", "") == scope.guild_id)
+    )
+
+
+def _speech_persona(config: Any, key: str, session: Any) -> SpeechPersona:
+    if not isinstance(key, str):
+        raise ValueError("Invalid selected companion speech persona")
+    selected = resolve_persona(config, key)
+    basic = getattr(getattr(EntariConfig, "instance", None), "basic", None)
+    user = getattr(getattr(session.account, "self_info", None), "user", None)
+    identifiers = {session.account.self_id, getattr(user, "id", None)}
+    aliases: list[str] = []
+    seen: set[str] = set()
+    for candidate in (
+        selected.name,
+        getattr(basic, "nickname", None),
+        getattr(user, "nick", None),
+        getattr(user, "name", None),
+    ):
+        if not isinstance(candidate, str):
+            continue
+        alias = candidate.strip()
+        if not alias or alias in identifiers or len(alias) > 256 or alias.casefold() in seen:
+            continue
+        seen.add(alias.casefold())
+        aliases.append(alias)
+    return SpeechPersona(
+        name=selected.name,
+        prompt=selected.prompt,
+        aliases=tuple(aliases),
+        appearance=selected.appearance,
     )
 
 
@@ -78,6 +111,7 @@ class CompanionSpeechGate:
             api_key = getattr(self._config, "companion_decision_api_key", None)
             if not isinstance(api_key, str) or not api_key.strip():
                 return unavailable
+            persona = _speech_persona(self._config, mode.persona_key, inputs[0].session)
             deadline = self._clock() + self._timeout
             async with asyncio.timeout(self._timeout):
                 try:
@@ -98,6 +132,7 @@ class CompanionSpeechGate:
                 score = await self._client.evaluate(
                     api_key=api_key,
                     evidence=prepared.evidence,
+                    persona=persona,
                     timeout=min(self._timeout, remaining),
                 )
                 if not isinstance(score, SpeechScore):

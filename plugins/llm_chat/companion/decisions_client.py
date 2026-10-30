@@ -11,6 +11,7 @@ from utils.companion_core.speech import (
     DEFAULT_SPEAKING_THRESHOLD,
     MAX_DECISIONS_RESPONSE_BYTES,
     SpeechScore,
+    SpeechPersona,
     SpeechErrorCode,
     SpeechDecisionError,
     build_speech_request,
@@ -22,7 +23,7 @@ DECISIONS_ENDPOINT = "https://api.openai.com/v1/decisions"
 
 
 class DecisionsClient:
-    """Reuse one connection pool and retain no API key between evaluations.
+    """Reuse one pool without retaining per-call credentials or persona data.
 
     An injected client is a trusted transport seam and remains caller-owned.
     Its transport must not introduce proxies or retries. Production-owned
@@ -48,6 +49,7 @@ class DecisionsClient:
         *,
         api_key: str,
         evidence: Mapping[str, object],
+        persona: SpeechPersona,
         timeout: float,
     ) -> SpeechScore:
         outcome: SpeechScore | SpeechErrorCode = "unavailable"
@@ -63,7 +65,17 @@ class DecisionsClient:
             ):
                 raise SpeechDecisionError("unavailable")
             async with asyncio.timeout(deadline):
-                payload = build_speech_request(evidence)
+                # Host-configured character text must not copy this credential
+                # into the JSON body; reject it rather than rewriting the persona.
+                if (
+                    not isinstance(persona, SpeechPersona)
+                    or api_key in persona.name
+                    or api_key in persona.prompt
+                    or api_key in persona.appearance
+                    or any(api_key in alias for alias in persona.aliases)
+                ):
+                    raise SpeechDecisionError("unavailable")
+                payload = build_speech_request(evidence, persona=persona)
                 outcome = await self._request_score(api_key=api_key, payload=payload, timeout=deadline)
         except SpeechDecisionError as error:
             outcome = error.code
@@ -74,7 +86,7 @@ class DecisionsClient:
             outcome = "unavailable"
         finally:
             # A raised public error must not retain these arguments in its frame.
-            del api_key, evidence
+            del api_key, evidence, persona
             payload = None
         if isinstance(outcome, SpeechScore):
             return outcome
