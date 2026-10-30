@@ -38,6 +38,8 @@ from utils.relationship_core.models import AXIS_KEYS
 
 REJECTED_AMBIENT = "Please wait while we compare paint swatches"
 AMBIENT_SUPPLEMENT = "Probe extra detail"
+FALLBACK_SILENT = "Fallback silence"
+FALLBACK_REPLY = "Fallback reply"
 
 
 def response(model, *, content=None, calls=()):
@@ -109,6 +111,10 @@ async def main():
         evidence = json.loads(payload["input"].split("\n", 1)[1])
         decision_requests.append(evidence)
         texts = [item["text"] for item in evidence["incoming"]["messages"]]
+        if FALLBACK_SILENT in texts:
+            return httpx.Response(503, json={"error": {"code": "temporarily_unavailable"}})
+        if FALLBACK_REPLY in texts:
+            return httpx.Response(200, json={"answers": [{"type": "refusal", "name": "speak"}]})
         score = 1.0 if REJECTED_AMBIENT in texts else 3.0
         return httpx.Response(
             200,
@@ -299,12 +305,24 @@ async def probe(decision_requests):
             return response(
                 model, calls=[call("send_msg", {"segments": [{"type": "text", "text": "Stale candidate"}]}, "stale")]
             )
+        if phase == "fallback_silent":
+            assert read_only_group_contexts(payload) == []
+            return response(
+                model,
+                calls=[
+                    call("companion_dialogue", {"action": "end", "engaged_speakers": []}, "fallback-observe"),
+                    call(
+                        "finish_turn", {"outcome": "silent", "reason": "No useful contribution now."}, "fallback-silent"
+                    ),
+                ],
+            )
         text = {
             "normal": "Normal reply",
             "group": "Companion reply",
             "private": "Private reply",
             "host": "Shared painting idea",
             "followup": "Continuing the shared thought",
+            "fallback_reply": "A response chosen by the main model",
         }[phase]
         if phase == "host":
             assert current_inputs(payload) == []
@@ -391,6 +409,7 @@ async def probe(decision_requests):
         "normal": Channel("normal", ChannelType.TEXT),
         "group": Channel("group", ChannelType.TEXT),
         "private": Channel("private", ChannelType.DIRECT),
+        "fallback": Channel("fallback", ChannelType.TEXT),
     }
 
     async def call_api(action, params):
@@ -568,6 +587,35 @@ async def probe(decision_requests):
             )
             assert len({item["user_id"] for item in sources}) == 4
             assert len([item for item in events if item.event_type == "assistant_output"]) == 1
+        phase = "fallback_silent"
+        fallback_scope = await enable("fallback")
+        await es.publish(event("fallback", "peer", "fallback-silent", FALLBACK_SILENT))
+        await finish(fallback_scope)
+        assert counts["fallback_silent"] == 1, (counts, wire)
+        assert len(decision_requests) == 5, decision_requests
+        assert len(wire) == 8, wire
+
+        phase = "fallback_reply"
+        await es.publish(event("fallback", "peer", "fallback-reply", FALLBACK_REPLY))
+        await finish(fallback_scope)
+        assert counts["fallback_reply"] == 1, (counts, wire)
+        assert len(decision_requests) == 6, decision_requests
+        assert len(wire) == 9, wire
+        assert wire[-1]["channel_id"] == "fallback"
+        async with get_session() as db:
+            fallback_turns = list(
+                (
+                    await db.scalars(
+                        select(models.AgentTurn).where(
+                            models.AgentTurn.trigger_message_id.in_(["fallback-silent", "fallback-reply"])
+                        )
+                    )
+                ).all()
+            )
+            assert {turn.trigger_message_id: turn.status for turn in fallback_turns} == {
+                "fallback-silent": "silent",
+                "fallback-reply": "completed",
+            }
         sys.stdout.write(
             json.dumps(
                 {
@@ -584,6 +632,8 @@ async def probe(decision_requests):
                     "ambient_supplement_admitted": True,
                     "read_only_prior_group_context": True,
                     "directed_private_bypass": True,
+                    "unavailable_main_model_decision": True,
+                    "main_model_fallback_can_silence": True,
                     "official_decisions_requests": len(decision_requests),
                     "real_native_receipts": len(wire),
                     "distinct_group_authors": len(sources),

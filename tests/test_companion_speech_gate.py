@@ -300,7 +300,7 @@ async def test_scope_and_ambient_isolation_precede_provider_access(native_transp
     perception, decision = Perception(), Decision()
     gate = CompanionSpeechGate(settings(), client=decision, perception_provider=lambda: perception)
     result = await gate(native_scope, snapshot, items)
-    assert result.status == "unavailable"
+    assert result.status == "ineligible"
     assert not result.allowed
     assert result.score is None
     assert perception.calls == decision.calls == []
@@ -308,7 +308,7 @@ async def test_scope_and_ambient_isolation_precede_provider_access(native_transp
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing_key", [None, "", "   ", False])
-async def test_missing_key_fails_closed_without_context_or_scoring(native_transport, missing_key):
+async def test_missing_key_returns_no_score_without_context_or_provider_access(native_transport, missing_key):
     native_scope = group_scope()
     perception, decision = Perception(), Decision()
     gate = CompanionSpeechGate(
@@ -478,7 +478,9 @@ async def test_bounded_evidence_retains_most_recent_history_and_real_input(nativ
         (RuntimeError("sensitive provider body must not leak"), "unavailable"),
     ],
 )
-async def test_scoring_refusal_and_failure_are_distinct_and_fail_closed(native_transport, error, expected, caplog):
+async def test_scoring_refusal_and_failure_are_distinct_without_synthetic_scores(
+    native_transport, error, expected, caplog
+):
     native_scope = group_scope()
     decision = Decision(error=error)
     gate = CompanionSpeechGate(settings(), client=decision, perception_provider=lambda: Perception())
@@ -610,7 +612,7 @@ async def test_client_ownership_and_closed_gate_are_explicit(native_transport, m
     result = await gate(native_scope, mode(native_scope), (incoming(native_transport.session()),))
     assert owned.closes == 1
     assert owned.calls == []
-    assert result.status == "unavailable"
+    assert result.status == "ineligible"
     external = Decision()
     injected = CompanionSpeechGate(settings(), client=external, perception_provider=lambda: Perception())
     await injected.aclose()

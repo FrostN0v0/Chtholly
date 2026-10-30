@@ -1,4 +1,4 @@
-"""Fail-closed ambient speaking admission using official OpenAI Decisions."""
+"""Optional official Decisions assessment, distinct from native scope eligibility."""
 
 from __future__ import annotations
 
@@ -65,12 +65,16 @@ class CompanionSpeechGate:
     async def __call__(
         self, scope: ChatScope, mode: ModeSnapshot, inputs: tuple[DialogueInput, ...]
     ) -> SpeechGateResult:
-        unavailable = SpeechGateResult("unavailable", None, self._threshold)
+        ineligible = SpeechGateResult("ineligible", None, self._threshold)
         if self._closed or not inputs or mode.mode != "companion" or mode.scope_id != scope.id:
-            return unavailable
+            return ineligible
         try:
             if any(item.directed or not _same_group_scope(scope, item.session) for item in inputs):
-                return unavailable
+                return ineligible
+        except Exception:
+            return ineligible
+        unavailable = SpeechGateResult("unavailable", None, self._threshold)
+        try:
             api_key = getattr(self._config, "companion_decision_api_key", None)
             if not isinstance(api_key, str) or not api_key.strip():
                 return unavailable

@@ -145,7 +145,9 @@ class DialogueAdmission:
             pending = {item.sequence: item for item in owner.pending}
             if any(pending.get(item.sequence) is not item for item in inputs):
                 return
-            if result.allowed:
+            fallback = result.status in {"unavailable", "refused"}
+            admitted = result.allowed or fallback
+            if admitted:
                 for index, item in enumerate(inputs):
                     owner.admission.approved[item.sequence] = result if index == 0 else replace(result, context="")
                 owner.pending = deque(
@@ -161,7 +163,7 @@ class DialogueAdmission:
             score = f"{result.score.score:.2f}" if result.score is not None else "unknown"
             _LOGGER.info(
                 f"scope={owner.scope.scope_ref} decision={result.status} score={score} "
-                f"threshold={result.threshold:g} admitted={result.allowed} inputs={len(inputs)}"
+                f"threshold={result.threshold:g} admitted={admitted} fallback_to_main={fallback} inputs={len(inputs)}"
             )
             self._push(owner)
         except Exception:

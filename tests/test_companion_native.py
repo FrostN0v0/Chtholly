@@ -50,8 +50,10 @@ def test_native_companion_decisions_routing_steering_and_receipts(tmp_path: Path
             "ambient_supplement_admitted": True,
             "read_only_prior_group_context": True,
             "directed_private_bypass": True,
-            "official_decisions_requests": 4,
-            "real_native_receipts": 8,
+            "unavailable_main_model_decision": True,
+            "main_model_fallback_can_silence": True,
+            "official_decisions_requests": 6,
+            "real_native_receipts": 9,
             "distinct_group_authors": 4,
         }
     ], result.stdout + result.stderr

@@ -196,8 +196,8 @@ plugins:
     relationship_eval_batch_size: 8
     relationship_eval_debounce_seconds: 2.0
     # All scopes remain normal until a native operator explicitly opts in.
-    # Unaddressed companion-group input uses the official OpenAI Decisions API only.
-    # Missing credentials or an unavailable score do not start an ambient chat generation.
+    # Optional official OpenAI Decisions scoring for unaddressed companion-group input.
+    # Missing credentials or an unavailable score defer to the main model's reply decision.
     companion_decision_api_key: ${{ env.get('OPENAI_DECISIONS_API_KEY', '') }}
     companion_speaking_threshold: 75.0
     companion_decision_timeout: 5.0

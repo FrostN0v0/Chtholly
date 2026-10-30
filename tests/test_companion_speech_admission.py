@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import field, dataclass
 
+import httpx
 import pytest
 from satori import ChannelType
 from arclet.letoderea import Contexts
@@ -14,7 +15,9 @@ from plugins.llm_chat.models import ScopePersonaSelection
 from plugins.llm_chat.companion import store
 from utils.companion_core.speech import SpeechScore, SpeechGateResult
 from utils.companion_core.dialogue import DialogueDecision
+from plugins.llm_chat.companion.speech_gate import CompanionSpeechGate
 from plugins.llm_chat.companion.dialogue_models import CompanionDialogue
+from plugins.llm_chat.companion.decisions_client import DecisionsClient
 from plugins.llm_chat.companion.dialogue_manager import DialogueManager, DialogueOutcome
 
 pytest_plugins = ["companion_helpers"]
@@ -142,8 +145,10 @@ async def test_threshold_is_inclusive_after_quiet_batch_without_duplicate_delive
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["refused", "unavailable"])
-async def test_failed_assessment_consumes_batch_and_requires_fresh_input(companion_db, native_transport, status):
+@pytest.mark.parametrize(("status", "admitted"), [("refused", True), ("unavailable", True), ("ineligible", False)])
+async def test_unscored_admission_preserves_fallback_and_deduplication(
+    companion_db, native_transport, status, admitted
+):
     native_scope = await enable(companion_db)
     clock, assessments, batches = Clock(), [], []
 
@@ -162,7 +167,11 @@ async def test_failed_assessment_consumes_batch_and_requires_fresh_input(compani
         clock.advance(seconds=2)
         await settle(manager)
         assert len(assessments) == 1
-        assert batches == []
+        assert len(batches) == int(admitted)
+        if admitted:
+            assert batches[0].inputs[0].session is original
+            assert batches[0].inputs[0].speech.status == status
+            assert batches[0].inputs[0].speech.score is None
         assert not manager.active(native_scope.id)
         for _ in range(2):
             clock.advance(hours=1)
@@ -170,15 +179,15 @@ async def test_failed_assessment_consumes_batch_and_requires_fresh_input(compani
         assert await manager.admit(original, Contexts(), directed=False)
         await settle(manager)
         assert len(assessments) == 1
-        assert batches == []
+        assert len(batches) == int(admitted)
         fresh = native_transport.session(message="fresh-ambient")
         assert await manager.admit(fresh, Contexts(), directed=False)
         clock.advance(seconds=2)
         await settle(manager)
         assert len(assessments) == 2
         assert [item.session for item in assessments[1]] == [fresh]
-        assert len(batches) == 1
-        assert [item.session for item in batches[0].inputs] == [fresh]
+        assert len(batches) == int(admitted) + 1
+        assert [item.session for item in batches[-1].inputs] == [fresh]
         assert native_transport.network.wire == []
     finally:
         await manager.aclose()
@@ -266,8 +275,11 @@ async def test_delayed_scope_gate_cannot_block_urgent_input_or_another_group(com
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("allowed", [False, True])
-async def test_live_supplement_needs_approval_for_push_and_pull_paths(companion_db, native_transport, allowed):
+@pytest.mark.parametrize("assessment", ["low", "scored", "unavailable"])
+async def test_live_supplement_needs_score_or_fallback_for_push_and_pull_paths(
+    companion_db, native_transport, assessment
+):
+    allowed = assessment != "low"
     native_scope = await enable(companion_db)
     clock, batches, accepted = Clock(), [], []
     entered, release_runner = asyncio.Event(), asyncio.Event()
@@ -306,7 +318,11 @@ async def test_live_supplement_needs_approval_for_push_and_pull_paths(companion_
         assert [item.session for item in call.inputs] == [live]
         assert await batches[0].admit_live() == ()
         assert accepted == []
-        call.result = scored(3 if allowed else 2, context='{"prior_group_fact":"A short pause."}')
+        call.result = (
+            SpeechGateResult("unavailable", None, 75)
+            if assessment == "unavailable"
+            else scored(3 if allowed else 2, context='{"prior_group_fact":"A short pause."}')
+        )
         if not allowed:
             probe = native_transport.session(message="rejection-capacity-probe")
             probe_task = asyncio.create_task(manager.admit(probe, Contexts(), directed=False))
@@ -340,7 +356,8 @@ async def test_live_supplement_needs_approval_for_push_and_pull_paths(companion_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["incoming", "edit"])
-async def test_incoming_or_edit_invalidates_a_late_positive_assessment(companion_db, native_transport, change):
+@pytest.mark.parametrize("late_status", ["scored", "unavailable"])
+async def test_incoming_or_edit_invalidates_late_admission(companion_db, native_transport, change, late_status):
     native_scope = await enable(companion_db)
     clock, batches = Clock(), []
     gate = ControlledGate(ignore_cancellation=True)
@@ -356,6 +373,8 @@ async def test_incoming_or_edit_invalidates_a_late_positive_assessment(companion
         clock.advance(seconds=2)
         manager.wake()
         first = await gate.next()
+        if late_status == "unavailable":
+            first.result = SpeechGateResult("unavailable", None, 75)
         if change == "incoming":
             changed = native_transport.session(message="new-input", content="A later group fact")
             assert await manager.admit(changed, Contexts(), directed=False)
@@ -384,7 +403,8 @@ async def test_incoming_or_edit_invalidates_a_late_positive_assessment(companion
 
 
 @pytest.mark.asyncio
-async def test_generation_boundary_invalidates_late_live_assessment(companion_db, native_transport):
+@pytest.mark.parametrize("late_status", ["scored", "unavailable"])
+async def test_generation_boundary_invalidates_late_live_assessment(companion_db, native_transport, late_status):
     native_scope = await enable(companion_db)
     clock, batches, accepted = Clock(), [], []
     entered, release_runner = asyncio.Event(), asyncio.Event()
@@ -407,6 +427,8 @@ async def test_generation_boundary_invalidates_late_live_assessment(companion_db
         clock.advance(seconds=2)
         manager.wake()
         first = await gate.next()
+        if late_status == "unavailable":
+            first.result = SpeechGateResult("unavailable", None, 75)
         release_runner.set()
         async with asyncio.timeout(5):
             while await batches[0].valid():
@@ -431,7 +453,10 @@ async def test_generation_boundary_invalidates_late_live_assessment(companion_db
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["mode", "persona", "unload"])
-async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(companion_db, native_transport, change):
+@pytest.mark.parametrize("late_status", ["scored", "unavailable"])
+async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(
+    companion_db, native_transport, change, late_status
+):
     native_scope = await enable(companion_db)
     clock, batches = Clock(), []
     gate = ControlledGate(ignore_cancellation=True)
@@ -447,6 +472,8 @@ async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(com
         clock.advance(seconds=2)
         manager.wake()
         call = await gate.next()
+        if late_status == "unavailable":
+            call.result = SpeechGateResult("unavailable", None, 75)
         if change == "unload":
             stopping = asyncio.create_task(manager.aclose())
         else:
@@ -480,14 +507,17 @@ async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(com
 
 
 @pytest.mark.asyncio
-async def test_approved_ambient_unknown_delivery_is_never_replayed_on_wakeup(companion_db, native_transport):
+@pytest.mark.parametrize("assessment", ["scored", "unavailable"])
+async def test_admitted_ambient_unknown_delivery_is_never_replayed_on_wakeup(
+    companion_db, native_transport, assessment
+):
     native_scope = await enable(companion_db)
     clock, assessments, batches = Clock(), [], []
     native_transport.network.outcome = "unknown"
 
     async def gate(_scope, _mode, inputs):
         assessments.append(inputs)
-        return scored()
+        return scored() if assessment == "scored" else SpeechGateResult("unavailable", None, 75)
 
     async def runner(batch):
         batches.append(batch)
@@ -516,3 +546,60 @@ async def test_approved_ambient_unknown_delivery_is_never_replayed_on_wakeup(com
         assert not manager.active(native_scope.id)
     finally:
         await manager.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["missing", "timeout", "http_error", "invalid_response", "refused"])
+async def test_missing_or_failed_official_assessment_reaches_main_runner_once(companion_db, native_transport, failure):
+    native_scope = await enable(companion_db)
+    clock, requests, batches = Clock(), [], []
+
+    async def provider(request):
+        requests.append(request.url)
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        if failure == "http_error":
+            return httpx.Response(503, json={"error": {"code": "unavailable"}})
+        if failure == "refused":
+            return httpx.Response(200, json={"answers": [{"type": "refusal", "name": "speak"}]})
+        return httpx.Response(200, json={"answers": []})
+
+    async def runner(batch):
+        batches.append(batch)
+        receipts = await batch.session.send("A response chosen by the main runner")
+        return DialogueOutcome(DialogueDecision("end"), confirmed_deliveries=len(receipts))
+
+    settings = config(
+        companion_decision_api_key=None if failure == "missing" else "synthetic-fallback-key",
+        companion_decision_timeout=0.2,
+    )
+    async with httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as http:
+        client = DecisionsClient(client=http)
+        gate = CompanionSpeechGate(settings, client=client, perception_provider=lambda: None)
+        manager = DialogueManager(settings, runner, clock=clock, session_factory=companion_db.factory, speech_gate=gate)
+        source = native_transport.session(message="fallback-source")
+        try:
+            await manager.admit(source, Contexts({"$event": source.event}), directed=False)
+            clock.advance(seconds=2)
+            await settle(manager)
+            assert len(batches) == 1
+            item = batches[0].inputs[0]
+            assert item.session is source
+            assert item.ctx["$event"] is source.event
+            assert item.speech.status == ("refused" if failure == "refused" else "unavailable")
+            assert item.speech.score is None
+            assert not item.speech.allowed
+            assert len(requests) == int(failure != "missing")
+            assert len(native_transport.network.wire) == 1
+            assert len(native_transport.network.receipts) == 1
+            assert not manager.active(native_scope.id)
+            await manager.admit(source, Contexts(), directed=False)
+            clock.advance(hours=1)
+            await settle(manager)
+            assert len(batches) == 1
+            assert len(native_transport.network.wire) == 1
+            assert len(requests) == int(failure != "missing")
+        finally:
+            await manager.aclose()
+            await gate.aclose()
+            await client.aclose()

@@ -16,7 +16,7 @@ MAX_SPEECH_EVIDENCE_CHARS = 24000
 MAX_DECISIONS_RESPONSE_BYTES = 65536
 DECISIONS_MODEL = "gpt-6-luna"
 
-SpeechStatus = Literal["scored", "refused", "unavailable"]
+SpeechStatus = Literal["scored", "refused", "unavailable", "ineligible"]
 SpeechErrorCode = Literal["refused", "unavailable", "invalid_response"]
 
 _ERROR_MESSAGES = {
@@ -93,7 +93,7 @@ class SpeechGateResult:
     context: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        if not isinstance(self.status, str) or self.status not in {"scored", "refused", "unavailable"}:
+        if not isinstance(self.status, str) or self.status not in {"scored", "refused", "unavailable", "ineligible"}:
             raise ValueError("Invalid companion speech result status")
         if self.status == "scored":
             if not isinstance(self.score, SpeechScore):
@@ -108,6 +108,7 @@ class SpeechGateResult:
 
     @property
     def allowed(self) -> bool:
+        """A valid score meets the threshold; absence never becomes a positive score."""
         return self.status == "scored" and self.score is not None and self.score.score >= self.threshold
 
 

@@ -88,8 +88,8 @@ def test_score_and_result_are_immutable_and_context_is_not_repr_material():
         result.threshold = 0
 
 
-@pytest.mark.parametrize("status", ["refused", "unavailable"])
-def test_unscored_result_never_admits_even_at_zero_threshold(status):
+@pytest.mark.parametrize("status", ["refused", "unavailable", "ineligible"])
+def test_unscored_result_never_passes_the_scoring_threshold(status):
     result = SpeechGateResult(status=status, score=None, threshold=0)
     assert not result.allowed
     assert result.score is None
