@@ -9,7 +9,7 @@ _CONFIG_SCHEMA_TEXT = {
     "default_persona": ("默认角色", "未选择角色或已选角色被删除时使用的角色键，必须存在于角色配置中。"),
     "personas": ("角色配置", "按唯一角色键配置名称、人格、外观与配套参考图；在聊天中使用 llmchat persona 切换。"),
     "companion_decision_api_key": (
-        "OpenAI Decisions API Key",
+        "OpenAI Decisions API \u5bc6\u94a5",
         (
             "\u4ec5\u8bbf\u95ee OpenAI \u5b98\u65b9 Decisions API\uff0c\u4e0d\u590d\u7528\u804a\u5929\u7f51\u5173\u3002"
             "\u8bf7\u4f7f\u7528 OPENAI_DECISIONS_API_KEY \u73af\u5883\u53d8\u91cf\u5f15\u7528\u3002"
@@ -104,6 +104,20 @@ _CONFIG_SCHEMA_TEXT = {
     "session_handoff_max_chars": ("交接结果字符上限", "持久化结构化会话交接的最大字符数。"),
     "archived_session_read_limit": ("归档会话读取上限", "模型单次查询最多返回的归档会话数量。"),
     "event_payload_delivery_max_chars": ("事件内容返回上限", "模型单次读取已存事件内容时允许返回的最大字符数。"),
+    "ask_enabled": (
+        "\u6301\u4e45\u5316\u8ffd\u95ee",
+        (
+            "\u5141\u8bb8\u5728\u771f\u5b9e\u6210\u5458\u5bf9\u8bdd\u4e2d\u4fdd\u5b58\u8ffd\u95ee"
+            "\u5e76\u7b49\u5f85\u56de\u7b54\uff1b\u7b49\u5f85\u65f6\u4e0d\u8f6e\u8be2\u6a21\u578b\u3002"
+        ),
+    ),
+    "ask_expiry_hours": (
+        "\u8ffd\u95ee\u6709\u6548\u671f",
+        (
+            "\u672a\u56de\u7b54\u95ee\u9898\u7684\u6709\u6548\u5c0f\u65f6\u6570\uff081\u2013168\uff09\uff0c"
+            "\u9ed8\u8ba4 24 \u5c0f\u65f6\uff1b\u8fc7\u671f\u4e0d\u4f1a\u81ea\u52a8\u56de\u7b54\u6216\u91cd\u53d1\u3002"
+        ),
+    ),
     "web_artifacts_public_url": (
         "\u7f51\u9875\u4f5c\u54c1\u516c\u7f51\u5730\u5740",
         "\u72ec\u7acb\u7684 HTTPS \u9884\u89c8\u57df\u540d"
@@ -316,6 +330,7 @@ def localize_llm_chat_schema(schema: dict[str, Any]) -> dict[str, Any]:
     properties["companion_decision_timeout"].update(exclusiveMinimum=0, maximum=30)
     properties["companion_daily_contacts"].update(minimum=0)
     properties["channel_context_messages"].update(minimum=1, maximum=50)
+    properties["ask_expiry_hours"].update(minimum=1, maximum=168)
     persona_ref = properties["personas"]["additionalProperties"]["$ref"]
     persona_name = persona_ref.rsplit("/", 1)[-1].replace("~1", "/").replace("~0", "~")
     persona_schema = schema.get("$defs", {}).get(persona_name)

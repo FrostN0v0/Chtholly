@@ -152,6 +152,8 @@ plugins:
     session_handoff_max_chars: 6000
     archived_session_read_limit: 10
     event_payload_delivery_max_chars: 12000
+    ask_enabled: true
+    ask_expiry_hours: 24  # 1-168; waiting releases the model and never auto-replays work.
     web_artifacts_public_url: ${{ env.get('WEB_ARTIFACT_PUBLIC_ORIGIN', '') }}
     web_artifacts_capture_url: http://127.0.0.1:8131/internal/capture
     web_artifacts_capture_token: ${{ env.get('WEB_ARTIFACT_CAPTURE_TOKEN', '') }}

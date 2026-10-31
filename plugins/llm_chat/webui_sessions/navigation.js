@@ -3,24 +3,37 @@
 (function defineSessionTree(global) {
   function create(hooks) {
     const { node, button, date, label, personaName, selectSession } = hooks;
+    const entries = new Map();
     function render(target, data) {
       const focused = target.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
       const scroll = target.scrollTop;
-      target.replaceChildren();
-      if (!data.scope) { target.append(node("p", "empty", "\u8bf7\u9009\u62e9\u9891\u9053")); return; }
+      if (!data.scope) { entries.clear(); target.replaceChildren(node("p", "empty", "请选择频道")); return; }
       const sessions = data.sessions.filter((session) => (session.purpose || "chat") === "chat" && !session.reminder_task_ref)
         .sort((a, b) => data.newestFirst ? b.sequence - a.sequence : a.sequence - b.sequence);
+      const wanted = new Set(sessions.map((session) => session.session_ref));
+      for (const [ref, row] of entries) if (!wanted.has(ref)) { row.root.remove(); entries.delete(ref); }
+      for (const placeholder of target.querySelectorAll(".empty")) placeholder.remove();
+      let previous = null;
       for (const session of sessions) {
-        const item = button("", () => selectSession(session), "list-item session-entry");
-        item.dataset.focusKey = `session:${session.session_ref}`;
-        item.dataset.recordKey = session.session_ref;
+        let row = entries.get(session.session_ref);
+        if (!row) {
+          row = { item: session };
+          row.root = button("", () => selectSession(row.item), "list-item session-entry");
+          row.root.dataset.focusKey = `session:${session.session_ref}`; row.root.dataset.recordKey = session.session_ref;
+          const heading = node("div", "item-heading");
+          row.title = node("strong"); row.status = node("span", "badge"); heading.append(row.title, row.status);
+          row.time = node("p", "muted"); row.count = node("span", "muted");
+          row.root.append(heading, row.time, row.count); entries.set(session.session_ref, row);
+        }
+        row.item = session;
         const selected = session.session_ref === data.session?.session_ref;
-        item.classList.toggle("is-active", selected);
-        item.setAttribute("aria-current", String(selected));
-        const heading = node("div", "item-heading");
-        heading.append(node("strong", "", `#${session.sequence} \u00b7 ${personaName(session.persona)}`), node("span", "badge", label(session.status)));
-        item.append(heading, node("p", "muted", date(session.created_at)), node("span", "muted", `${session.turn_count ?? "?"} \u8f6e\u5bf9\u8bdd`));
-        target.append(item);
+        row.root.classList.toggle("is-active", selected); row.root.setAttribute("aria-current", String(selected));
+        const update = (target, value) => { if (target.textContent !== value) target.textContent = value; };
+        update(row.title, `#${session.sequence} · ${personaName(session.persona)}`);
+        update(row.status, label(session.status)); update(row.time, date(session.created_at)); update(row.count, `${session.turn_count ?? "?"} 轮对话`);
+        const expected = previous ? previous.nextElementSibling : target.firstElementChild;
+        if (row.root !== expected) target.insertBefore(row.root, expected);
+        previous = row.root;
       }
       if (!sessions.length) target.append(node("p", "empty", "\u6682\u65e0\u666e\u901a\u4f1a\u8bdd"));
       if (focused) [...target.querySelectorAll("[data-focus-key]")].find((item) => item.dataset.focusKey === focused)?.focus({ preventScroll: true });
@@ -48,23 +61,24 @@
 
     function cancel() {
       ++version; controller.abort(); controller = new AbortController(); busy = false;
-      for (const row of rows.values()) row.pending = false;
+      for (const row of rows.values()) { row.controller?.abort(); row.pending = false; }
       renderControls();
     }
     async function expand(row) {
       if (row.pending || row.loaded) return;
       const generation = version;
-      const signal = controller.signal;
+      row.controller?.abort(); row.controller = new AbortController();
+      const signal = AbortSignal.any([controller.signal, row.controller.signal]);
       row.pending = true;
       row.body.replaceChildren(node("p", "muted", "\u6b63\u5728\u8bfb\u53d6\u5386\u53f2\u8bb0\u5f55\u2026"));
       try {
         const review = await loadReview(scopeRef, row.item.review_ref, signal);
-        if (generation !== version) return;
+        if (generation !== version || signal.aborted || !row.root.open) return;
         row.review = review;
         row.body.replaceChildren(renderReview(review, null));
         if (review.native_turn?.turn_ref) {
           const bundle = await loadBundle(review.native_turn.turn_ref, signal);
-          if (generation !== version) return;
+          if (generation !== version || signal.aborted || !row.root.open) return;
           row.body.replaceChildren(renderReview(review, null, bundle));
         }
         row.loaded = true;
@@ -86,7 +100,9 @@
       if (focus) [...controls.querySelectorAll("[data-focus-key]")].find((item) => item.dataset.focusKey === focus)?.focus({ preventScroll: true });
     }
     function renderItems() {
-      listing.replaceChildren();
+      const wanted = new Set(items.map((item) => item.review_ref));
+      for (const [ref, row] of rows) if (!wanted.has(ref)) { row.controller?.abort(); row.root.remove(); rows.delete(ref); }
+      for (const placeholder of listing.querySelectorAll(".archive-state")) placeholder.remove();
       for (const item of items) {
         let row = rows.get(item.review_ref);
         if (!row) {
@@ -98,8 +114,17 @@
           const body = node("div", "review-history-detail");
           row = { item, root, body, pending: false, loaded: false };
           root.append(heading, body);
-          root.addEventListener("toggle", () => { if (root.open) expand(row).catch(showError); });
+          root.addEventListener("toggle", () => {
+            if (root.open) expand(row).catch(showError);
+            else { row.controller?.abort(); row.pending = false; }
+          });
           rows.set(item.review_ref, row);
+        }
+        else if (row.item.revision !== item.revision) {
+          row.controller?.abort(); row.item = item; row.loaded = false; row.pending = false;
+          const heading = row.root.querySelector("summary");
+          heading.replaceChildren(node("strong", "", item.decision_summary || item.reason || "未归属历史复盘"), badge(item.status), node("span", "muted", date(item.started_at)));
+          if (row.root.open) expand(row).catch(showError);
         }
         listing.append(row.root);
       }

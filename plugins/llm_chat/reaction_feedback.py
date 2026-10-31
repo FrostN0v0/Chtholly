@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Literal, Protocol
 import asyncio
+from weakref import WeakValueDictionary
 from contextlib import suppress, contextmanager
 from contextvars import ContextVar
 from dataclasses import field, dataclass
@@ -24,6 +25,28 @@ ReactionStage = Literal[
 ]
 TerminalReactionStage = Literal["success", "partial", "failed", "declined"]
 WarningSink = Callable[[str], object]
+
+
+class ReactionFeedback(Protocol):
+    """Native turn feedback, including an applied-input fan-out."""
+
+    @property
+    def terminal(self) -> bool: ...
+
+    async def set_stage(self, stage: ReactionStage) -> None: ...
+
+    async def tool_started(self, tool_name: str) -> None: ...
+
+    async def tool_failed(self) -> None: ...
+
+    async def finish(self, stage: TerminalReactionStage) -> None: ...
+
+    async def finish_silent(self) -> None: ...
+
+    async def clear_transient(self) -> None: ...
+
+    async def aclose(self) -> None: ...
+
 
 _REACTION_TIMEOUT_SECONDS = 2.0
 _REACTION_EMOJIS: dict[ReactionStage, str] = {
@@ -80,6 +103,36 @@ _MEDIA_TOOLS = frozenset(
 _LLONEBOT_REACTION_BACKENDS: dict[tuple[str, str], bool] = {}
 
 
+ReactionTarget = tuple[str, str, str, str]
+
+
+def reaction_target(session: Session) -> ReactionTarget | None:
+    """Return the real protocol message target, never a user/channel surrogate."""
+    message = getattr(getattr(session, "event", None), "message", None)
+    message_id = getattr(message, "id", None)
+    if message_id is None or not str(message_id):
+        return None
+    return (
+        str(session.account.platform),
+        str(session.account.self_id),
+        str(session.channel.id),
+        str(message_id),
+    )
+
+
+@dataclass(slots=True, weakref_slot=True)
+class _ReactionOwnership:
+    owner: object
+    emoji: str | None = None
+    api_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+# Weak slots avoid retaining completed turns or framework Sessions. Overlapping
+# owners share the protocol lock and the actual last applied emoji, so an old
+# in-flight create can settle before its replacement updates that same message.
+_REACTION_OWNERS: WeakValueDictionary[ReactionTarget, _ReactionOwnership] = WeakValueDictionary()
+
+
 def _tool_stage(tool_name: str) -> ReactionStage:
     if tool_name in _RESEARCH_TOOLS:
         return "researching"
@@ -95,7 +148,8 @@ class MessageReactionFeedback:
     session: Session
     warn: WarningSink
     timeout_seconds: float = _REACTION_TIMEOUT_SECONDS
-    _current_emoji: str | None = field(default=None, init=False)
+    _owner: object = field(default_factory=object, init=False)
+    _ownership: _ReactionOwnership | None = field(default=None, init=False)
     _disabled: bool = field(default=False, init=False)
     _terminal: bool = field(default=False, init=False)
     _terminal_applied: bool = field(default=False, init=False)
@@ -103,11 +157,13 @@ class MessageReactionFeedback:
     _pending_stage: ReactionStage | None = field(default=None, init=False)
     _worker: asyncio.Task[None] | None = field(default=None, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
-    _api_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
 
     async def set_stage(self, stage: ReactionStage) -> None:
         async with self._lock:
             if self._terminal or self._closed or self._disabled:
+                return
+            self._claim_target_locked()
+            if not self._owns_target():
                 return
             self._pending_stage = stage
             self._ensure_worker_locked()
@@ -118,6 +174,22 @@ class MessageReactionFeedback:
     def terminal(self) -> bool:
         return self._terminal
 
+    def _claim_target_locked(self) -> None:
+        if self._ownership is not None:
+            return
+        target = reaction_target(self.session)
+        ownership = _REACTION_OWNERS.get(target) if target is not None else None
+        if ownership is None:
+            ownership = _ReactionOwnership(self._owner)
+            if target is not None:
+                _REACTION_OWNERS[target] = ownership
+        else:
+            ownership.owner = self._owner
+        self._ownership = ownership
+
+    def _owns_target(self) -> bool:
+        return self._ownership is not None and self._ownership.owner is self._owner
+
     async def tool_started(self, tool_name: str) -> None:
         await self.set_stage(_tool_stage(tool_name))
 
@@ -126,8 +198,9 @@ class MessageReactionFeedback:
 
     async def finish(self, stage: TerminalReactionStage) -> None:
         async with self._lock:
-            if self._terminal:
+            if self._terminal or self._closed:
                 return
+            self._claim_target_locked()
             self._terminal = True
             self._pending_stage = None
             worker = self._worker
@@ -138,7 +211,7 @@ class MessageReactionFeedback:
     async def finish_silent(self) -> None:
         """End successfully without replacing transient feedback with another reaction."""
         async with self._lock:
-            if self._terminal:
+            if self._terminal or self._closed:
                 return
             self._terminal = True
             self._pending_stage = None
@@ -216,12 +289,15 @@ class MessageReactionFeedback:
         await asyncio.gather(worker, return_exceptions=True)
 
     async def _apply_stage(self, stage: ReactionStage, *, terminal: bool) -> None:
+        ownership = self._ownership
+        if ownership is None:
+            return
         emoji_id = _REACTION_EMOJIS[stage]
-        async with self._api_lock:
+        async with ownership.api_lock:
             async with self._lock:
-                if self._disabled or self._closed or (not terminal and self._terminal):
+                if not self._owns_target() or self._disabled or self._closed or (not terminal and self._terminal):
                     return
-                current_emoji = self._current_emoji
+                current_emoji = ownership.emoji
                 if current_emoji == emoji_id:
                     return
 
@@ -233,9 +309,8 @@ class MessageReactionFeedback:
                 ):
                     return
                 async with self._lock:
-                    if self._current_emoji == current_emoji:
-                        self._current_emoji = None
-                    if self._disabled or self._closed or (not terminal and self._terminal):
+                    ownership.emoji = None
+                    if not self._owns_target() or self._disabled or self._closed or (not terminal and self._terminal):
                         return
                     if not terminal and self._pending_stage is not None:
                         stage = self._pending_stage
@@ -248,23 +323,25 @@ class MessageReactionFeedback:
                 stage=stage,
             ):
                 return
-            async with self._lock:
-                self._current_emoji = emoji_id
+            # Even if replaced during IO, record the true protocol state before
+            # the replacement obtains this slot's shared API lock.
+            ownership.emoji = emoji_id
 
     async def _clear_current(self, *, stage: str) -> None:
-        async with self._api_lock:
+        ownership = self._ownership
+        if ownership is None:
+            return
+        async with ownership.api_lock:
             async with self._lock:
-                if self._disabled or self._current_emoji is None:
+                if not self._owns_target() or self._disabled or ownership.emoji is None:
                     return
-                current_emoji = self._current_emoji
+                current_emoji = ownership.emoji
             if await self._call(
                 self._delete_reaction(current_emoji),
                 action="delete",
                 stage=stage,
             ):
-                async with self._lock:
-                    if self._current_emoji == current_emoji:
-                        self._current_emoji = None
+                ownership.emoji = None
 
     async def _create_reaction(self, emoji_id: str) -> None:
         if await self._uses_llonebot_reactions():
@@ -336,14 +413,14 @@ class MessageReactionFeedback:
         return True
 
 
-_ACTIVE_REACTION_FEEDBACK: ContextVar[MessageReactionFeedback | None] = ContextVar(
+_ACTIVE_REACTION_FEEDBACK: ContextVar[ReactionFeedback | None] = ContextVar(
     "llm_chat_reaction_feedback",
     default=None,
 )
 
 
 @contextmanager
-def llm_chat_reaction_scope(feedback: MessageReactionFeedback) -> Iterator[None]:
+def llm_chat_reaction_scope(feedback: ReactionFeedback) -> Iterator[None]:
     token = _ACTIVE_REACTION_FEEDBACK.set(feedback)
     try:
         yield
@@ -351,7 +428,7 @@ def llm_chat_reaction_scope(feedback: MessageReactionFeedback) -> Iterator[None]
         _ACTIVE_REACTION_FEEDBACK.reset(token)
 
 
-def current_reaction_feedback() -> MessageReactionFeedback | None:
+def current_reaction_feedback() -> ReactionFeedback | None:
     return _ACTIVE_REACTION_FEEDBACK.get()
 
 

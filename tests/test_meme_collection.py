@@ -10,6 +10,7 @@ import base64
 from typing import Any, cast
 import asyncio
 from pathlib import Path
+from datetime import datetime
 from tempfile import TemporaryDirectory
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -55,10 +56,11 @@ from plugins.llm_chat import (
     image_tags as image_tags_module,
     meme_store as meme_store_module,
     agno_compat as agno_compat_module,
+    agent_events as agent_events_module,
 )
 from plugins.llm_chat.tools import tag_image as tag_image_tool_module
 from plugins.llm_chat.config import LLMChatConfig
-from plugins.llm_chat.models import ImageTag, Conversation
+from plugins.llm_chat.models import ImageTag, AgentTurn, ChatScope, AgentEvent, Conversation, ContextSession
 from plugins.llm_chat.persona import store as persona_store_module
 from plugins.llm_chat.meme_store import (
     MemeImportError,
@@ -69,18 +71,29 @@ from plugins.llm_chat.meme_store import (
 )
 from plugins.llm_chat.web.policy import DEFAULT_WEB_ACCESS_LIMITS
 from plugins.llm_chat.chat_context import register_message_image_inputs
-from plugins.llm_chat.image_inputs import ImageInputs, ImageSnapshot, ImageInputError, image_inputs_scope
+from plugins.llm_chat.image_inputs import (
+    ImageInputs,
+    ImageSnapshot,
+    ImageInputError,
+    image_inputs_scope,
+    current_image_inputs,
+)
 from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
 from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
 from plugins.llm_chat.prepared_media import prepared_media_scope
 from plugins.llm_chat.core.tool_trace import ToolTraceRecorder, llm_chat_tool_trace_scope
+from plugins.llm_chat.image_resources import blobs, store as resource_store
 from plugins.llm_chat.runtime_context import llm_chat_context_scope
+from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 from plugins.llm_chat.core.image_source import IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
 from plugins.llm_chat.tools._image_catalog import ImageCatalog
+from plugins.llm_chat.image_resources.models import ImageResource, ImageResourceBlob
 from plugins.llm_chat.core.image_tag_metadata import (
     image_tag_catalog_summary,
     normalize_generated_image_tags,
 )
+from plugins.llm_chat.conversation_journal.store import observe_message
+from plugins.llm_chat.conversation_journal.projection import project
 
 sys.modules.pop("plugins.llm_chat", None)
 if getattr(_PLUGINS, "llm_chat", None) is _PACKAGE:
@@ -127,7 +140,33 @@ async def _import_snapshot(config: LLMChatConfig, session: Session, image: Image
 
 
 @asynccontextmanager
-async def _input_scope(session: Session, root: Path) -> AsyncIterator[ImageInputs]:
+async def _input_scope(
+    session: Session, root: Path, session_factory: async_sessionmaker[Any]
+) -> AsyncIterator[ImageInputs]:
+    async with session_factory() as db, db.begin():
+        scope = await db.get(ChatScope, 1)
+        assert scope is not None
+        await observe_message(
+            db,
+            scope=scope,
+            native_message_id=str(session.event.message.id),
+            direction="incoming",
+            speaker_id=str(session.user.id),
+            speaker_name="User",
+            projection=project(session.elements),
+            observed_at=datetime.utcnow(),
+        )
+        if session.quote is not None:
+            await observe_message(
+                db,
+                scope=scope,
+                native_message_id=str(session.quote.id),
+                direction="incoming",
+                speaker_id="quoted-user",
+                speaker_name="Quoted user",
+                projection=project(session.quote.children),
+                observed_at=datetime.utcnow(),
+            )
     inputs = ImageInputs(attachment_root=root)
     register_message_image_inputs(session, inputs)
     try:
@@ -156,6 +195,19 @@ async def meme_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+    async with session_factory() as database, database.begin():
+        database.add(ChatScope(id=1, platform="test", account_id="bot", channel_id="channel"))
+        database.add(ContextSession(id=20, scope_id=1, sequence=1))
+        database.add(
+            AgentTurn(id=30, session_id=20, sequence=1, user_id="user", user_name="User", trigger_message_id="input")
+        )
+    resource_root = tmp_path / "work-blobs"
+    original_root = blobs.resource_root
+    monkeypatch.setattr(resource_store, "get_session", session_factory)
+    monkeypatch.setattr(agent_events_module, "get_session", session_factory)
+    monkeypatch.setattr(blobs, "resource_root", lambda override=None: original_root(override or resource_root))
+    monkeypatch.setattr(resource_store, "resource_root", lambda override=None: original_root(override or resource_root))
+    await resource_store.initialize_image_resource_store(session_factory=session_factory, root=resource_root)
 
     state = SimpleNamespace(
         tag_result=normalize_generated_image_tags("reaction，sticker，happy"),
@@ -168,6 +220,10 @@ async def meme_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         state.visual_calls += 1
         return cast(str, state.tag_result)
 
+    async def fake_collection_vision(config: LLMChatConfig, data_url: str, *_args, **_kwargs) -> str:
+        tags = await meme_store_module.generate_image_tags(config, data_url)
+        return json.dumps({"suitable": True, "sensitive": False, "tags": tags})
+
     async def fake_embed_text(_config: object, text: str) -> list[float] | None:
         state.embedding_calls.append(text)
         return cast(list[float] | None, state.embedding_result)
@@ -175,6 +231,7 @@ async def meme_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(meme_store_module, "IMAGE_DIR", image_dir)
     monkeypatch.setattr(meme_store_module, "MEME_DIR", meme_dir)
     monkeypatch.setattr(meme_store_module, "generate_image_tags", fake_generate_image_tags)
+    monkeypatch.setattr(meme_store_module, "vision_completion", fake_collection_vision)
     monkeypatch.setattr(meme_store_module, "_indexed_root", None)
     monkeypatch.setattr(meme_store_module, "_digest_paths", {})
     monkeypatch.setattr(meme_store_module, "_import_lock", asyncio.Lock())
@@ -189,6 +246,8 @@ async def meme_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
             meme_dir=meme_dir,
             engine=engine,
             session_factory=session_factory,
+            resource_root=resource_root,
+            access=AgentAccessContext(1, 20, 30, "user", raw_user_text="collect this image"),
             state=state,
             config=LLMChatConfig(),
         )
@@ -768,7 +827,7 @@ class _RuntimeSession(Session[Any]):
         downloads: dict[str, bytes | BaseException] | None = None,
     ) -> None:
         self.elements = MessageChain(direct or [])
-        self._quote = None if quoted is None else SimpleNamespace(children=quoted)
+        self._quote = None if quoted is None else SimpleNamespace(id="quoted", children=quoted)
         self.reply = cast(
             Any,
             None if quoted is None else SimpleNamespace(origin=SimpleNamespace(message=MessageChain(quoted))),
@@ -776,7 +835,11 @@ class _RuntimeSession(Session[Any]):
         self.downloads = downloads or {}
         channel = SimpleNamespace(id="channel")
         self.account = SimpleNamespace(platform="test", self_id="bot")
-        self.event = SimpleNamespace(user=SimpleNamespace(id="user"), channel=channel, message=None)
+        self.event = SimpleNamespace(
+            user=SimpleNamespace(id="user"),
+            channel=channel,
+            message=MessageObject(id="input", content=str(self.elements)),
+        )
         self.sent: list[Any] = []
 
     @property
@@ -796,7 +859,7 @@ class _RuntimeSession(Session[Any]):
 
 @pytest.mark.asyncio
 async def test_tag_image_scope_indexing_privacy_and_background_completion(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    meme_env: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     direct, quoted = Image.of(url="local://direct"), Image.of(url="local://quoted")
     session = cast(
@@ -807,35 +870,44 @@ async def test_tag_image_scope_indexing_privacy_and_background_completion(
             downloads={direct.src: _PNG_BYTES + b"direct", quoted.src: _PNG_BYTES + b"quoted"},
         ),
     )
-    async with _temporary_plugin(_TOOL_RUNTIME_PATH) as harness, _input_scope(session, tmp_path) as inputs:
+    meme_env.state.tag_result = normalize_generated_image_tags("secret reaction，secret sticker")
+    async with (
+        _temporary_plugin(_TOOL_RUNTIME_PATH) as harness,
+        _input_scope(session, tmp_path / "audit", meme_env.session_factory) as inputs,
+    ):
         target = _callable(harness.module, "tag_image")
         imported: list[ImageSnapshot] = []
 
-        async def fake_import(_config: LLMChatConfig, snapshot: ImageSnapshot) -> MemeImportResult:
+        async def record_import(_config: LLMChatConfig, snapshot: ImageSnapshot) -> MemeImportResult:
             imported.append(snapshot)
-            return MemeImportResult("created", "memes/secret.png", "secret tags")
+            return await import_meme_snapshot(meme_env.config, snapshot)
 
-        monkeypatch.setattr(harness.module.tag_image_context, "import_snapshot", fake_import)
+        monkeypatch.setattr(harness.module.tag_image_context, "import_snapshot", record_import)
         with pytest.raises(MemeImportError, match="outside an active"):
-            await target(session)
-        with llm_chat_delivery_scope(DeliveryState()):
-            result = await target(session, 2)
+            await target(session, inputs.input_ref(1))
+        with llm_chat_delivery_scope(DeliveryState()), agent_access_scope(meme_env.access):
+            result = await target(session, inputs.input_ref(2))
         assert imported[0].source == "quoted"
         assert imported[0].data == _PNG_BYTES + b"quoted"
         assert "secret" not in result
         assert "memes/" not in result
+        assert imported[0].resource_ref.startswith("asset_")
         release, settled = asyncio.Event(), asyncio.Event()
         settlement: list[dict[str, object]] = []
 
         async def slow_import(_config: LLMChatConfig, snapshot: ImageSnapshot) -> MemeImportResult:
             await release.wait()
             assert snapshot.data == _PNG_BYTES + b"direct"
-            return MemeImportResult("created", "memes/secret.png", "secret tags")
+            return await import_meme_snapshot(meme_env.config, snapshot)
+
+        original_settle = tag_image_tool_module.settle_background_tool_result
 
         async def settle_result(turn_id: int, execution_ref: str, **kwargs: object) -> bool:
+            updated = await original_settle(turn_id, execution_ref, **kwargs)
+            assert updated
             settlement.append({"turn_id": turn_id, "execution_ref": execution_ref, **kwargs})
             settled.set()
-            return True
+            return updated
 
         monkeypatch.setattr(harness.module.tag_image_context, "import_snapshot", slow_import)
         monkeypatch.setattr(tag_image_tool_module, "settle_background_tool_result", settle_result)
@@ -845,7 +917,7 @@ async def test_tag_image_scope_indexing_privacy_and_background_completion(
             ToolExecution(
                 tool_call_id="tag-pending",
                 tool_name="tag_image",
-                tool_args={"image_index": 1},
+                tool_args={"image_ref": inputs.input_ref(1)},
                 external_execution_required=True,
             )
         )
@@ -853,25 +925,59 @@ async def test_tag_image_scope_indexing_privacy_and_background_completion(
         context[ITEM_SESSION] = session
         with (
             llm_chat_delivery_scope(DeliveryState()),
-            agent_access_scope(AgentAccessContext(10, 20, 30, "user")),
+            agent_access_scope(meme_env.access),
             llm_chat_tool_trace_scope(recorder),
             llm_chat_context_scope(context),
         ):
             assert await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement])) is True
         pending = json.loads(requirement.external_execution_result)
-        assert pending["ok"]
+        assert pending["ok"], pending
         assert pending["data"]["status"] == "pending"
         event = recorder.events[0]
         assert (event.tool_call_id, event.status) == ("tag-pending", "pending")
+        audit = AgentTurnRecorder()
+        audit.record_tool_events(recorder.events)
+        await agent_events_module.persist_agent_events(meme_env.access.turn_id, audit.events)
+        async with meme_env.session_factory() as database:
+            pending_row = await database.scalar(select(AgentEvent).where(AgentEvent.event_type == "tool_result"))
+            assert pending_row is not None
+            assert pending_row.status == "pending"
+            pending_event_id = pending_row.id
         await inputs.aclose()
         release.set()
         await asyncio.wait_for(settled.wait(), timeout=1)
         assert settlement[0]["turn_id"] == 30
         assert settlement[0]["execution_ref"] == event.execution_ref
         assert (settlement[0]["status"], settlement[0]["effect"]) == ("succeeded", "confirmed")
+        async with meme_env.session_factory() as database:
+            completed_row = await database.get(AgentEvent, pending_event_id)
+            assert completed_row is not None
+            assert completed_row.execution_ref == event.execution_ref
+            assert (completed_row.status, completed_row.effect) == ("succeeded", "confirmed")
+            assert "secret" not in completed_row.payload_json
+            assert "memes/" not in completed_row.payload_json
+        assert sorted(path.read_bytes() for path in _stored_images(meme_env.meme_dir)) == sorted(
+            [_PNG_BYTES + b"direct", _PNG_BYTES + b"quoted"]
+        )
+        assert len(await _image_rows(meme_env.session_factory)) == 2
+        async with meme_env.session_factory() as database:
+            resources = list((await database.scalars(select(ImageResource))).all())
+            assert {(row.source, row.source_message_id, row.source_index) for row in resources} == {
+                ("direct", "input", 1),
+                ("quoted", "quoted", 1),
+            }
+            for resource in resources:
+                assert resource.source_message_ref
+                assert resource.source_revision == 1
+                blob = await database.get(ImageResourceBlob, resource.digest)
+                assert blob is not None
+                assert blobs.read_blob(blob.digest, blob.mime, blob.byte_count, root=meme_env.resource_root) in {
+                    _PNG_BYTES + b"direct",
+                    _PNG_BYTES + b"quoted",
+                }
         with llm_chat_delivery_scope(DeliveryState()):
             with pytest.raises(MemeImportError):
-                await target(session, 3)
+                await target(session, "image_" + "0" * 32)
 
 
 def _tool_call(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -909,7 +1015,7 @@ def _model_response(
 
 def _install_completion_script(
     monkeypatch: pytest.MonkeyPatch,
-    script: list[litellm.ModelResponse | BaseException],
+    script: list[litellm.ModelResponse | BaseException | Callable[[], litellm.ModelResponse]],
 ) -> list[dict[str, Any]]:
     payloads: list[dict[str, Any]] = []
     index = 0
@@ -923,6 +1029,8 @@ def _install_completion_script(
         index += 1
         if isinstance(outcome, BaseException):
             raise outcome
+        if callable(outcome):
+            return outcome()
         return outcome
 
     monkeypatch.setattr(llm_service_module.litellm, "acompletion", scripted_acompletion)
@@ -955,7 +1063,9 @@ async def test_collection_recovers_from_moderation_empty_choices_without_replayi
                 "litellm.InternalServerError: LiteLLM: provider returned a response with no 'choices'. "
                 "Raw keys: ['id', 'choices', 'moderation', 'usage']"
             ),
-            _model_response(tool_calls=[_tool_call("tag-recovery", "tag_image", {"image_index": 1})]),
+            lambda: _model_response(
+                tool_calls=[_tool_call("tag-recovery", "tag_image", {"image_ref": current_image_inputs().input_ref(1)})]
+            ),
             _model_response("Collection recovered."),
         ],
     )
@@ -979,7 +1089,7 @@ async def test_collection_recovers_from_moderation_empty_choices_without_replayi
 
     async with (
         _temporary_plugin(_TOOL_RUNTIME_PATH) as tool_runtime,
-        _input_scope(session, meme_env.image_dir.parent / "audit") as inputs,
+        _input_scope(session, meme_env.image_dir.parent / "audit", meme_env.session_factory) as inputs,
     ):
         monkeypatch.setattr(tool_runtime.module.image_catalog, "image_dir", meme_env.image_dir)
         monkeypatch.setattr(tool_runtime.module.image_catalog, "session_factory", meme_env.session_factory)
@@ -1002,10 +1112,14 @@ async def test_collection_recovers_from_moderation_empty_choices_without_replayi
             web_limits=DEFAULT_WEB_ACCESS_LIMITS,
             delivery_state=DeliveryState(),
             image_inputs=inputs,
+            agent_access=meme_env.access,
         )
 
     assert generation_module.response_content(response) == "Collection recovered."
     assert len(payloads) == 3
+    tool_messages = [message for message in payloads[2]["messages"] if message["role"] == "tool"]
+    assert len(tool_messages) == 1
+    assert json.loads(tool_messages[0]["content"])["ok"], tool_messages[0]["content"]
     recovery_payload = json.dumps(payloads[1:], ensure_ascii=False)
     assert "collect this image" in recovery_payload
     assert "[Image: reusable reaction]" in recovery_payload
@@ -1035,7 +1149,9 @@ async def test_scripted_collection_and_send_smoke(
     payloads = _install_completion_script(
         monkeypatch,
         [
-            _model_response(tool_calls=[_tool_call("tag-1", "tag_image", {"image_index": 1})]),
+            lambda: _model_response(
+                tool_calls=[_tool_call("tag-1", "tag_image", {"image_ref": current_image_inputs().input_ref(1)})]
+            ),
             _model_response("Visible collection reply"),
         ],
     )
@@ -1043,7 +1159,7 @@ async def test_scripted_collection_and_send_smoke(
 
     async with (
         _temporary_plugin(_TOOL_RUNTIME_PATH) as tool_runtime,
-        _input_scope(session, meme_env.image_dir.parent / "audit") as inputs,
+        _input_scope(session, meme_env.image_dir.parent / "audit", meme_env.session_factory) as inputs,
     ):
         monkeypatch.setattr(tool_runtime.module.image_catalog, "image_dir", meme_env.image_dir)
         monkeypatch.setattr(tool_runtime.module.image_catalog, "session_factory", meme_env.session_factory)
@@ -1059,6 +1175,7 @@ async def test_scripted_collection_and_send_smoke(
             web_limits=DEFAULT_WEB_ACCESS_LIMITS,
             delivery_state=DeliveryState(),
             image_inputs=inputs,
+            agent_access=meme_env.access,
         )
 
         final_text = generation_module.response_content(response)
@@ -1078,6 +1195,7 @@ async def test_scripted_collection_and_send_smoke(
         assert rows[0].file_path == relative_path
         tool_messages = [message for message in payloads[1]["messages"] if message["role"] == "tool"]
         assert len(tool_messages) == 1
+        assert json.loads(tool_messages[0]["content"])["ok"], tool_messages[0]["content"]
         assert "memes/1.png" not in tool_messages[0]["content"]
         assert meme_env.state.tag_result not in tool_messages[0]["content"]
 
@@ -1152,3 +1270,36 @@ async def test_scripted_collection_and_send_smoke(
                 ).scalars()
             )
         assert [row.content for row in sent_history] == ["Visible collection reply"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision",
+    [
+        {"suitable": False, "sensitive": False, "tags": ""},
+        {"suitable": True, "sensitive": True, "tags": "reaction"},
+        {"suitable": "true", "sensitive": False, "tags": "reaction"},
+    ],
+)
+async def test_snapshot_collection_checks_actual_pixels_and_rejects_unsuitable_or_private(
+    meme_env: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    decision: dict[str, object],
+) -> None:
+    original = _PNG_BYTES + b"actual-private-source"
+    inspected: list[bytes] = []
+
+    async def classify(_config, data_url: str, *_args, **_kwargs) -> str:
+        inspected.append(base64.b64decode(data_url.partition(",")[2]))
+        return json.dumps(decision)
+
+    monkeypatch.setattr(meme_store_module, "vision_completion", classify)
+    with pytest.raises(MemeImportError, match="privacy-safe"):
+        await _import_snapshot(
+            meme_env.config,
+            cast(Session, _MemeSession({"local://private": original})),
+            Image.of(url="local://private"),
+        )
+    assert inspected == [original]
+    assert not _stored_images(meme_env.meme_dir)
+    assert not await _image_rows(meme_env.session_factory)

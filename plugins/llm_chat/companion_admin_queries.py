@@ -10,13 +10,14 @@ from datetime import UTC, datetime
 from collections.abc import Mapping, Sequence
 
 from sqlalchemy import JSON, or_, and_, case, func, select, tuple_, type_coerce
+from sqlalchemy.orm import defer
 from entari_plugin_database import get_session
 
 from .models import AgentTurn, ChatScope, AgentEvent, ContextSession
 from .companion.types import CompanionCorruptState
 from .companion.models import CompanionMember, CompanionReview, CompanionContact, CompanionChatEvidence
 from .core.personality import validate_persona_key
-from .companion.evidence import has_member_input
+from .companion.evidence import has_member_inputs
 from .session_inspection import summarize_usage, project_model_calls
 from .companion.persistence import receipts
 from .companion_admin_projection import (
@@ -91,6 +92,7 @@ async def _native_turns(
     rows = (
         await db.execute(
             select(lease, AgentTurn, ContextSession)
+            .options(defer(AgentTurn.final_text), defer(ContextSession.handoff_json))
             .select_from(AgentEvent)
             .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
             .join(ContextSession, ContextSession.id == AgentTurn.session_id)
@@ -501,6 +503,8 @@ async def _evidence_links(
     pairs: set[tuple[str, int]],
     *,
     source_session_id: int | None = None,
+    events_by_turn: Mapping[int, Sequence[AgentEvent]] | None = None,
+    include_finished_at: bool = False,
 ) -> list[dict[str, object]]:
     if not pairs:
         return []
@@ -512,6 +516,7 @@ async def _evidence_links(
                 ContextSession.session_ref,
                 CompanionMember,
             )
+            .options(defer(AgentTurn.final_text))
             .select_from(CompanionChatEvidence)
             .join(AgentTurn, AgentTurn.id == CompanionChatEvidence.turn_id)
             .join(ContextSession, ContextSession.id == AgentTurn.session_id)
@@ -545,13 +550,15 @@ async def _evidence_links(
     scope = await db.get(ChatScope, review.scope_id)
     if scope is None:
         return []
+    authorized = await has_member_inputs(
+        db,
+        [(turn, member.user_id, member.platform_user_id) for _, turn, _, member in rows],
+        channel_id=scope.channel_id,
+        events_by_turn=events_by_turn,
+    )
     for member_ref, turn, session_ref, member in rows:
-        if (member_ref, turn.id) not in pairs or not await has_member_input(
-            db,
-            turn,
-            user_id=member.user_id,
-            platform_user_id=member.platform_user_id,
-            channel_id=scope.channel_id,
+        if (member_ref, turn.id) not in pairs or not authorized.get(
+            (turn.id, member.user_id, member.platform_user_id), False
         ):
             continue
         links.append(
@@ -561,12 +568,19 @@ async def _evidence_links(
                 "turn_ref": turn.turn_ref,
                 "sequence": turn.sequence,
                 "session_ref": session_ref,
+                **({"_finished_at": turn.finished_at} if include_finished_at else {}),
             }
         )
     return links[:1000]
 
 
-async def companion_review_detail(scope_ref: str, review_ref: str, *, session_factory: Any = None) -> dict[str, object]:
+async def companion_review_detail(
+    scope_ref: str,
+    review_ref: str,
+    *,
+    session_factory: Any = None,
+    preloaded_events: Sequence[AgentEvent] | None = None,
+) -> dict[str, object]:
     if not isinstance(review_ref, str) or not 1 <= len(review_ref) <= 200:
         raise CompanionAdminError("Unknown review_ref", code="review_not_found", status=404)
     async with (session_factory or get_session)() as db:
@@ -579,8 +593,15 @@ async def companion_review_detail(scope_ref: str, review_ref: str, *, session_fa
         if row is None:
             raise CompanionAdminError("Unknown review_ref", code="review_not_found", status=404)
         native = (await _native_turns(db, scope.id, [row])).get(row.lease_token)
-        grouped, audit_truncated = await _audits(db, [native[0].id] if native else [])
-        events = grouped.get(native[0].id, []) if native else []
+        if (
+            preloaded_events is not None
+            and native is not None
+            and all(event.turn_id == native[0].id for event in preloaded_events)
+        ):
+            events, audit_truncated = list(preloaded_events), set()
+        else:
+            grouped, audit_truncated = await _audits(db, [native[0].id] if native else [])
+            events = grouped.get(native[0].id, []) if native else []
         grouped_contacts, contact_truncated = await _contacts(db, scope.id, [row])
         contacts = grouped_contacts[row.lease_token]
         links = await _contact_links(db, contacts)
@@ -602,7 +623,12 @@ async def companion_review_detail(scope_ref: str, review_ref: str, *, session_fa
                 "proposal": proposal_view,
                 "events": records["events"],
                 "historical": True,
-                "evidence_turns": await _evidence_links(db, row, _evidence_pairs(state, proposal, contacts)),
+                "evidence_turns": await _evidence_links(
+                    db,
+                    row,
+                    _evidence_pairs(state, proposal, contacts),
+                    events_by_turn={native[0].id: events} if native else None,
+                ),
                 "changes": {
                     "life_before": state_view.get("life") if isinstance(state_view, Mapping) else None,
                     "life_proposed": proposal_view.get("life") if isinstance(proposal_view, Mapping) else None,

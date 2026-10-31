@@ -15,6 +15,7 @@ from ..models import AgentTurn, ChatScope, AgentEvent, ContextSession, Relations
 from .identity import resolve_relationship_owner
 from ..core.media import sanitize_assistant_history
 from ..core.types import JSONType
+from ..activity_changes import record_turn_change
 from ..companion.evidence import member_input_text, member_input_events, eligible_member_inputs
 
 _ELIGIBLE_OUTCOMES = frozenset({"completed", "silent", "declined"})
@@ -159,6 +160,7 @@ async def enqueue_relationship_evidence(
                     queued_at=now,
                 )
             )
+            await record_turn_change(db, turn_id)
             await db.commit()
         except IntegrityError:
             await db.rollback()

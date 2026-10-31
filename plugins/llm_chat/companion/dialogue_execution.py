@@ -7,17 +7,21 @@ from datetime import datetime
 from collections.abc import Mapping, Callable, Sequence
 
 from arclet.entari.const import ITEM_SESSION
+from arclet.entari.logger import log
 from arclet.letoderea.context import Contexts
 
 from ..config import LLMChatConfig
 from .internal import settle_owned
 from ..identity import resolve_chat_identity
 from ..steering import steering_scope
+from .reactions import AppliedInputReactionFeedback
 from .participants import CompanionParticipantRegistry, companion_participants_scope
 from .dialogue_control import dialogue_control_scope
 from .dialogue_manager import DialogueBatch, DialogueOutcome
 from .dialogue_steering import DialogueSteeringState
 from .dialogue_transport import dialogue_transport_scope
+
+_LOGGER = log.wrapper("[llm_chat.companion.dialogue]")
 
 
 async def run_dialogue_batch(
@@ -37,7 +41,8 @@ async def run_dialogue_batch(
         return await run_host_dialogue(captured, batch, tool_schemas=tool_schemas, clock=clock, runner=runner)
 
     root = next((item for item in batch.inputs if item.directed), batch.inputs[0])
-    state = DialogueSteeringState(root, batch.inputs, defer_input=batch.defer_input)
+    feedback = AppliedInputReactionFeedback(_LOGGER.warning)
+    state = DialogueSteeringState(root, batch.inputs, defer_input=batch.defer_input, feedback=feedback)
     for item in batch.inputs:
         if item is not root and not state.admit(item):
             raise RuntimeError("Initial companion input was not admitted")
@@ -73,11 +78,13 @@ async def run_dialogue_batch(
                 await root.session.event.gather(ctx)
             from ..chat_handler import handle_chat_turn
 
-            await handle_chat_turn(root.session, ctx, quiet=not root.directed, turn_config=captured)
+            await handle_chat_turn(root.session, ctx, quiet=not root.directed, turn_config=captured, feedback=feedback)
             prepared = state.prepared
             confirmed = prepared.delivery_state.confirmed_deliveries if prepared is not None else 0
             if prepared is not None and prepared.delivery_state.delivery_attempts > confirmed:
                 return DialogueOutcome(status="unknown", confirmed_deliveries=confirmed)
+            if state.status == "waiting_input":
+                return DialogueOutcome(status="waiting_input", confirmed_deliveries=confirmed)
             if state.status in {"completed", "silent", "declined"}:
                 return DialogueOutcome(control.decision, confirmed_deliveries=confirmed)
             return DialogueOutcome(
@@ -85,5 +92,8 @@ async def run_dialogue_batch(
                 confirmed_deliveries=confirmed,
             )
     finally:
-        state.defer_unprepared_inputs()
-        await settle_owned(state.aclose())
+        try:
+            state.defer_unprepared_inputs()
+            await settle_owned(state.aclose())
+        finally:
+            await settle_owned(feedback.aclose())

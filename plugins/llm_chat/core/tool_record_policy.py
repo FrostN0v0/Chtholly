@@ -29,6 +29,8 @@ _PROJECTED_RESULT_TOOLS = {
     "get_channel_avatar",
     "find_channel_participants",
     "list_image_resources",
+    "list_image_assets",
+    "acquire_image_resource",
     "read_channel_messages",
     "prepare_audio",
     "prepare_image_ref",
@@ -99,6 +101,15 @@ def record_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> di
             "paged": bool(arguments.get("before_cursor")),
             "exact": bool(arguments.get("message_ref")),
         }
+    if tool_name == "list_image_assets":
+        return {"limit": min(50, max(1, _safe_integer(arguments.get("limit"), 20)))}
+    if tool_name == "acquire_image_resource":
+        reference = arguments.get("resource_ref")
+        return (
+            {"resource_ref": reference}
+            if isinstance(reference, str) and len(reference) == 38 and reference.startswith("asset_")
+            else {"requested": True}
+        )
     if tool_name in {
         "inspect_image",
         "get_channel_avatar",

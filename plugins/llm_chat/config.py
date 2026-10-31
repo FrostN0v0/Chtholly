@@ -71,6 +71,12 @@ class LLMChatConfig(BasicConfModel, extra="forbid"):
         validate_speech_settings(self.companion_speaking_threshold, self.companion_decision_timeout)
         if self.companion_decision_api_key is not None and not isinstance(self.companion_decision_api_key, str):
             raise ValueError("companion_decision_api_key must be a string or null")
+        if not isinstance(self.ask_enabled, bool):
+            raise ValueError("ask_enabled must be a boolean")
+        if isinstance(self.ask_expiry_hours, bool) or not isinstance(self.ask_expiry_hours, int):
+            raise ValueError("ask_expiry_hours must be an integer between 1 and 168")
+        if not 1 <= self.ask_expiry_hours <= 168:
+            raise ValueError("ask_expiry_hours must be an integer between 1 and 168")
 
     companion_decision_api_key: str | None = field(default=None, repr=False)
     """Official OpenAI Decisions credential; use an OPENAI_DECISIONS_API_KEY environment reference."""
@@ -122,6 +128,10 @@ class LLMChatConfig(BasicConfModel, extra="forbid"):
     """Maximum archived sessions returned by one model history query."""
     event_payload_delivery_max_chars: int = 12000
     """Maximum stored event payload characters returned by one model history query."""
+    ask_enabled: bool = True
+    """Allow durable clarification questions during real member conversations."""
+    ask_expiry_hours: int = 24
+    """Hours before an unanswered clarification expires, from one hour to seven days."""
     web_artifacts_public_url: str = ""
     """Dedicated HTTPS preview origin; empty disables web artifact tools."""
     web_artifacts_capture_url: str = "http://127.0.0.1:8131/internal/capture"

@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from .types import EvaluationBatch
 from ..models import AgentEvent
 from ..core.types import JSONType
+from ..activity_changes import record_turn_change
 
 
 def utc_text(moment: datetime) -> str:
@@ -77,6 +78,7 @@ async def update_evaluation_events(
             select(AgentEvent).where(AgentEvent.id.in_(event_ids), AgentEvent.event_type == "relationship_evaluation")
         )
     ).scalars()
+    changed_turns: set[int] = set()
     for event in events:
         previous = json.loads(event.payload_json)
         if not isinstance(previous, dict):
@@ -86,3 +88,6 @@ async def update_evaluation_events(
         event.payload_json = json.dumps({**previous, **payload}, ensure_ascii=False, separators=(",", ":"))
         event.duration_ms = max(0, duration_ms)
         event.model_visible = False
+        changed_turns.add(event.turn_id)
+    for turn_id in sorted(changed_turns):
+        await record_turn_change(db, turn_id)

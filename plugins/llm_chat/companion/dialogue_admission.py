@@ -18,6 +18,8 @@ from utils.companion_core.dialogue import ambient_deadline
 from . import dialogue_store
 from .types import ModeSnapshot
 from ..models import ChatScope
+from ..conversation_journal.store import record_admission
+from ..conversation_journal.runtime import admission_sources
 
 if TYPE_CHECKING:
     from .dialogue_manager import DialogueInput, _Owner
@@ -128,6 +130,12 @@ class DialogueAdmission:
                 return
             if not self._current(owner) or owner.admission.revision != revision:
                 return
+            started_at = datetime.utcnow()
+            source_versions = await admission_sources(
+                owner.scope, inputs, **({"session_factory": self._factory} if self._factory is not None else {})
+            )
+            if not self._current(owner) or owner.admission.revision != revision:
+                return
             try:
                 result = await self._gate(owner.scope, owner.mode, inputs)
                 if not isinstance(result, SpeechGateResult):
@@ -138,6 +146,24 @@ class DialogueAdmission:
                 return
             valid = await dialogue_store.valid(owner.mode, session_factory=self._factory)
             if not valid:
+                owner.stopped = True
+                return
+            if not self._current(owner) or owner.admission.revision != revision:
+                return
+            pending = {item.sequence: item for item in owner.pending}
+            if any(pending.get(item.sequence) is not item for item in inputs):
+                return
+            await record_admission(
+                owner.scope,
+                owner.mode,
+                inputs,
+                result,
+                started_at=started_at,
+                finished_at=datetime.utcnow(),
+                source_versions=source_versions,
+                **({"session_factory": self._factory} if self._factory is not None else {}),
+            )
+            if not await dialogue_store.valid(owner.mode, session_factory=self._factory):
                 owner.stopped = True
                 return
             if not self._current(owner) or owner.admission.revision != revision:

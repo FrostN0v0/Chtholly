@@ -63,6 +63,7 @@ _READ_ONLY_CONCURRENCY = 4
 _FUNCTION_WIRE_FIELDS = frozenset({"name", "description", "parameters", "strict"})
 _ORDERED_DELIVERY_TOOLS = frozenset(
     {
+        "ask",
         "capture_web_reference",
         "generate_image",
         "edit_image",
@@ -148,6 +149,7 @@ _INTERNAL_IMAGE_REFERENCE_TOOLS = {
     "inspect_image",
     "prepare_image_ref",
     "read_channel_messages",
+    "tag_image",
 }
 _DELIVERY_TOOL_LOCK: ContextVar[asyncio.Lock | None] = ContextVar("llm_chat_agno_delivery_tool_lock", default=None)
 
@@ -335,6 +337,13 @@ def _authorized(name: str) -> bool:
     if name == "companion_dialogue":
         return current_dialogue_control() is not None
     access = current_agent_access()
+    if name == "ask":
+        return (
+            access is not None
+            and access.trigger_kind == "message"
+            and bool(access.raw_user_text.strip())
+            and "companion.ambient" not in access.capability_names
+        )
     if access is not None and access.trigger_kind == "message" and "companion.ambient" in access.capability_names:
         return name in _AUTONOMOUS_ALLOWED_TOOLS and "send_msg" in access.capability_names
     if name in WORKSHOP_TOOLS:
@@ -521,6 +530,28 @@ async def _run_local_tools(
                 raise ValueError(refusal)
             if name in {"send_msg", "list_prepared_media"}:
                 await prepare_pending_native_images()
+            from .questions.runtime import current_question_resume
+            from .questions.checkpoint import canonical_arguments_digest
+            from .core.tool_trace_policy import _OBSERVATION_TOOLS
+
+            if name not in _OBSERVATION_TOOLS:
+                digest = await canonical_arguments_digest(session, name, arguments)
+                recorder.record_evidence(call.execution_ref, {"checkpoint_arguments_sha256": digest})
+                resume = current_question_resume()
+                if resume is not None and any(
+                    isinstance(effect, dict)
+                    and effect.get("tool") == name
+                    and effect.get("arguments_sha256") == digest
+                    and (
+                        effect.get("status") in {"succeeded", "pending"}
+                        or effect.get("effect") in {"confirmed", "partial", "unknown"}
+                    )
+                    for effect in resume.checkpoint.get("effects", [])
+                ):
+                    raise ValueError(
+                        "This task already completed or attempted this tool call; "
+                        "reuse/query its durable result, never replay"
+                    )
             if reaction is not None:
                 await reaction.tool_started(name)
             invocation = _Invocation(subscriber)

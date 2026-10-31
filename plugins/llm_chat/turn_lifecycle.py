@@ -58,6 +58,7 @@ class ActiveChatTurn:
     tool_trace: ToolTraceRecorder = field(default_factory=ToolTraceRecorder)
     agent_turn_id: int | None = None
     agent_events: AgentTurnRecorder = field(default_factory=AgentTurnRecorder)
+    question_ref: str | None = None
     _tool_events_recorded: bool = field(default=False, init=False)
     _agent_finalize_attempted: bool = field(default=False, init=False)
     _assistant_persist_attempted: bool = field(default=False, init=False)
@@ -124,6 +125,10 @@ class ActiveChatTurn:
                 status=status if persisted else "event_persistence_failed",
                 final_text=render_delivered_text(self.delivery_state),
             )
+            if self.question_ref is not None:
+                from .questions.store import finish_resume
+
+                await finish_resume(self.question_ref, status)
         except asyncio.CancelledError:
             self.warn("agent turn finalization cancelled")
             raise

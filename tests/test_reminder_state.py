@@ -5,7 +5,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import asyncio
 from pathlib import Path
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from arclet.entari.config import EntariConfig
@@ -35,7 +35,7 @@ async def reminder_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         await engine.dispose()
 
 
-UTC = timezone.utc
+UTC = UTC
 
 
 def due(minutes: int = 0) -> datetime:
@@ -161,3 +161,66 @@ async def test_pre_model_recovery_and_multiple_occurrences(reminder_store):
     assert claim3.occurrence_sequence == 3
     finished = await store.finalize_claim(claim3, status="completed")
     assert finished.status == "completed"
+
+
+@pytest.mark.asyncio
+async def test_occurrence_changes_are_visible_after_receipts_and_rollback_is_invisible(reminder_store):
+    from sqlalchemy import select
+
+    from plugins.llm_chat.models import AgentTurn, ChatScope, ReminderTask, ContextSession
+    from plugins.llm_chat.activity_changes import activity_changes
+    from plugins.llm_chat.reminders.activity import record_reminder_change
+
+    async with reminder_store.factory() as db, db.begin():
+        source_scope = ChatScope(platform="qq", account_id="bot-1", channel_id="group-1")
+        db.add(source_scope)
+        await db.flush()
+        source_session = ContextSession(scope_id=source_scope.id, sequence=1)
+        db.add(source_session)
+        await db.flush()
+        source_turn = AgentTurn(
+            session_id=source_session.id,
+            sequence=1,
+            user_id="user-1",
+            user_name="Alice",
+            trigger_message_id="original-request",
+            status="completed",
+        )
+        db.add(source_turn)
+        await db.flush()
+
+    task = await create_one(
+        source_scope_id=source_scope.id,
+        source_turn_ref=str(source_turn.id),
+        source_event_ref="original-request",
+    )
+    initial = await activity_changes(source_session, after="", session_factory=reminder_store.factory)
+    claim = await store.try_claim_due(task.task_ref, due(), lease_seconds=60)
+    assert claim is not None
+    assert await store.record_model_started(claim)
+    assert await store.record_external_started(claim, kind="transport")
+    assert await store.record_confirmed(claim, receipt_id="actual-receipt")
+    await store.finalize_claim(claim, status="completed")
+    page = await activity_changes(
+        source_session, after=initial["change_cursor"], session_factory=reminder_store.factory
+    )
+    assert {(item["kind"], item["ref"]) for item in page["changes"]} == {
+        ("reminder", task.task_ref),
+        ("reminder_occurrence", f"{task.task_ref}:1"),
+    }
+    assert all(item["session_id"] == source_session.id for item in page["changes"])
+    occurrence = await store.get_occurrence(claim)
+    assert occurrence.state == "completed"
+    assert occurrence.confirmed_count == 1
+
+    async with reminder_store.factory() as db:
+        persisted = await db.scalar(select(ReminderTask).where(ReminderTask.task_ref == task.task_ref))
+        persisted.goal = "This transaction must not become visible"
+        await record_reminder_change(db, task.task_ref)
+        await db.rollback()
+    unchanged = await activity_changes(
+        source_session, after=page["change_cursor"], session_factory=reminder_store.factory
+    )
+    assert unchanged["changes"] == []
+    assert unchanged["change_cursor"] == page["change_cursor"]
+    assert (await store.get_task_for_service(task.task_ref)).goal == "check in"

@@ -6,10 +6,11 @@ import json
 from typing import Any
 from secrets import token_hex
 from datetime import UTC, datetime, timezone, timedelta
+from itertools import chain
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
-from sqlalchemy import text, select
+from sqlalchemy import text, event, select, inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from utils.companion_core import LifeState, AttentionUpdate, ContactProposal
@@ -25,6 +26,7 @@ from .types import (
 )
 from .models import CompanionLife, CompanionMode, CompanionMember, CompanionReview, CompanionContact
 from ..models import ChatScope, ReminderPreference, ScopePersonaSelection
+from ..activity_changes import record_turn_change, record_activity_change
 from .scope_kind_models import CompanionScopeKind
 
 UTC = UTC
@@ -116,7 +118,54 @@ async def transaction(session_factory: Any = None) -> AsyncIterator[AsyncSession
             # The transaction context always rolls back exceptions and failed commits.
             if db.get_bind().dialect.name == "sqlite":
                 await db.execute(text("BEGIN IMMEDIATE"))
-            yield db
+            reviews: dict[tuple[int, str], bool] = {}
+            turns: dict[int, bool] = {}
+
+            def collect_changes(sync_session, _context, _instances) -> None:
+                # Capture before autoflush clears attribute history. This covers
+                # cancellation/recovery and transport in-place updates alike.
+                for row in chain(sync_session.new, sync_session.dirty, sync_session.deleted):
+                    if not isinstance(row, (CompanionReview, CompanionContact)):
+                        continue
+                    if (
+                        row not in sync_session.new
+                        and row not in sync_session.deleted
+                        and not sync_session.is_modified(row)
+                    ):
+                        continue
+                    if isinstance(row, CompanionReview):
+                        reviews[(row.scope_id, row.lease_token)] = row in sync_session.deleted
+                    elif isinstance(row, CompanionContact):
+                        state = inspect(row)
+                        ownership_changed = row not in sync_session.new and any(
+                            state.attrs[name].history.deleted
+                            for name in ("scope_id", "persona_key", "member_ref", "user_id", "platform_user_id")
+                        )
+                        if row.turn_id is not None:
+                            removed = row in sync_session.deleted or ownership_changed
+                            turns[row.turn_id] = turns.get(row.turn_id, False) or removed
+                        for previous in state.attrs.turn_id.history.deleted:
+                            if previous is not None and previous != row.turn_id:
+                                turns[previous] = True
+                        if row.origin_review_token:
+                            reviews.setdefault((row.scope_id, row.origin_review_token), False)
+                        previous_scope = next(iter(state.attrs.scope_id.history.deleted), row.scope_id)
+                        for previous_ref in state.attrs.origin_review_token.history.deleted:
+                            if previous_ref:
+                                reviews.setdefault((previous_scope, previous_ref), False)
+
+            event.listen(db.sync_session, "before_flush", collect_changes)
+            try:
+                yield db
+                await db.flush()
+            finally:
+                event.remove(db.sync_session, "before_flush", collect_changes)
+            for (scope_id, ref), deleted in reviews.items():
+                await record_activity_change(
+                    db, scope_id=scope_id, session_id=None, kind="review", ref=ref, deleted=deleted
+                )
+            for turn_id, deleted in sorted(turns.items()):
+                await record_turn_change(db, turn_id, deleted=deleted)
 
 
 def mode_snapshot(row: CompanionMode | None, scope_id: int, persona_key: str = "") -> ModeSnapshot:

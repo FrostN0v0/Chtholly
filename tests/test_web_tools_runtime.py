@@ -4453,6 +4453,8 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
 async def test_local_generation_exposes_only_original_authorized_external_functions(
     local_modules: SimpleNamespace,
 ) -> None:
+    from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
+
     baseline = _registry_snapshot()
     async with _temporary_plugin(
         config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
@@ -4467,7 +4469,18 @@ async def test_local_generation_exposes_only_original_authorized_external_functi
         native = get_agno_tools()
         with llm_chat_tool_trace_scope(ToolTraceRecorder()):
             exposed = llm_service_module.get_agno_tools()
-        assert {function.name for function in exposed} == set(harness.module.registered_tools)
+        names = {function.name for function in exposed}
+        assert "send_msg" in names
+        assert "unrelated_builtin" not in names
+        assert "ask" not in names
+        with (
+            agent_access_scope(AgentAccessContext(1, 1, 1, "member", raw_user_text="Continue my design")),
+            llm_chat_tool_trace_scope(ToolTraceRecorder()),
+        ):
+            member_tools = llm_service_module.get_agno_tools()
+        assert {function.name for function in member_tools} == names | {"ask"}
+        for function in member_tools:
+            assert function is available_functions[function.name][1]
         assert "unrelated_builtin" in {function.name for function in native}
         for function in exposed:
             assert "session" not in function.parameters["properties"]

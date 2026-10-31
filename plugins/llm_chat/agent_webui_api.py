@@ -10,7 +10,7 @@ from collections.abc import Mapping, Callable
 
 from fastapi import Query, Depends, Request, APIRouter
 from fastapi.routing import APIRoute
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException
 from fastapi.exception_handlers import http_exception_handler, request_validation_exception_handler
@@ -128,20 +128,27 @@ def create_agent_sessions_router(
         return FileResponse(path, media_type=media_type, headers={"Cache-Control": "no-cache"})
 
     @router.get("/scopes", response_model=None)
-    async def scopes(limit: Annotated[int, Query(ge=1, le=500)] = 100) -> dict[str, object]:
-        return {"success": True, "items": await service.list_scopes(limit)}
+    async def scopes(
+        limit: Annotated[int, Query(ge=1, le=100)] = 40,
+        cursor: Annotated[str, Query(max_length=1500)] = "",
+    ) -> dict[str, object] | JSONResponse:
+        try:
+            return {"success": True, **await service.list_scopes(limit, cursor=cursor)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
 
     @router.get("/scopes/{scope_ref}/sessions", response_model=None)
     async def sessions(
         scope_ref: str,
-        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        limit: Annotated[int, Query(ge=1, le=100)] = 40,
         purpose: Annotated[str, Query(max_length=32)] = "",
+        cursor: Annotated[str, Query(max_length=1500)] = "",
     ) -> dict[str, object] | JSONResponse:
         try:
-            items = await service.list_sessions(scope_ref, limit, purpose=purpose)
+            page = await service.list_sessions(scope_ref, limit, purpose=purpose, cursor=cursor)
         except AgentAdminError as exc:
             return _error_response(exc)
-        return {"success": True, "items": items}
+        return {"success": True, **page}
 
     @router.get("/scopes/{scope_ref}/companion", response_model=None)
     async def companion_overview(scope_ref: str) -> dict[str, object] | JSONResponse:
@@ -186,22 +193,58 @@ def create_agent_sessions_router(
     @router.get("/sessions/{session_ref}/turns", response_model=None)
     async def turns(
         session_ref: str,
-        limit: Annotated[int | None, Query(ge=1, le=1000)] = None,
+        limit: Annotated[int | None, Query(ge=1, le=100)] = None,
         view: Annotated[str, Query(max_length=32)] = "",
         cursor: Annotated[str, Query(max_length=1500)] = "",
+        after: Annotated[str, Query(max_length=1500)] = "",
     ) -> dict[str, object] | JSONResponse:
         try:
             if view == "activity":
                 return {
                     "success": True,
-                    **await service.list_activity(session_ref, limit=50 if limit is None else limit, cursor=cursor),
+                    **await service.list_activity(
+                        session_ref, limit=50 if limit is None else limit, cursor=cursor, after=after
+                    ),
                 }
-            if view or cursor:
+            if view or cursor or after:
                 raise AgentAdminError("Unknown turns view", code="invalid_view")
-            items = await service.list_turns(session_ref, 200 if limit is None else limit)
+            items = await service.list_turns(session_ref, 50 if limit is None else limit)
         except AgentAdminError as exc:
             return _error_response(exc)
         return {"success": True, "items": items}
+
+    @router.get("/sessions/{session_ref}/messages/{message_ref}", response_model=None)
+    async def message_detail(session_ref: str, message_ref: str) -> dict[str, object] | JSONResponse:
+        try:
+            return {"success": True, "item": await service.message_detail(session_ref, message_ref)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
+
+    @router.get("/sessions/{session_ref}/messages/{message_ref}/images/{index}", response_model=None)
+    async def message_image(session_ref: str, message_ref: str, index: int) -> Response:
+        try:
+            if not 0 <= index < 32:
+                raise AgentAdminError("Message image unavailable", code="attachment_not_found", status=404)
+            data, mime = await service.read_message_image(session_ref, message_ref, index)
+        except AgentAdminError as exc:
+            return _error_response(exc)
+        return Response(
+            data, media_type=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+        )
+
+    @router.get("/sessions/{session_ref}/questions/{question_ref}", response_model=None)
+    async def question_detail(session_ref: str, question_ref: str) -> dict[str, object] | JSONResponse:
+        try:
+            return {"success": True, "item": await service.question_detail(session_ref, question_ref)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
+
+    @router.get("/turns/{turn_ref}/bundle", response_model=None)
+    async def turn_bundle(turn_ref: str) -> dict[str, object] | JSONResponse:
+        try:
+            return {"success": True, **await service.turn_bundle(turn_ref)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
 
     @router.get("/turns/{turn_ref}/events", response_model=None)
     async def events(turn_ref: str) -> dict[str, object] | JSONResponse:
@@ -248,9 +291,14 @@ def create_agent_sessions_router(
         path: Annotated[str, Query(max_length=300)] = "",
         offset: Annotated[int, Query(ge=0)] = 0,
         limit: Annotated[int, Query(ge=256, le=100000)] = 16000,
+        digest: Annotated[str, Query(max_length=64)] = "",
     ) -> dict[str, object] | JSONResponse:
         try:
-            item = await service.read_event_payload(event_ref, path=path, offset=offset, limit=limit)
+            if offset and not digest:
+                raise AgentAdminError(
+                    "Payload continuation requires its digest", code="payload_digest_required", status=409
+                )
+            item = await service.read_event_payload(event_ref, path=path, offset=offset, limit=limit, digest=digest)
         except AgentAdminError as exc:
             return _error_response(exc)
         return {"success": True, "item": item}

@@ -24,6 +24,7 @@ from .delivery import CompanionLeaseLost, companion_transport_scope
 from .internal import settle_owned
 from ..identity import ChatIdentity
 from ..steering import steering_scope
+from .reactions import AppliedInputReactionFeedback
 from .claim_store import claim_contact, claim_wait_contact
 from .scope_kinds import bind_scope_channel
 from .participants import CompanionParticipantRegistry, companion_participants_scope
@@ -37,6 +38,7 @@ from .dialogue_manager import DialogueBatch, DialogueInput, DialogueOutcome
 from .dialogue_session import host_dialogue_session
 from ..agent_turn_setup import prepare_autonomous_agent_turn
 from .dialogue_steering import DialogueSteeringState
+from ..reaction_feedback import llm_chat_reaction_scope
 
 _LOGGER = log.wrapper("[llm_chat.companion.dialogue]")
 _END = DialogueDecision(action="end")
@@ -84,17 +86,19 @@ async def run_host_dialogue(
     prepared = None
     audit = None
     inputs = ImageInputs(warn=_LOGGER.warning)
+    feedback = AppliedInputReactionFeedback(_LOGGER.warning)
     try:
         session = host_dialogue_session(batch.account, batch.scope, batch.session.channel)
         ctx = Contexts({ITEM_SESSION: session, "$event": session.event})
         root = DialogueInput(session, ctx, False, clock())
-        steering = DialogueSteeringState(root, (), defer_input=batch.defer_input)
+        steering = DialogueSteeringState(root, (), defer_input=batch.defer_input, feedback=feedback)
         registry = CompanionParticipantRegistry(config, session, None)
         batch.on_invalidated = steering.invalidate_source
         batch.bind_admitter(steering.admit)
     except BaseException:
         await settle_owned(store.finish_contact(claim, status="cancelled", now=clock(), reason="host_binding_failed"))
         await inputs.aclose()
+        await feedback.aclose()
         raise
     decision = _END
     native_status = "failed"
@@ -127,6 +131,7 @@ async def run_host_dialogue(
             companion_participants_scope(registry),
             dialogue_control_scope() as control,
             steering_scope(steering),
+            llm_chat_reaction_scope(feedback),
             group_delivery_scope(session, scheduled_reminder=True),
             delivery_audit_scope(session, _LOGGER.warning, scheduled_reminder=True) as audit,
             main_model_scope(),
@@ -195,7 +200,8 @@ async def run_host_dialogue(
                     prepared,
                     model_name=model_name,
                     turn_config=turn_config,
-                    reaction=None,
+                    reaction=feedback,
+                    allow_failure_reply=False,
                 )
                 native_status = result if result in {"completed", "silent", "declined", "partial"} else "failed"
                 decision = control.decision
@@ -264,7 +270,10 @@ async def run_host_dialogue(
                         raise RuntimeError("Host dialogue terminal audit could not be persisted")
                     await prepared.lifecycle.finalize_agent_turn(final_status)
             finally:
-                await inputs.aclose()
+                try:
+                    await inputs.aclose()
+                finally:
+                    await feedback.aclose()
 
         await settle_owned(finish())
     status = (

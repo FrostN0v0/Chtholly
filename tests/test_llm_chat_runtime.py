@@ -296,7 +296,7 @@ class _ChatSession:
         self.quote = None
         self.sent: list[Any] = []
         self.reactions: list[tuple[str, str]] = []
-        self.event = SimpleNamespace(message=SimpleNamespace(id="current-message"))
+        self.event = SimpleNamespace(message=SimpleNamespace(id=f"message-{uuid4().hex}"))
 
     async def send(self, content: str | MessageChain) -> list[MessageObject]:
         if isinstance(content, MessageChain) and all(isinstance(element, Text) for element in content):
@@ -2397,7 +2397,7 @@ def test_tool_trace_distinguishes_observation_rejection_and_partial_effect() -> 
 
 def test_tag_image_pending_result_is_not_recorded_as_confirmed() -> None:
     recorder = ToolTraceRecorder()
-    call = recorder.start("tag_image", {"image_index": 1})
+    call = recorder.start("tag_image", {"image_ref": "image_" + "a" * 32})
     recorder.finish_success(
         call,
         {

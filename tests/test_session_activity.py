@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 from pathlib import Path
 from datetime import datetime, timedelta
 
@@ -14,8 +15,8 @@ from arclet.entari.config import EntariConfig
 if not hasattr(EntariConfig, "instance"):
     EntariConfig.instance = EntariConfig.load(Path(__file__).resolve().parents[1] / "entari.full.example.yml")
 
-from fastapi import FastAPI
-from sqlalchemy import func, select
+from fastapi import FastAPI, Request, HTTPException
+from sqlalchemy import func, event as sqlalchemy_event, select
 from entari_plugin_database import Base
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -32,7 +33,12 @@ from plugins.llm_chat.models import (
 )
 from plugins.llm_chat.agent_admin import AgentAdminError, AgentAdminService
 from plugins.llm_chat.agent_webui_api import create_agent_sessions_router
+from plugins.llm_chat.activity_changes import record_activity_change, initialize_activity_changes
 from plugins.llm_chat.companion.models import CompanionMember, CompanionReview, CompanionContact, CompanionChatEvidence
+from plugins.llm_chat.questions.models import PendingQuestion
+from plugins.llm_chat.conversation_journal import store as journal_store
+from plugins.llm_chat.conversation_journal.models import JournalMessage, JournalTurnSource, JournalMessageVersion
+from plugins.llm_chat.conversation_journal.projection import MessageProjection
 
 AT = datetime(2026, 10, 20, 12)
 PREFIX = "/api/llm-chat/sessions"
@@ -46,6 +52,10 @@ async def activity_db(monkeypatch):
         await connection.run_sync(Base.metadata.create_all)
     for module in (agent_admin, agent_events, personality, session_inspection, session_manager):
         monkeypatch.setattr(module, "get_session", factory)
+    async with factory() as db:
+        await initialize_activity_changes(db)
+        await db.commit()
+    await journal_store.initialize_journal_store(session_factory=factory, now=AT)
     service = AgentAdminService(LLMChatConfig(), [])
     try:
         yield factory, service
@@ -524,22 +534,19 @@ async def test_api_validates_activity_view_and_filters_ordinary_sessions_before_
         invalid_chat = await _session(db, scope, task="not-ordinary")
         await db.commit()
 
-    async def summary(item):
-        return {"session_ref": item.session_ref, "purpose": item.purpose}
-
-    monkeypatch.setattr(AgentAdminService, "_session_summary", staticmethod(summary))
     app = FastAPI()
     app.include_router(create_agent_sessions_router(service, asset_dir=Path("plugins/llm_chat/webui_sessions")))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         path = f"{PREFIX}/scopes/{scope.scope_ref}/sessions"
         ordinary = await client.get(path, params={"purpose": "chat", "limit": 1})
-        assert ordinary.json()["items"] == [{"session_ref": source.session_ref, "purpose": "chat"}]
+        assert [item["session_ref"] for item in ordinary.json()["items"]] == [source.session_ref]
+        assert "prompt" not in ordinary.text
         native = await client.get(path, params={"limit": 1})
         assert native.json()["items"][0]["session_ref"] == invalid_chat.session_ref
         assert (await client.get(path, params={"purpose": "unknown"})).status_code == 400
         turns = f"{PREFIX}/sessions/{source.session_ref}/turns"
         assert (await client.get(turns, params={"view": "unknown"})).status_code == 400
-        assert (await client.get(turns, params={"view": "activity", "limit": 101})).status_code == 400
+        assert (await client.get(turns, params={"view": "activity", "limit": 101})).status_code == 422
         assert (await client.get(turns, params={"view": "activity", "cursor": "x" * 1501})).status_code == 422
         for session in (background, invalid_chat):
             response = await client.get(f"{PREFIX}/sessions/{session.session_ref}/turns", params={"view": "activity"})
@@ -576,3 +583,564 @@ async def test_occurrence_rejects_foreign_account_and_ambiguous_native_turn(acti
     assert all(item["recording_status"] == "invalid" for item in occurrences)
     assert all(item["occurrence"]["turn_ref"] is None for item in occurrences)
     assert not any(item.get("relation") == "reminder" for item in items)
+
+
+@pytest.mark.asyncio
+async def test_navigation_is_keyset_paged_and_does_not_load_persona_prompts(activity_db):
+    factory, service = activity_db
+    async with factory() as db:
+        scopes = [await _scope(db, f"channel-{number}") for number in range(45)]
+        source = await _session(db, scopes[0])
+        for _ in range(44):
+            await _session(db, scopes[0])
+        snapshot = await db.get(SessionPersonaSnapshot, source.id)
+        snapshot.snapshot_json = json.dumps({"key": "alpha", "name": "Alpha", "prompt": "PRIVATE PROMPT " * 10000})
+        await db.commit()
+    engine = factory.kw["bind"]
+    statements = []
+
+    def capture(_connection, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    sqlalchemy_event.listen(engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        first = await service.list_scopes(40)
+        assert len(first["items"]) == 40
+        assert first["next_cursor"]
+        assert len(statements) == 1
+        second = await service.list_scopes(40, cursor=first["next_cursor"])
+        assert len(second["items"]) == 5
+        assert second["next_cursor"] is None
+        assert not ({item["scope_ref"] for item in first["items"]} & {item["scope_ref"] for item in second["items"]})
+        statements.clear()
+        page = await service.list_sessions(scopes[0].scope_ref, 40, purpose="chat")
+        assert len(page["items"]) == 40
+        assert page["next_cursor"]
+        assert len(statements) == 2
+        older = await service.list_sessions(scopes[0].scope_ref, 40, purpose="chat", cursor=page["next_cursor"])
+        assert len(older["items"]) == 5
+        assert "PRIVATE PROMPT" not in json.dumps(older)
+        assert all("prompt" not in (item["persona"] or {}) for item in older["items"])
+        assert all("chat_context_sessions.handoff_json" not in statement for statement in statements)
+        with pytest.raises(AgentAdminError, match="cursor"):
+            await service.list_sessions(scopes[1].scope_ref, cursor=page["next_cursor"], purpose="chat")
+    finally:
+        sqlalchemy_event.remove(engine.sync_engine, "before_cursor_execute", capture)
+
+
+@pytest.mark.asyncio
+async def test_activity_merges_message_question_coverage_and_in_place_changes(activity_db):
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        native = await journal_store.observe_message(
+            db,
+            scope=scope,
+            native_message_id="native-one",
+            direction="incoming",
+            speaker_id="alice",
+            speaker_name="Alice",
+            projection=MessageProjection("saved text " * 200, 1, "", False, "first"),
+            observed_at=AT,
+            created_at=AT,
+        )
+        turn = await _turn(db, source)
+        turn.final_text = "PRIVATE FINAL " * 10000
+        version = await db.scalar(select(JournalMessageVersion).where(JournalMessageVersion.message_id == native.id))
+        applied = await _event(
+            db,
+            turn,
+            "user_input",
+            {
+                "content": "saved text " * 200,
+                "journal_source": {
+                    "message_ref": native.message_ref,
+                    "revision": version.version,
+                    "native_message_id": native.native_message_id,
+                },
+            },
+            visible=True,
+        )
+        db.add(
+            JournalTurnSource(
+                turn_id=turn.id, session_id=source.id, message_id=native.id, version_id=version.id, event_id=applied.id
+            )
+        )
+        question = PendingQuestion(
+            task_ref="logical-task",
+            scope_id=scope.id,
+            session_id=source.id,
+            user_id="alice",
+            platform_user_id="qq-alice",
+            source_turn_id=turn.id,
+            status="open",
+            text="Which source?",
+            options_json='["A","B"]',
+            created_at=AT,
+            expires_at=datetime.utcnow() + timedelta(days=1),
+        )
+        db.add(question)
+        await db.flush()
+        await record_activity_change(
+            db, scope_id=scope.id, session_id=source.id, kind="question", ref=question.question_ref
+        )
+        other = await _session(db, scope)
+        await db.commit()
+    first = await service.list_activity(source.session_ref)
+    assert {item["kind"] for item in first["items"]} == {"turn", "message", "question"}
+    assert first["coverage"]
+    assert first["change_cursor"]
+    assert all(type(item["revision"]) is int for item in first["items"])
+    turn_item = next(item for item in first["items"] if item["kind"] == "turn")
+    assert turn_item["turn"]["message_directions_in_timeline"] == {"incoming": True, "outgoing": False}
+    assert turn_item["turn"]["message_event_refs"]["incoming"] == [applied.event_ref]
+    assert "messages_in_timeline" not in turn_item["turn"]
+    assert turn_item["turn"]["message_refs"] == [native.message_ref]
+    assert "final_text" not in turn_item["turn"]
+    assert "PRIVATE FINAL" not in json.dumps(first)
+    message_item = next(item for item in first["items"] if item["kind"] == "message")
+    assert message_item["message"]["content_truncated"] is True
+    assert len(message_item["message"]["content"]) <= 800
+    detail = await service.message_detail(source.session_ref, native.message_ref)
+    assert detail["message"]["content"] == "saved text " * 200
+    with pytest.raises(AgentAdminError) as denied:
+        await service.message_detail(other.session_ref, native.message_ref)
+    assert denied.value.status == 404
+    with pytest.raises(AgentAdminError):
+        await service.question_detail(other.session_ref, question.question_ref)
+    async with factory() as db:
+        persisted_scope = await db.get(ChatScope, scope.id)
+        await journal_store.observe_message(
+            db,
+            scope=persisted_scope,
+            native_message_id="native-one",
+            direction="incoming",
+            speaker_id="alice",
+            speaker_name="Alice",
+            projection=MessageProjection("edited saved text", 1, "", False, "second"),
+            observed_at=AT + timedelta(minutes=1),
+            mutation="update",
+        )
+        pending = await db.get(PendingQuestion, question.id)
+        pending.status = "answered"
+        pending.revision += 1
+        await record_activity_change(
+            db, scope_id=scope.id, session_id=source.id, kind="question", ref=question.question_ref
+        )
+        current = await db.get(AgentTurn, turn.id)
+        current.status = "failed"
+        await record_activity_change(db, scope_id=scope.id, session_id=source.id, kind="turn", ref=turn.turn_ref)
+        await db.commit()
+    delta = await service.list_activity(source.session_ref, after=first["change_cursor"])
+    assert not delta["reset_required"]
+    assert {item["key"] for item in delta["items"]} == {item["key"] for item in first["items"]}
+    edited = next(item for item in delta["items"] if item["kind"] == "message")
+    assert edited["message"]["content"] == "edited saved text"
+    assert edited["revision"] > message_item["revision"]
+    revised_card = next(item["turn"] for item in delta["items"] if item["kind"] == "turn")
+    assert revised_card["message_directions_in_timeline"]["incoming"] is False
+    assert revised_card["message_event_refs"]["incoming"] == []
+    unchanged = await service.list_activity(source.session_ref, after=delta["change_cursor"])
+    assert unchanged["items"] == []
+    assert unchanged["removed_keys"] == []
+    async with factory() as db:
+        row = await db.get(JournalMessage, native.id)
+        await db.delete(row)
+        await record_activity_change(
+            db, scope_id=scope.id, session_id=source.id, kind="message", ref=native.message_ref, deleted=True
+        )
+        await db.commit()
+    removed = await service.list_activity(source.session_ref, after=delta["change_cursor"])
+    assert removed["removed_keys"] == ["message:" + native.message_ref]
+    assert not removed["reset_required"]
+
+
+@pytest.mark.asyncio
+async def test_bundle_loads_native_events_once_and_payload_chunks_are_revision_bound(activity_db, monkeypatch):
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        turn = await _turn(db, source)
+        recorded = await _event(db, turn, "tool_result", {"result": {"text": "distinct provider body " * 400}})
+        await db.commit()
+    calls = 0
+    original_events = agent_admin.turn_events
+
+    async def load_once(turn_id):
+        nonlocal calls
+        calls += 1
+        return await original_events(turn_id)
+
+    monkeypatch.setattr(agent_admin, "turn_events", load_once)
+    parses = 0
+    original_json_loads = json.loads
+
+    def parse_once(value, *args, **kwargs):
+        nonlocal parses
+        if value == recorded.payload_json:
+            parses += 1
+        return original_json_loads(value, *args, **kwargs)
+
+    monkeypatch.setattr(agent_events.json, "loads", parse_once)
+    bundle = await service.turn_bundle(turn.turn_ref)
+    assert calls == 1
+    assert parses == 1
+    monkeypatch.setattr(agent_events.json, "loads", original_json_loads)
+    assert bundle["inspection"]["turn"]["turn_ref"] == turn.turn_ref
+    assert [item["event_ref"] for item in bundle["events"]] == [recorded.event_ref]
+    assert len(bundle["revision"]) == 64
+    loads = 0
+    original_lookup = AgentAdminService._event
+
+    async def lookup(ref):
+        nonlocal loads
+        loads += 1
+        return await original_lookup(ref)
+
+    monkeypatch.setattr(AgentAdminService, "_event", staticmethod(lookup))
+    page = await service.read_event_payload(recorded.event_ref, limit=256)
+    second = await service.read_event_payload(
+        recorded.event_ref, offset=page["next_offset"], limit=256, digest=page["digest"]
+    )
+    assert second["digest"] == page["digest"]
+    assert loads == 1
+    async with factory() as db:
+        row = await db.get(AgentEvent, recorded.id)
+        row.payload_json = json.dumps({"result": {"text": "different provider body " * 400}})
+        await record_activity_change(db, scope_id=scope.id, session_id=source.id, kind="turn", ref=turn.turn_ref)
+        await db.commit()
+    with pytest.raises(AgentAdminError) as conflict:
+        await service.read_event_payload(recorded.event_ref, offset=page["next_offset"], digest=page["digest"])
+    assert conflict.value.code == "payload_revision_changed"
+    assert conflict.value.status == 409
+
+
+@pytest.mark.asyncio
+async def test_new_activity_routes_preserve_auth_scope_and_private_headers(activity_db):
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        other = await _session(db, scope)
+        turn = await _turn(db, source)
+        record = await _event(db, turn, "tool_result", {"result": "private payload " * 100})
+        await db.commit()
+
+    async def authenticated(request: Request):
+        if request.headers.get("x-admin") != "yes":
+            raise HTTPException(status_code=401)
+
+    app = FastAPI()
+    app.include_router(
+        create_agent_sessions_router(
+            service, asset_dir=Path("plugins/llm_chat/webui_sessions"), auth_dependency=authenticated
+        )
+    )
+    paths = [
+        f"{PREFIX}/turns/{turn.turn_ref}/bundle",
+        f"{PREFIX}/sessions/{source.session_ref}/messages/message_missing",
+        f"{PREFIX}/sessions/{source.session_ref}/messages/message_missing/images/0",
+        f"{PREFIX}/sessions/{source.session_ref}/questions/question_missing",
+    ]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for path in paths:
+            response = await client.get(path)
+            assert response.status_code == 401
+            assert response.headers["cache-control"] == "private, no-store"
+        client.headers["x-admin"] = "yes"
+        assert (await client.get(paths[0])).status_code == 200
+        for path in paths[1:]:
+            assert (await client.get(path)).status_code == 404
+        initial = await client.get(f"{PREFIX}/sessions/{source.session_ref}/turns", params={"view": "activity"})
+        cursor = initial.json()["change_cursor"]
+        wrong = await client.get(
+            f"{PREFIX}/sessions/{other.session_ref}/turns", params={"view": "activity", "after": cursor}
+        )
+        assert wrong.status_code == 400
+        assert wrong.json()["code"] == "invalid_cursor"
+        payload = f"{PREFIX}/events/{record.event_ref}/payload"
+        assert (await client.get(payload, params={"offset": 256})).status_code == 409
+        first = (await client.get(payload, params={"limit": 256})).json()["item"]
+        continuation = await client.get(
+            payload, params={"offset": first["next_offset"], "limit": 256, "digest": first["digest"]}
+        )
+        assert continuation.status_code == 200
+        assert continuation.headers["cache-control"] == "private, no-store"
+
+
+@pytest.mark.asyncio
+async def test_native_batched_evidence_keeps_host_authorship_aliases_and_legacy_fallback(activity_db):
+    from plugins.llm_chat.models import RelationshipIdentity
+    from plugins.llm_chat.companion.evidence import has_member_inputs
+
+    factory, _service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        legacy = await _turn(db, source, user="alice")
+        shared = await _turn(db, source, user="alice")
+        await _event(db, shared, "user_input", {"content": "unattributed root"}, visible=True)
+        await _event(
+            db,
+            shared,
+            "user_input",
+            {
+                "own_text": "Bob's genuine words",
+                "host_author": {
+                    "version": 1,
+                    "user_id": "bob",
+                    "speaker_id": "qq-bob",
+                    "source_message_id": "bob-source",
+                    "directed": True,
+                    "evidence_eligible": True,
+                },
+            },
+            visible=True,
+        )
+        await _event(
+            db,
+            shared,
+            "user_input",
+            {
+                "own_text": "Carol was merely observed",
+                "host_author": {
+                    "version": 1,
+                    "user_id": "carol",
+                    "speaker_id": "qq-carol",
+                    "source_message_id": "carol-source",
+                    "directed": False,
+                    "evidence_eligible": False,
+                },
+            },
+            visible=True,
+        )
+        db.add(RelationshipIdentity(source_user_id="qq-alice", target_user_id="alice", channel_id=scope.channel_id))
+        await db.commit()
+    async with factory() as db:
+        values = await has_member_inputs(
+            db,
+            [
+                (legacy, "qq-alice", "qq-alice"),
+                (legacy, "mallory", "qq-mallory"),
+                (shared, "alice", "qq-alice"),
+                (shared, "bob", "qq-bob"),
+                (shared, "carol", "qq-carol"),
+            ],
+            channel_id=scope.channel_id,
+        )
+    assert values[(legacy.id, "qq-alice", "qq-alice")] is True
+    assert values[(legacy.id, "mallory", "qq-mallory")] is False
+    assert values[(shared.id, "alice", "qq-alice")] is False
+    assert values[(shared.id, "bob", "qq-bob")] is True
+    assert values[(shared.id, "carol", "qq-carol")] is False
+
+
+@pytest.mark.asyncio
+async def test_activity_cursor_epoch_expiry_requires_explicit_reset(activity_db):
+    from plugins.llm_chat.activity_changes import ActivityChangeState
+
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        await _turn(db, source)
+        await _turn(db, source)
+        await db.commit()
+    page = await service.list_activity(source.session_ref, limit=1)
+    assert page["next_cursor"]
+    async with factory() as db:
+        state = await db.get(ActivityChangeState, 1)
+        state.epoch = "new-durable-journal-epoch"
+        await db.commit()
+    delta = await service.list_activity(source.session_ref, after=page["change_cursor"])
+    assert delta["reset_required"] is True
+    assert delta["items"] == []
+    older = await service.list_activity(source.session_ref, cursor=page["next_cursor"])
+    assert older["reset_required"] is True
+    assert older["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_reflection_bundle_reuses_owned_events_for_review_detail(activity_db, monkeypatch):
+    from plugins.llm_chat import companion_admin_queries
+
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        review, native = await _review(db, scope, source, "single-bundle-review")
+        await db.commit()
+
+    async def no_second_audit_load(*_args, **_kwargs):
+        raise AssertionError("The bundle must reuse its native event rows")
+
+    monkeypatch.setattr(companion_admin_queries, "_audits", no_second_audit_load)
+    bundle = await service.turn_bundle(native.turn_ref)
+    assert bundle["inspection"]["companion"]["review"]["review_ref"] == review.lease_token
+    assert [item["event_type"] for item in bundle["events"]] == ["companion_reflection"]
+
+
+@pytest.mark.asyncio
+async def test_directional_coverage_keeps_unlinked_supplements_and_blank_receipt_output(activity_db):
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        incoming = await journal_store.observe_message(
+            db,
+            scope=scope,
+            native_message_id="root-native",
+            direction="incoming",
+            speaker_id="alice",
+            speaker_name="Alice",
+            projection=MessageProjection("Genuine root", 0, "", False, "root-content"),
+            observed_at=AT,
+        )
+        outgoing = await journal_store.observe_message(
+            db,
+            scope=scope,
+            native_message_id="receipt-native",
+            direction="outgoing",
+            speaker_id="bot",
+            speaker_name="Bot",
+            projection=MessageProjection(
+                "[confirmed; body unavailable]", 0, "", False, "blank-receipt", content_available=False
+            ),
+            observed_at=AT,
+        )
+        turn = await _turn(db, source)
+        input_version = await db.scalar(
+            select(JournalMessageVersion).where(JournalMessageVersion.message_id == incoming.id)
+        )
+        output_version = await db.scalar(
+            select(JournalMessageVersion).where(JournalMessageVersion.message_id == outgoing.id)
+        )
+        root = await _event(
+            db,
+            turn,
+            "user_input",
+            {
+                "content": "Genuine root",
+                "journal_source": {
+                    "message_ref": incoming.message_ref,
+                    "revision": input_version.version,
+                    "native_message_id": incoming.native_message_id,
+                },
+            },
+            visible=True,
+        )
+        supplement = await _event(
+            db, turn, "user_input", {"content": "Unstamped applied supplement", "steer_sequence": 2}, visible=True
+        )
+        receipt = await _event(
+            db,
+            turn,
+            "message_delivery",
+            {"content": "Labelled confirmed delivery", "confirmed_at": AT.isoformat()},
+            status="confirmed",
+        )
+        receipt.effect = "confirmed"
+        await _event(db, turn, "assistant_output", {"content": "Labelled legacy output"}, visible=True)
+        db.add_all(
+            [
+                JournalTurnSource(
+                    turn_id=turn.id,
+                    session_id=source.id,
+                    message_id=incoming.id,
+                    version_id=input_version.id,
+                    event_id=root.id,
+                    relation="input",
+                ),
+                JournalTurnSource(
+                    turn_id=turn.id,
+                    session_id=source.id,
+                    message_id=outgoing.id,
+                    version_id=output_version.id,
+                    event_id=receipt.id,
+                    relation="delivery",
+                ),
+            ]
+        )
+        await db.commit()
+    page = await service.list_activity(source.session_ref)
+    card = next(item["turn"] for item in page["items"] if item["kind"] == "turn")
+    assert card["message_directions_in_timeline"] == {"incoming": False, "outgoing": False}
+    assert card["message_event_refs"]["incoming"] == [root.event_ref]
+    assert supplement.event_ref not in card["message_event_refs"]["incoming"]
+    assert card["message_event_refs"]["outgoing"] == []
+    assert card["recording_status"] == "partial_native_messages"
+    assert "messages_in_timeline" not in card
+    bundle = await service.turn_bundle(turn.turn_ref)
+    kinds = {event["event_type"] for event in bundle["events"]}
+    assert {"user_input", "message_delivery", "assistant_output"} <= kinds
+    assert any(output["content"] == "Labelled confirmed delivery" for output in bundle["inspection"]["outputs"])
+
+
+@pytest.mark.asyncio
+async def test_manual_transitions_cancel_resumed_tasks_after_commit_and_persona_unlock(activity_db, monkeypatch):
+    from plugins.llm_chat import channel_turns
+    from plugins.llm_chat.session_manager import BaselineFingerprint
+
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        original_turn = await _turn(db, source)
+        db.add(
+            PendingQuestion(
+                task_ref="manual-rollover-task",
+                scope_id=scope.id,
+                session_id=source.id,
+                user_id="alice",
+                platform_user_id="qq-alice",
+                source_turn_id=original_turn.id,
+                status="open",
+                text="Waiting before rollover",
+                expires_at=datetime.utcnow() + timedelta(days=1),
+            )
+        )
+        await db.commit()
+
+    async def baseline(_self, _scope, _persona):
+        return BaselineFingerprint("test-model", "persona", "system", "tools", "policy")
+
+    drained = []
+
+    async def drain(scope_id):
+        # A separate task cannot use the persona lock's same-task reentrancy.
+        async def probe_lock():
+            async with personality.persona_scope_lock(scope_id):
+                return True
+
+        assert await asyncio.wait_for(asyncio.create_task(probe_lock()), timeout=1)
+        async with factory() as db:
+            questions = (await db.scalars(select(PendingQuestion).where(PendingQuestion.scope_id == scope_id))).all()
+            assert questions
+            assert all(question.status == "reset" for question in questions)
+        drained.append(scope_id)
+
+    monkeypatch.setattr(AgentAdminService, "_baseline", baseline)
+    monkeypatch.setattr(channel_turns, "cancel_resumed_participant_turns", drain)
+    rolled = await service.rollover(scope.scope_ref, source.session_ref, carry_handoff=False)
+    current = await service._session(rolled["session_ref"])
+    async with factory() as db:
+        resumed_turn = await _turn(db, current)
+        db.add(
+            PendingQuestion(
+                task_ref="manual-reset-task",
+                scope_id=scope.id,
+                session_id=current.id,
+                user_id="alice",
+                platform_user_id="qq-alice",
+                source_turn_id=resumed_turn.id,
+                status="resuming",
+                text="Resuming before reset",
+                expires_at=datetime.utcnow() + timedelta(days=1),
+            )
+        )
+        await db.commit()
+    await service.hard_reset(scope.scope_ref)
+    assert drained == [scope.id, scope.id]

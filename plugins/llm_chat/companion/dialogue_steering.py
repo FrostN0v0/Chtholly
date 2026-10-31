@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from arclet.entari import Session
 
 from ..steering import SteerInput, SteeringState, participant_scope
+from .reactions import AppliedInputReactionFeedback
 from ..core.types import ChatMessage
 
 if TYPE_CHECKING:
@@ -24,6 +25,7 @@ class DialogueSteeringState(SteeringState):
         initial: Sequence[DialogueInput],
         *,
         defer_input: Callable[[Session], bool] | None = None,
+        feedback: AppliedInputReactionFeedback | None = None,
     ) -> None:
         super().__init__(root.session, root.ctx)
         self._inputs[0] = SteerInput(1, root.session, root.ctx, root.received_at)
@@ -42,6 +44,7 @@ class DialogueSteeringState(SteeringState):
         self._withdrawn = False
         self._return_input = defer_input
         self._budget_cutoff: int | None = None
+        self._feedback = feedback
         self._deferred_events: set[int] = set()
         self._resolved_sequences = {1}
         self._applied_order = [1]
@@ -49,6 +52,15 @@ class DialogueSteeringState(SteeringState):
 
     def _capture_request(self, messages: list[ChatMessage]) -> None:
         self.request_budget_snapshot = (frozenset(self._applied_order), messages)
+
+    async def model_request_applied(self) -> None:
+        """Claim reactions only after the native request passed its input budget."""
+        self._check_open()
+        if self._feedback is None or not self.initial_applied:
+            return
+        await self._feedback.apply_inputs(
+            [item.session for item in self.inputs if self.input_applied(item) and not self.input_deferred(item)]
+        )
 
     @property
     def pending(self) -> bool:

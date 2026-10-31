@@ -30,7 +30,7 @@ from plugins.llm_chat import (
     session_inspection,
 )
 from plugins.llm_chat.config import LLMChatConfig
-from plugins.llm_chat.models import AgentTurn, AgentEvent, RelationshipEvidence
+from plugins.llm_chat.models import AgentTurn, ChatScope, AgentEvent, ContextSession, RelationshipEvidence
 from plugins.llm_chat.agent_admin import AgentAdminService
 from plugins.llm_chat.agent_webui_api import create_agent_sessions_router
 from plugins.llm_chat.session_manager import ScopeIdentity, BaselineFingerprint
@@ -296,39 +296,69 @@ async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_rese
 
 @pytest.mark.asyncio
 async def test_event_payload_pages_reconstruct_objects_and_arrays(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = {"nested": [{"text": "珂朵莉" * 100, "index": index} for index in range(4)]}
-    event = AgentEvent(event_ref="event_page", payload_json=json.dumps(payload, ensure_ascii=False))
-
-    async def lookup(_ref: str) -> AgentEvent:
-        return event
-
-    monkeypatch.setattr(AgentAdminService, "_event", staticmethod(lookup))
+    payload = {"nested": [{"text": "珂朵莉" * 100, "index": index} for index in range(4)], "nullable": None}
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    monkeypatch.setattr(agent_admin, "get_session", factory)
+    async with factory() as db:
+        scope = ChatScope(platform="test", account_id="bot", channel_id="payload")
+        db.add(scope)
+        await db.flush()
+        session = ContextSession(scope_id=scope.id, sequence=1)
+        db.add(session)
+        await db.flush()
+        turn = AgentTurn(session_id=session.id, sequence=1, user_id="alice", user_name="Alice")
+        db.add(turn)
+        await db.flush()
+        event = AgentEvent(
+            turn_id=turn.id,
+            sequence=1,
+            event_ref="event_page",
+            event_type="tool_result",
+            payload_json=json.dumps(payload, ensure_ascii=False),
+        )
+        db.add(event)
+        await db.commit()
     service = AgentAdminService(LLMChatConfig(), [])
-    for path, expected in (("", payload), ("nested", payload["nested"])):
-        offset = 0
-        chunks = []
-        while True:
-            page = await service.read_event_payload(event.event_ref, path=path, offset=offset, limit=256)
-            assert page["format"] == "text"
-            assert page["offset"] == offset
-            chunks.append(page["data"])
-            if page["next_offset"] is None:
-                break
-            assert page["next_offset"] > offset
-            offset = page["next_offset"]
-        serialized = "".join(chunks)
-        assert json.loads(serialized) == expected
-        assert len(serialized) == page["total_chars"]
-        exhausted = await service.read_event_payload(event.event_ref, path=path, offset=len(serialized), limit=256)
-        assert exhausted["data"] == ""
-        assert exhausted["next_offset"] is None
-    whole = await service.read_event_payload(event.event_ref, limit=100000)
-    assert whole["format"] == "json"
-    assert whole["data"] == payload
-    assert whole["next_offset"] is None
-    exact_boundary = await service.read_event_payload(event.event_ref, limit=whole["total_chars"])
-    assert exact_boundary["format"] == "json"
-    assert exact_boundary["data"] == payload
+    try:
+        for path, expected in (("", payload), ("nested", payload["nested"])):
+            offset, digest = 0, ""
+            chunks = []
+            while True:
+                page = await service.read_event_payload(
+                    event.event_ref, path=path, offset=offset, limit=256, digest=digest
+                )
+                assert page["format"] == "text"
+                assert page["offset"] == offset
+                assert not digest or page["digest"] == digest
+                digest = page["digest"]
+                chunks.append(page["data"])
+                if page["next_offset"] is None:
+                    break
+                assert page["next_offset"] > offset
+                offset = page["next_offset"]
+            serialized = "".join(chunks)
+            assert json.loads(serialized) == expected
+            assert len(serialized) == page["total_chars"]
+            exhausted = await service.read_event_payload(
+                event.event_ref, path=path, offset=len(serialized), limit=256, digest=digest
+            )
+            assert exhausted["data"] == ""
+            assert exhausted["next_offset"] is None
+        whole = await service.read_event_payload(event.event_ref, limit=100000)
+        assert whole["format"] == "json"
+        assert whole["data"] == payload
+        assert whole["next_offset"] is None
+        exact_boundary = await service.read_event_payload(event.event_ref, limit=whole["total_chars"])
+        assert exact_boundary["format"] == "json"
+        assert exact_boundary["data"] == payload
+        nullable = await service.read_event_payload(event.event_ref, path="nullable")
+        assert nullable["format"] == "json"
+        assert nullable["data"] is None
+    finally:
+        await engine.dispose()
 
 
 def test_usage_ignores_outer_aggregate_when_requests_are_captured() -> None:

@@ -26,6 +26,7 @@ from utils.path import AUDIO_DIR, IMAGE_DIR
 
 from .config import LLMChatConfig
 from .vision import VISION_DESCRIBE_TIMEOUT, vision_completion
+from .tools.ask import register_ask_tool
 from .tools.web import register_web_access_tools
 from .core.types import JSONType
 from .image_tags import pick_image
@@ -43,6 +44,7 @@ from .prepared_media import list_prepared_media as _list_prepared_media
 from .tools.html2pic import register_html2pic
 from .tools.send_msg import SendMsgToolContext, register_send_msg
 from .tools.workshop import register_workshop_tools
+from .image_resources import register_image_resource_tools
 from .tools.artifacts import register_artifact_tools
 from .tools.jinja2pic import register_jinja2pic
 from .tools.tag_image import TagImageToolContext, register_tag_image, cancel_pending_image_collections
@@ -127,6 +129,9 @@ registered_tools.append("prepare_merged_forward")
 
 list_image_resources = register_list_image_resources(tools, image_catalog)
 registered_tools.append("list_image_resources")
+
+image_resource_tools = register_image_resource_tools(tools)
+registered_tools.extend(image_resource_tools)
 
 external_image_context = ExternalImageToolContext(
     warn=lambda message: _LOGGER.warning(message),
@@ -339,6 +344,9 @@ tag_image_context = TagImageToolContext(
 )
 tag_image = register_tag_image(tools, tag_image_context)
 registered_tools.append("tag_image")
+if config.ask_enabled:
+    ask = register_ask_tool(tools, enabled=lambda: config.ask_enabled, expiry_hours=lambda: config.ask_expiry_hours)
+    registered_tools.append("ask")
 finish_turn = register_finish_turn(tools)
 registered_tools.append("finish_turn")
 # Its declaration is generation-local and must not change normal-mode tool fingerprints.
@@ -347,6 +355,12 @@ plugin.collect_disposes(cancel_pending_image_collections)
 
 
 def _tool_schema_identity(name: str) -> dict[str, str]:
+    if name in image_resource_tools:
+        source_root = Path(__file__).with_name("image_resources")
+        digest = sha256()
+        for filename in ("tools.py", "store.py", "models.py", "blobs.py"):
+            digest.update((source_root / filename).read_bytes())
+        return {"name": name, "source_hash": digest.hexdigest()}
     source_path = Path(__file__).with_name("tools") / f"{name}.py"
     source_hash = sha256(source_path.read_bytes()).hexdigest() if source_path.is_file() else "missing"
     return {"name": name, "source_hash": source_hash}

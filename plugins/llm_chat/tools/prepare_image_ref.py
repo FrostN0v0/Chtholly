@@ -19,9 +19,10 @@ def register_prepare_image_ref(dispatcher: PluginDispatcher[JSONType]) -> Subscr
     async def prepare_image_ref(image_ref: str, *, session: Session) -> dict[str, JSONType]:
         """Prepare the exact original snapshot selected by a current-turn image_ref.
 
-        Accept direct, quoted, authorized forwarded/history images, and acquired avatars.
-        Do not inspect first merely to send an original. Web and persona references cannot
-        be sent by this tool. Preparation does not send: pass the media_ref to send_msg.
+        Accept direct, quoted, authorized forwarded/history images, acquired avatars,
+        own generated outputs and previously prepared web captures. Do not inspect
+        first merely to resend original bytes. Original web/persona references cannot
+        be sent by this tool. Preparation does not send: pass media_ref to send_msg.
 
         Args:
             image_ref: Exact opaque image input reference from current authorized context.
@@ -38,6 +39,8 @@ def register_prepare_image_ref(dispatcher: PluginDispatcher[JSONType]) -> Subscr
             byte_count=len(snapshot.data),
             tool_name="prepare_image_ref",
             history_marker="[发送了图片]",
+            image_ref=snapshot.image_ref,
+            resource_ref=snapshot.resource_ref,
         )
 
     return register_tool(dispatcher, prepare_image_ref)

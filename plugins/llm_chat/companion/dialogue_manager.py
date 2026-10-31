@@ -6,6 +6,7 @@ from typing import Any, Literal
 import asyncio
 from datetime import UTC, datetime
 from collections import deque
+from contextvars import ContextVar
 from dataclasses import field, dataclass
 from collections.abc import Callable, Awaitable
 
@@ -52,13 +53,13 @@ class DialogueInput:
 @dataclass(frozen=True, slots=True)
 class DialogueOutcome:
     decision: DialogueDecision = field(default_factory=DialogueDecision)
-    status: Literal["completed", "unknown", "failed", "cancelled"] = "completed"
+    status: Literal["completed", "waiting_input", "unknown", "failed", "cancelled"] = "completed"
     confirmed_deliveries: int = 0
 
     def __post_init__(self) -> None:
         if not isinstance(self.decision, DialogueDecision):
             raise ValueError("A dialogue outcome requires a native dialogue decision")
-        if self.status not in {"completed", "unknown", "failed", "cancelled"}:
+        if self.status not in {"completed", "waiting_input", "unknown", "failed", "cancelled"}:
             raise ValueError("Invalid dialogue outcome status")
         if (
             isinstance(self.confirmed_deliveries, bool)
@@ -185,6 +186,12 @@ class DialogueManager:
         self._input_sequence = 0
         self._owners: dict[int, _Owner] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._isolated: dict[int, int] = {}
+        self._isolated_locks: dict[int, asyncio.Lock] = {}
+        self._isolated_tasks: dict[int, set[asyncio.Task[Any]]] = {}
+        self._isolated_owner: ContextVar[asyncio.Task[Any] | None] = ContextVar(
+            "llm_chat_isolated_question_owner", default=None
+        )
         self._wake = asyncio.Event()
         self._settled = asyncio.Event()
         self._start_lock = asyncio.Lock()
@@ -223,6 +230,70 @@ class DialogueManager:
             and not owner.stopped
             and bool(owner.pending or owner.opportunity or (owner.task is not None and not owner.task.done()))
         )
+
+    async def run_isolated(self, scope_id: int, runner: Callable[[], Awaitable[Any]]) -> Any:
+        """Serialize a fresh answer generation without steering it into other work.
+
+        This reserves foreground only after a real answer; open questions retain
+        neither a coroutine nor the group owner. Other real input stays queued.
+        """
+        if self._closed:
+            raise asyncio.CancelledError("Dialogue manager closed")
+        self._isolated[scope_id] = self._isolated.get(scope_id, 0) + 1
+        lock = self._isolated_locks.setdefault(scope_id, asyncio.Lock())
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
+            self._isolated_tasks.setdefault(scope_id, set()).add(task)
+        try:
+            async with lock:
+                while True:
+                    if self._closed:
+                        raise asyncio.CancelledError("Dialogue manager closed")
+                    owner = self._owners.get(scope_id)
+                    active = (owner.task or owner.predecessor) if owner is not None else None
+                    if active is None or active.done():
+                        break
+                    await asyncio.shield(active)
+                token = self._isolated_owner.set(task)
+                try:
+                    return await runner()
+                finally:
+                    self._isolated_owner.reset(token)
+        finally:
+            if task is not None:
+                self._tasks.discard(task)
+                scoped = self._isolated_tasks.get(scope_id)
+                if scoped is not None:
+                    scoped.discard(task)
+                    if not scoped:
+                        self._isolated_tasks.pop(scope_id, None)
+            remaining = self._isolated.get(scope_id, 1) - 1
+            if remaining:
+                self._isolated[scope_id] = remaining
+            else:
+                self._isolated.pop(scope_id, None)
+                self._isolated_locks.pop(scope_id, None)
+            self.wake()
+
+    async def cancel_isolated(self, scope_id: int) -> None:
+        """Cancel and drain only this scope's queued/running question callers.
+
+        A tool invoked beneath a live resume inherits its owning caller. Exclude
+        that ancestor as well as this task: waiting for it would wait on ourselves.
+        No ordinary dialogue owner is cancelled and no service is started here.
+        """
+        current = asyncio.current_task()
+        inherited_owner = self._isolated_owner.get()
+        tasks = tuple(
+            task
+            for task in self._isolated_tasks.get(scope_id, ())
+            if task is not current and task is not inherited_owner and not task.done()
+        )
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def start(self) -> None:
         async with self._start_lock:
@@ -381,6 +452,10 @@ class DialogueManager:
         return True
 
     async def cancel_scope(self, scope_id: int) -> None:
+        current = asyncio.current_task()
+        for task in tuple(self._isolated_tasks.get(scope_id, ())):
+            if task is not current and not task.done():
+                task.cancel()
         if not self._started:
             if self._closed:
                 return
@@ -508,7 +583,7 @@ class DialogueManager:
             owner.live_characters += item.characters
 
     def _due(self, owner: _Owner, now: datetime) -> datetime | None:
-        if owner.stopped or owner.faulted or owner.task is not None:
+        if owner.stopped or owner.faulted or owner.task is not None or owner.scope.id in self._isolated:
             return None
         if owner.predecessor is not None and not owner.predecessor.done():
             return None
@@ -522,7 +597,12 @@ class DialogueManager:
 
     async def _launch(self, owner: _Owner) -> None:
         resolved = await dialogue_store.resolve_id(owner.scope.id, session_factory=self._factory)
-        if owner.stopped or self._closed or self._owners.get(owner.scope.id) is not owner:
+        if (
+            owner.stopped
+            or self._closed
+            or owner.scope.id in self._isolated
+            or self._owners.get(owner.scope.id) is not owner
+        ):
             return
         if resolved is None or (resolved[1].revision, resolved[1].persona_key) != (
             owner.mode.revision,
@@ -546,7 +626,12 @@ class DialogueManager:
             # Even a retained Session may refer to a disconnected native account.
             # Check fresh availability before consuming a durable no-input intent.
             anchor = await self._restore_session(owner.scope)
-        if owner.stopped or self._closed or self._owners.get(owner.scope.id) is not owner:
+        if (
+            owner.stopped
+            or self._closed
+            or owner.scope.id in self._isolated
+            or self._owners.get(owner.scope.id) is not owner
+        ):
             return
         if anchor is None:
             owner.transport_blocked = True
@@ -563,7 +648,12 @@ class DialogueManager:
         if run_token is None:
             owner.faulted = True
             return
-        if owner.stopped or self._closed or (expected_input and self._candidate(owner) is None):
+        if (
+            owner.stopped
+            or self._closed
+            or owner.scope.id in self._isolated
+            or (expected_input and self._candidate(owner) is None)
+        ):
             await settle_owned(
                 dialogue_store.finish(
                     owner.mode,
@@ -685,8 +775,8 @@ class DialogueManager:
                     dialogue_store.finish(
                         owner.mode,
                         run_token,
-                        outcome.decision,
-                        status=outcome.status,
+                        DialogueDecision("end") if outcome.status == "waiting_input" else outcome.decision,
+                        status="completed" if outcome.status == "waiting_input" else outcome.status,
                         confirmed_deliveries=outcome.confirmed_deliveries,
                         now=self._clock(),
                         session_factory=self._factory,

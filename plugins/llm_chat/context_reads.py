@@ -11,7 +11,16 @@ from .agent_events import load_event_payload, select_payload_path
 from .core.model_audit import _SECRET_KEY, _PRIVATE_KEY, ADMIN_ONLY_EVENT_TYPES
 
 _PUBLIC_ROOTS = frozenset({"arguments", "result", "content"})
-_AUDIT_FIELDS = frozenset({"attachments", "audit_arguments", "audit_result"})
+_AUDIT_FIELDS = frozenset(
+    {
+        "attachments",
+        "audit_arguments",
+        "audit_result",
+        "journal_source",
+        "native_message_ids",
+        "native_message_fingerprints",
+    }
+)
 
 
 def is_private_context_field(name: str) -> bool:

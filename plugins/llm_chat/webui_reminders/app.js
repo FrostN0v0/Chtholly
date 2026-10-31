@@ -431,6 +431,7 @@ function renderExecution() {
 async function loadAudit(ref, path, container, signal) {
   let next = 0;
   let total = 0;
+  let digest = "";
   const output = text("pre", "正在读取…");
   const more = button("继续加载", readNext);
   more.hidden = true;
@@ -439,10 +440,13 @@ async function loadAudit(ref, path, container, signal) {
     more.disabled = true;
     try {
       const query = new URLSearchParams({ path, offset: String(next), limit: "16000" });
+      if (digest) query.set("digest", digest);
       const result = await request(`${sessionsBase}/events/${encodeURIComponent(ref)}/payload?${query}`, { signal });
       if (!container.isConnected || signal.aborted) return;
       const item = result.item;
       if (!item || item.offset !== next) throw new Error("记录分页状态不一致");
+      if (digest && item.digest !== digest) throw new Error("记录已更新，请重新展开读取");
+      digest = item.digest || "";
       const chunk = typeof item.data === "string" ? item.data : JSON.stringify(item.data, null, 2);
       output.textContent = next ? output.textContent + chunk : chunk;
       total += chunk.length;

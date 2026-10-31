@@ -11,7 +11,7 @@ import json
 from typing import Any
 import asyncio
 from secrets import token_hex
-from datetime import datetime, timezone, timedelta
+from datetime import UTC, datetime, timedelta
 from dataclasses import dataclass
 from collections.abc import Iterable
 
@@ -20,6 +20,7 @@ from sqlalchemy.exc import IntegrityError
 from entari_plugin_database import get_session
 
 from ..models import ReminderTask, ReminderMutation, ReminderOccurrence, ReminderPreference
+from .activity import record_reminder_change
 
 _claim_locks: dict[Any, asyncio.Lock] = {}
 
@@ -89,11 +90,11 @@ def _operation_id(value: str) -> str:
 def _utc_naive(value: datetime, field: str = "datetime") -> datetime:
     if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{field} must be timezone-aware")
-    return value.astimezone(timezone.utc).replace(tzinfo=None)
+    return value.astimezone(UTC).replace(tzinfo=None)
 
 
 def _aware_utc_now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _now_naive(value: datetime | None) -> datetime:
@@ -292,6 +293,7 @@ async def create_task(
             )
         )
         try:
+            await record_reminder_change(db, task.task_ref)
             await db.commit()
         except IntegrityError:
             await db.rollback()
@@ -321,7 +323,7 @@ async def expire_tasks() -> int:
         )
     )
     async with get_session() as db, db.begin():
-        result = await db.execute(
+        changed = await db.stream_scalars(
             update(ReminderTask)
             .where(
                 ReminderTask.status == "active",
@@ -330,8 +332,13 @@ async def expire_tasks() -> int:
                 ~busy,
             )
             .values(status="completed", revision=ReminderTask.revision + 1, updated_at=now)
+            .returning(ReminderTask.task_ref)
         )
-        return result.rowcount
+        count = 0
+        async for task_ref in changed:
+            await record_reminder_change(db, task_ref)
+            count += 1
+        return count
 
 
 async def due_task_refs(*, platform: str, account_id: str, limit: int = 20) -> list[str]:
@@ -382,7 +389,7 @@ async def get_wakeup_history(task_ref: str) -> tuple[datetime, ...]:
                 )
             ).scalars()
         )
-    return tuple(value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value for value in values)
+    return tuple(value.replace(tzinfo=UTC) if value.tzinfo is None else value for value in values)
 
 
 async def renew_claim(claim: ReminderClaim, *, lease_seconds: int = 300) -> bool:
@@ -445,6 +452,8 @@ async def bind_turn_ref(claim: ReminderClaim, turn_ref: str) -> bool:
             )
             .values(turn_ref=turn_ref[:300])
         )
+        if result.rowcount == 1:
+            await record_reminder_change(db, claim.task_ref, sequence=claim.occurrence_sequence)
         await db.commit()
         return result.rowcount == 1
 
@@ -650,7 +659,7 @@ async def _mutate_task(
                 }
                 if not transport_started:
                     outcome["lease_token"] = None
-                await db.execute(
+                changed = await db.scalars(
                     update(ReminderOccurrence)
                     .where(
                         ReminderOccurrence.task_ref == task_ref,
@@ -658,7 +667,10 @@ async def _mutate_task(
                         ReminderOccurrence.transport_started.is_(transport_started),
                     )
                     .values(**outcome)
+                    .returning(ReminderOccurrence.sequence)
                 )
+                for sequence in changed:
+                    await record_reminder_change(db, task_ref, sequence=sequence)
         new_revision = expected_revision + 1
         db.add(
             ReminderMutation(
@@ -670,6 +682,7 @@ async def _mutate_task(
             )
         )
         try:
+            await record_reminder_change(db, task_ref)
             await db.commit()
         except IntegrityError:
             await db.rollback()
@@ -877,6 +890,7 @@ async def _recover_stale_in_session(db: Any, now: datetime) -> int:
             occurrence.finished_at = now
             occurrence.lease_token = None
             occurrence.lease_deadline = None
+            await record_reminder_change(db, task.task_ref, sequence=occurrence.sequence)
             recovered += 1
             continue
         if occurrence.model_started or occurrence.dm_started or occurrence.transport_started:
@@ -898,6 +912,7 @@ async def _recover_stale_in_session(db: Any, now: datetime) -> int:
             task.due_at = now
             task.revision += 1
             task.updated_at = now
+        await record_reminder_change(db, task.task_ref, sequence=occurrence.sequence)
         recovered += 1
     return recovered
 
@@ -983,13 +998,12 @@ async def try_claim_due(
         )
         db.add(occurrence)
         try:
+            await record_reminder_change(db, task.task_ref, sequence=new_sequence)
             await db.commit()
         except IntegrityError:
             await db.rollback()
             return None
-        return ReminderClaim(
-            task.task_ref, token, old_revision + 1, new_sequence, deadline.replace(tzinfo=timezone.utc)
-        )
+        return ReminderClaim(task.task_ref, token, old_revision + 1, new_sequence, deadline.replace(tzinfo=UTC))
 
 
 def _claim_parts(
@@ -1043,6 +1057,7 @@ async def record_model_started(
             .values(model_started=True, model_started_at=stamp, state="model_started")
         )
         if result.rowcount == 1:
+            await record_reminder_change(db, task_ref, sequence=sequence)
             await db.commit()
             return True
         already = await db.scalar(
@@ -1105,6 +1120,8 @@ async def record_external_started(
             )
             .values(**values)
         )
+        if result.rowcount == 1:
+            await record_reminder_change(db, task_ref, sequence=sequence)
         await db.commit()
         return result.rowcount == 1
 
@@ -1173,6 +1190,8 @@ async def record_confirmed(
             )
             .values(**values)
         )
+        if result.rowcount == 1:
+            await record_reminder_change(db, task_ref, sequence=sequence)
         await db.commit()
         return result.rowcount == 1
 
@@ -1244,6 +1263,7 @@ async def finalize_claim(
         occurrence.finished_at = stamp
         occurrence.lease_token = None
         occurrence.lease_deadline = None
+        await record_reminder_change(db, claim.task_ref, sequence=claim.occurrence_sequence)
         await db.commit()
         found = await db.scalar(select(ReminderTask).where(ReminderTask.task_ref == claim.task_ref))
         if found is None:

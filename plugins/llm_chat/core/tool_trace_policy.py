@@ -31,7 +31,7 @@ from .tool_trace_safety import (
 ToolStatus = Literal["succeeded", "pending", "failed", "rejected", "cancelled"]
 ToolEffect = Literal["observed", "confirmed", "partial", "none", "unknown"]
 
-_DELIVERY_TOOLS = {"send_msg", "call_plugin"}
+_DELIVERY_TOOLS = {"send_msg", "call_plugin", "ask"}
 _CONTROL_TOOLS = {"companion_dialogue"}
 _PREPARATION_TOOLS = {
     "edit_image",
@@ -54,6 +54,8 @@ _OBSERVATION_TOOLS = {
     "find_channel_participants",
     "get_local_time",
     "list_image_resources",
+    "list_image_assets",
+    "acquire_image_resource",
     "list_prepared_media",
     "list_tts_voices",
     "list_sessions",
@@ -123,12 +125,18 @@ def project_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> d
         return {"action": action if isinstance(action, str) else ""}
     if tool_name == "finish_turn":
         return selected_arguments(arguments, "outcome")
+    if tool_name == "ask":
+        return selected_arguments(arguments, "question", "options", "allow_free_text")
     if tool_name in _CONTROL_TOOLS:
         return selected_arguments(arguments, "action", "seconds", "engaged_speakers")
     if tool_name == "get_local_time":
         return selected_arguments(arguments, "timezone")
     if tool_name == "list_image_resources":
         return selected_arguments(arguments, "limit", "offset")
+    if tool_name == "list_image_assets":
+        return selected_arguments(arguments, "limit", "offset")
+    if tool_name == "acquire_image_resource":
+        return selected_arguments(arguments, "resource_ref")
     if tool_name == "list_tts_voices":
         return selected_arguments(arguments, "refresh")
     if tool_name == "find_channel_participants":
@@ -199,7 +207,7 @@ def project_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> d
         normalized = command_line.lstrip("/.").split(maxsplit=1)
         return {"command": normalized[0] if normalized else ""}
     if tool_name == "tag_image":
-        return selected_arguments(arguments, "image_index")
+        return {"requested": bool(arguments.get("image_ref"))}
     sanitized = sanitize_json(arguments, max_text=MAX_ARGUMENT_TEXT)
     return cast(dict[str, JSONType], sanitized) if isinstance(sanitized, dict) else {}
 
@@ -339,12 +347,14 @@ def project_prepared_result(result: object) -> dict[str, JSONType]:
     projected: dict[str, JSONType] = {"confirmed_deliveries": 0, "confirmed_media_deliveries": 0}
     if parsed is None or parsed.get("status") != "prepared":
         return {**projected, "status": "unavailable", "summary": compact_text(result, MAX_ARGUMENT_TEXT)}
-    projected.update(selected_arguments(parsed, "status", "kind", "bytes", "count", "message_count"))
+    projected.update(selected_arguments(parsed, "status", "kind", "bytes", "count", "message_count", "resource_ref"))
     media = parsed.get("media")
     if isinstance(media, list):
         projected["count"] = len(media)
         projected["media"] = [
-            selected_arguments(item, "status", "kind", "bytes") for item in media[:20] if isinstance(item, Mapping)
+            selected_arguments(item, "status", "kind", "bytes", "resource_ref")
+            for item in media[:20]
+            if isinstance(item, Mapping)
         ]
         if len(media) > 20:
             projected["media_truncated"] = True
@@ -406,6 +416,12 @@ def _project_tool_result(
             "effect": compact_text(parsed.get("effect"), MAX_ARGUMENT_TEXT),
             "proposed": parsed.get("proposed") is True,
         }
+    if tool_name == "ask" and parsed is not None:
+        return {
+            **selected_arguments(parsed, "question_ref", "task_ref", "status", "confirmed", "expires_at"),
+            "confirmed_deliveries": max(0, after.confirmed - before.confirmed),
+            "confirmed_media_deliveries": max(0, after.confirmed_media - before.confirmed_media),
+        }
     if tool_name == "finish_turn" and parsed is not None:
         return selected_arguments(parsed, "outcome")
     if tool_name in _CONTROL_TOOLS and parsed is not None:
@@ -438,6 +454,16 @@ def _project_tool_result(
                 len(images) if isinstance(images, Sequence) and not isinstance(images, (str, bytes)) else 0
             ),
         }
+    if tool_name == "list_image_assets" and parsed is not None:
+        assets = parsed.get("assets")
+        entries = assets if isinstance(assets, list) else []
+        return {
+            "assets": [_project_image_resource(item) for item in entries[:20] if isinstance(item, Mapping)],
+            "returned_count": len(entries),
+            "truncated": len(entries) > 20,
+        }
+    if tool_name == "acquire_image_resource" and parsed is not None:
+        return _project_image_resource(parsed)
     if tool_name == "list_tts_voices" and parsed is not None:
         return _project_tts_catalog(parsed)
     if tool_name == "find_channel_participants" and parsed is not None:
@@ -481,6 +507,12 @@ def _project_tool_result(
             "summary": compact_text(result, MAX_ARGUMENT_TEXT),
         }
     return {"summary": compact_text(result, MAX_RESULT_TEXT)}
+
+
+def _project_image_resource(value: Mapping[str, object]) -> dict[str, JSONType]:
+    return selected_arguments(
+        value, "resource_ref", "source", "mime", "bytes", "created_at", "expires_at", "collection_allowed", "status"
+    )
 
 
 def _project_tts_catalog(parsed: Mapping[str, object]) -> dict[str, JSONType]:

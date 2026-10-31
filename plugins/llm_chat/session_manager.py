@@ -11,6 +11,7 @@ from arclet.entari import Session
 from entari_plugin_database import get_session
 
 from .models import AgentTurn, ChatScope, AgentEvent, ContextAnchor, ContextSession
+from .activity_changes import record_turn_change
 
 _DISPLAY_NAME_CACHE: dict[tuple[str, str, str], str] = {}
 _NAME_LOOKUP_BACKOFF: dict[tuple[str, str, str], datetime] = {}
@@ -380,6 +381,8 @@ async def start_turn(
         current = await db.get(ContextSession, context_session.id)
         if current is not None:
             current.last_turn_at = datetime.utcnow()
+        await db.flush()
+        await record_turn_change(db, turn.id)
         await db.commit()
         await db.refresh(turn)
         return turn
@@ -489,6 +492,7 @@ async def finish_turn(turn_id: int, *, status: str, final_text: str = "") -> Non
             if context_session is not None:
                 context_session.turn_count += 1
                 context_session.last_turn_at = turn.finished_at
+        await record_turn_change(db, turn.id)
         await db.commit()
 
 

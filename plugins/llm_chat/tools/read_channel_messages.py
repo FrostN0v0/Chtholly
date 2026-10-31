@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import asyncio
 
 from arclet.entari import Session
 from arclet.letoderea import Subscriber
@@ -15,6 +16,7 @@ from ..image_inputs import ImageInputError, current_image_inputs
 from ._registration import register_tool
 from ..core.image_source import fetch_image_bytes
 from ..channel_message_refs import ChannelMessageReferences, current_channel_message_references
+from ..image_resources.restrictions import forbids_saving
 
 MAX_HISTORY_OUTPUT_CHARS = 12_000
 MAX_CHANNEL_MESSAGE_IMAGES = 32
@@ -48,19 +50,24 @@ def _serialize_history_page(
     for message in messages:
         cursor = str(message["cursor"])
         public = {key: value for key, value in message.items() if key in _PUBLIC_FIELDS}
-        public["message_ref"] = references.register(session, cursor)
+        public["message_ref"] = "message_" + "0" * 32
         target = str(message.get("reply_to_cursor", ""))
-        public["reply_to_ref"] = references.register(session, target) if target else ""
+        public["reply_to_ref"] = "message_" + "0" * 32 if target else ""
+        public["_reply_cursor"] = target
         public["reply_to_status"] = str(message.get("reply_to_status", "none"))
         projected.append((public, cursor))
 
     def encode(selected: list[tuple[dict[str, object], str]], *, issue_page: bool = False) -> str:
-        visible = {item[0]["message_ref"] for item in selected}
+        visible_cursors = {cursor for _item, cursor in selected}
         output: list[dict[str, object]] = []
-        for item, _cursor in selected:
+        for item, native_cursor in selected:
             item = dict(item)
-            if item["reply_to_ref"]:
-                item["reply_to_status"] = "available" if item["reply_to_ref"] in visible else "outside_page"
+            target = str(item.pop("_reply_cursor", ""))
+            if issue_page:
+                item["message_ref"] = references.register(session, native_cursor)
+                item["reply_to_ref"] = references.register(session, target) if target else ""
+            if target:
+                item["reply_to_status"] = "available" if target in visible_cursors else "outside_page"
             output.append(item)
         truncated = len(selected) < len(projected)
         cursor = selected[0][1] if truncated and selected else next_cursor
@@ -94,19 +101,35 @@ def _attach_images(
     session: Session,
     perception: ChannelPerceptionLike,
     messages: list[dict[str, object]],
+    *,
+    register: bool = True,
 ) -> None:
     inputs = current_image_inputs()
     if inputs is None:
         raise RuntimeError("Image input scope is unavailable")
     remaining = min(MAX_CHANNEL_MESSAGE_IMAGES, max(0, int(config.channel_message_max_images)))
     for message in reversed(messages):
+        message.pop("images", None)
+        message.pop("images_unavailable", None)
         count = max(0, int(str(message.get("image_count", 0))))
         cursor = str(message["cursor"])
         images: list[dict[str, object]] = []
+        source_cache: list[list[str]] = []
+        source_lock = asyncio.Lock()
+
+        async def message_sources(
+            cursor: str = cursor, lock: asyncio.Lock = source_lock, cache: list[list[str]] = source_cache
+        ) -> list[str]:
+            # Each closure owns one message cache, shared by all its image loaders.
+            async with lock:
+                if not cache:
+                    cache.append(await perception.message_image_sources(session, cursor))
+                return cache[0]
+
         for image_index in range(1, min(count, remaining) + 1):
 
-            async def load(cursor: str = cursor, index: int = image_index) -> bytes:
-                sources = await perception.message_image_sources(session, cursor)
+            async def load(index: int = image_index, get_sources=message_sources) -> bytes:
+                sources = await get_sources()
                 if index > len(sources) or not sources[index - 1]:
                     raise ValueError("The channel image is no longer available")
                 data = await fetch_image_bytes(session, sources[index - 1])
@@ -115,8 +138,20 @@ def _attach_images(
                 return data
 
             try:
-                reference = inputs.register(
-                    session, source="channel", key=("channel", cursor, image_index), load=load, index=image_index
+                reference = (
+                    inputs.register(
+                        session,
+                        source="channel",
+                        key=("channel", cursor, image_index),
+                        load=load,
+                        index=image_index,
+                        source_cursor=cursor,
+                        source_index=image_index,
+                        collection_allowed=True,
+                        no_save=forbids_saving(str(message.get("content", ""))),
+                    )
+                    if register
+                    else "image_" + "0" * 32
                 )
             except ImageInputError:
                 break
@@ -177,14 +212,29 @@ def register_read_channel_messages(
                 before_cursor=private_cursor,
                 participant_ref=participant,
             )
-        _attach_images(config, session, perception, messages)
-        return _serialize_history_page(
-            messages,
-            next_cursor,
-            references=references,
-            session=session,
-            participant_ref=participant,
-            exact=bool(reference),
+        # Bound the serialized projection before minting any image capabilities.
+        _attach_images(config, session, perception, messages, register=False)
+        preview = json.loads(
+            _serialize_history_page(
+                messages,
+                next_cursor,
+                references=references,
+                session=session,
+                participant_ref=participant,
+                exact=bool(reference),
+            )
         )
+        selected = {references.resolve(session, item["message_ref"]) for item in preview["messages"]}
+        visible = [message for message in messages if str(message["cursor"]) in selected]
+        _attach_images(config, session, perception, visible)
+        visible_by_cursor = {str(message["cursor"]): message for message in visible}
+        for item in preview["messages"]:
+            message = visible_by_cursor[references.resolve(session, item["message_ref"])]
+            item.pop("images", None)
+            item.pop("images_unavailable", None)
+            for key in ("images", "images_unavailable"):
+                if key in message:
+                    item[key] = message[key]
+        return json.dumps(preview, ensure_ascii=False, separators=(",", ":"))
 
     return register_tool(dispatcher, read_channel_messages)

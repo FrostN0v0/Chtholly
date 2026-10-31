@@ -44,6 +44,8 @@ class AgentAccessContext:
     trigger_kind: str = "message"
     reminder_task_ref: str | None = None
     capability_names: frozenset[str] = frozenset()
+    task_ref: str | None = None
+    authorized_work: str = ""
 
     def __post_init__(self) -> None:
         if len(self.capability_names) > 16 or any(

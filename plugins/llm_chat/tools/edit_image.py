@@ -86,6 +86,7 @@ def register_edit_image(
         normalized_prompt = normalize_image_prompt(prompt)
         options = image_request_options(size, runtime.quality)
         try:
+            await inputs.bind_media_requirements(session)
             source = await inputs.resolve(session, source_image_ref, purpose="edit")
             requested_refs = [] if reference_image_refs is None else reference_image_refs
             if not isinstance(requested_refs, list) or not all(isinstance(item, str) for item in requested_refs):
@@ -100,10 +101,12 @@ def register_edit_image(
                 source_image_ref=source.image_ref,
                 reference_image_refs=tuple(reference.image_ref for reference in references),
                 reference_sources=tuple(reference.source for reference in references),
+                source_digest=source.digest,
+                reference_digests=tuple(reference.digest for reference in references),
             )
             requirements = current_media_requirements()
             if requirements is not None and not requirements.accepts(provenance):
-                raise DeliveryError("this turn requires at least one matched web reference from capture_web_reference")
+                raise DeliveryError("selected source/reference bytes do not satisfy this turn's required image sources")
             model = runtime.resolve_model(session.channel.id)
             record_tool_evidence(
                 {
@@ -121,6 +124,7 @@ def register_edit_image(
                 }
             )
             async with runtime.semaphore:
+                record_tool_evidence({"external_effect_attempted": True, "external_effect_kind": "image_provider"})
                 response = await asyncio.wait_for(
                     runtime.edit(
                         model=model.name,
@@ -170,7 +174,7 @@ def register_edit_image(
             raise
         except (ValueError, ImageInputError) as exc:
             raise DeliveryError(str(exc)) from None
-        except asyncio.TimeoutError:
+        except TimeoutError:
             runtime.warn("edit_image failed: timeout")
             raise DeliveryError("image editing timed out") from None
         except Exception as exc:
@@ -183,6 +187,9 @@ def register_edit_image(
             warn=runtime.warn,
             tool_name="edit_image",
             provenance=provenance,
+            no_save=source.no_save or any(reference.no_save for reference in references),
+            collection_allowed=source.collection_allowed
+            and all(reference.collection_allowed for reference in references),
         )
 
     return register_tool(dispatcher, edit_image)

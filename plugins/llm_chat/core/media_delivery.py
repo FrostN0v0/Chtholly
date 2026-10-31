@@ -175,6 +175,8 @@ class ImageProvenance:
     source_image_ref: str | None = None
     reference_image_refs: tuple[str, ...] = ()
     reference_sources: tuple[str, ...] = ()
+    source_digest: str = ""
+    reference_digests: tuple[str, ...] = ()
 
     def satisfies(self, intent: MediaIntent) -> bool:
         if intent.requires_source_edit and (self.kind != "edited" or not self.source_image_ref):
@@ -192,8 +194,27 @@ class ImageProvenance:
 class MediaDeliveryRequirements:
     intent: MediaIntent
     confirmed: bool = False
+    required_source: tuple[str, str] | None = None
+    required_references: tuple[tuple[str, str], ...] = ()
+
+    def bind_source(self, image_ref: str, digest: str) -> None:
+        """Bind an explicitly selected source to its actual immutable pixels."""
+        self.required_source = (image_ref, digest)
+
+    def bind_references(self, images: Sequence[tuple[str, str]]) -> None:
+        self.required_references = tuple(images)
 
     def accepts(self, provenance: ImageProvenance | None) -> bool:
+        if self.required_source is not None and (
+            provenance is None or (provenance.source_image_ref, provenance.source_digest) != self.required_source
+        ):
+            return False
+        if self.required_references:
+            if provenance is None or len(provenance.reference_image_refs) != len(provenance.reference_digests):
+                return False
+            actual = set(zip(provenance.reference_image_refs, provenance.reference_digests))
+            if any(reference not in actual for reference in self.required_references):
+                return False
         return not self.intent.requires_provenance or (provenance is not None and provenance.satisfies(self.intent))
 
 

@@ -483,3 +483,60 @@ async def test_unload_cancels_and_awaits_owners_and_queued_inputs_without_restar
     assert calls == ["root"]
     assert channel_turns._ACTIVE_PARTICIPANT_TURNS == {}
     assert channel_turns._PARTICIPANT_ADMISSIONS == {}
+
+
+@pytest.mark.asyncio
+async def test_answer_waits_old_task_and_cannot_absorb_new_ordinary_input() -> None:
+    from plugins.llm_chat.questions.runtime import QuestionResume, question_resume_scope
+
+    started = {name: asyncio.Event() for name in ("root", "answer", "later", "other")}
+    release_root, release_answer = asyncio.Event(), asyncio.Event()
+    states: dict[str, SteeringState] = {}
+
+    async def handler(session: Session, _ctx: Contexts) -> object:
+        message_id = session.event.message.id
+        state = current_steering()
+        assert state is not None
+        state.processor = _message
+        states[message_id] = state
+        started[message_id].set()
+        if message_id == "root":
+            await release_root.wait()
+        elif message_id == "answer":
+            await release_answer.wait()
+        await state.drain()
+        return [entry.session.event.message.id for entry in state.inputs]
+
+    wrapped = channel_turns.steer_participant_turn(handler)
+    root = asyncio.create_task(wrapped(_session("root"), Contexts()))
+    await asyncio.wait_for(started["root"].wait(), 5)
+    resume = QuestionResume(
+        question_ref="question-isolated",
+        task_ref="task-isolated",
+        scope_id=1,
+        session_id=1,
+        user_id="member",
+        platform_user_id="member",
+        message_id="answer",
+        source_revision="revision",
+        original_work="Prepare the requested result",
+        answer="Use the blue version",
+        question="Which version?",
+        checkpoint={},
+        persona_key="alpha",
+        persona_hash="alpha",
+    )
+    with question_resume_scope(resume):
+        answer = asyncio.create_task(wrapped(_session("answer"), Contexts()))
+    await asyncio.sleep(0)
+    assert not started["answer"].is_set()
+    assert [entry.session.event.message.id for entry in states["root"].inputs] == ["root"]
+    release_root.set()
+    await asyncio.wait_for(started["answer"].wait(), 5)
+    later = asyncio.create_task(wrapped(_session("later"), Contexts()))
+    await asyncio.sleep(0)
+    assert not started["later"].is_set()
+    assert [entry.session.event.message.id for entry in states["answer"].inputs] == ["answer"]
+    assert await asyncio.wait_for(wrapped(_session("other", user="other"), Contexts()), 5) == ["other"]
+    release_answer.set()
+    assert await asyncio.wait_for(asyncio.gather(root, answer, later), 5) == [["root"], ["answer"], ["later"]]

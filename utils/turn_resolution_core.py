@@ -7,7 +7,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from collections.abc import Iterator
 
-_OUTCOMES = {"automatic", "silent", "declined", "delivered"}
+_OUTCOMES = {"automatic", "silent", "declined", "delivered", "waiting_input", "waiting_input_unknown"}
 
 
 @dataclass(slots=True)
@@ -22,7 +22,7 @@ class TurnResolution:
 
     @property
     def explicit(self) -> bool:
-        return self.outcome in {"silent", "declined", "delivered"}
+        return self.outcome in {"silent", "declined", "delivered", "waiting_input", "waiting_input_unknown"}
 
     def set(self, outcome: str, *, reason: str = "", reply: str = "", source: str = "model") -> None:
         if outcome not in _OUTCOMES or outcome == "automatic":

@@ -18,21 +18,64 @@ if not hasattr(EntariConfig, "instance"):
         EntariConfig, "instance", EntariConfig.load(Path(__file__).resolve().parents[1] / "entari.full.example.yml")
     )
 
+from entari_plugin_database import Base
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
 from plugins.llm_chat import generation
+from plugins.llm_chat.models import AgentTurn, ChatScope, ContextSession
 from plugins.llm_chat.core.media import sanitize_assistant_history, strip_internal_media_records
-from plugins.llm_chat.agent_context import AgentAccessContext
+from plugins.llm_chat.image_inputs import ImageInputs, image_inputs_scope
+from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
 from plugins.llm_chat.core.delivery import DeliveryError, DeliveryState, llm_chat_delivery_scope
 from plugins.llm_chat.prepared_media import list_prepared_media, prepared_media_scope
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
 from plugins.llm_chat.turn_lifecycle import ActiveChatTurn
+from plugins.llm_chat.image_resources import blobs, store as resource_store
 from plugins.llm_chat.core.image_source import IMAGE_FETCH_MAX_BYTES
 from plugins.llm_chat.core.native_images import extract_native_images
 from plugins.llm_chat.native_image_delivery import native_image_delivery_scope
+from plugins.llm_chat.image_resources.models import ImageResource, ImageResourceBlob
 
 _PNG_BYTES = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
 )
 _DATA_URL = f"data:image/png;base64,{base64.b64encode(_PNG_BYTES).decode('ascii')}"
+
+
+@pytest.fixture
+async def native_resources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'native-images.sqlite'}")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    root = tmp_path / "work-blobs"
+    original_root = blobs.resource_root
+    monkeypatch.setattr(resource_store, "get_session", factory)
+    monkeypatch.setattr(blobs, "resource_root", lambda override=None: original_root(override or root))
+    monkeypatch.setattr(resource_store, "resource_root", lambda override=None: original_root(override or root))
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    async with factory() as db, db.begin():
+        db.add(ChatScope(id=1, platform="test", account_id="bot", channel_id="group"))
+        db.add(ContextSession(id=1, scope_id=1, sequence=1))
+        db.add(AgentTurn(id=1, session_id=1, sequence=1, user_id="user", user_name="User"))
+    await resource_store.initialize_image_resource_store(session_factory=factory, root=root)
+    inputs = ImageInputs(attachment_root=tmp_path / "audit")
+    try:
+        yield SimpleNamespace(factory=factory, root=root, inputs=inputs, access=AgentAccessContext(1, 1, 1, "user"))
+    finally:
+        await inputs.aclose()
+        await engine.dispose()
+
+
+async def _assert_native_resource(resources: Any, prepared: dict[str, Any]) -> None:
+    async with resources.factory() as db:
+        resource = await db.get(ImageResource, prepared["resource_ref"])
+        assert resource is not None
+        assert (resource.scope_id, resource.user_id, resource.actor_id) == (1, "user", "user")
+        assert resource.source == "generated"
+        assert resource.produced
+        blob = await db.get(ImageResourceBlob, resource.digest)
+        assert blob is not None
+        assert blobs.read_blob(blob.digest, blob.mime, blob.byte_count, root=resources.root) == _PNG_BYTES
 
 
 class _Session:
@@ -102,7 +145,7 @@ def _turn(state: DeliveryState, history: list[str]) -> ActiveChatTurn:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("user_text", ["hello", "来张图我看看"])
 async def test_native_output_requires_tool_enabled_confirmation(
-    monkeypatch: pytest.MonkeyPatch, user_text: str
+    native_resources: Any, monkeypatch: pytest.MonkeyPatch, user_text: str
 ) -> None:
     session = _Session()
     state = DeliveryState()
@@ -116,6 +159,7 @@ async def test_native_output_requires_tool_enabled_confirmation(
             return SimpleNamespace(content=None, images=[AgnoImage(content=_PNG_BYTES)])
         prepared = list_prepared_media()
         assert len(prepared) == 1
+        await _assert_native_resource(native_resources, prepared[0])
         assert prepared[0]["media_ref"] in str(messages) + str(kwargs)
         assert session.sent == []
         assert history == []
@@ -137,6 +181,7 @@ async def test_native_output_requires_tool_enabled_confirmation(
             ctx=None,
             web_limits=generation.WebAccessLimits(0, 0, 0),
             delivery_state=state,
+            image_inputs=native_resources.inputs,
             agent_access=AgentAccessContext(1, 1, 1, "user", raw_user_text=user_text),
             request_timeout=12.5,
             media_request_timeout=45.0,
@@ -155,17 +200,22 @@ async def test_native_output_requires_tool_enabled_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_prepared_native_image_follows_model_order_in_one_history_row() -> None:
+async def test_prepared_native_image_follows_model_order_in_one_history_row(native_resources: Any) -> None:
     session = _Session()
     history: list[str] = []
     state = DeliveryState()
     turn = _turn(state, history)
     response = SimpleNamespace(_run_output=SimpleNamespace(images=[AgnoImage(content=_PNG_BYTES)]))
 
-    with llm_chat_delivery_scope(state):
+    with (
+        llm_chat_delivery_scope(state),
+        image_inputs_scope(native_resources.inputs),
+        agent_access_scope(native_resources.access),
+    ):
         async with prepared_media_scope():
             assert await turn.prepare_model_images(cast(Session, session), response)
             prepared = list_prepared_media()
+            await _assert_native_resource(native_resources, prepared[0])
             assert session.sent == history == state.delivered_texts == []
             assert state.delivery_attempts == state.confirmed_media_deliveries == state.media_messages == 0
             await _send_msg(
@@ -187,17 +237,23 @@ async def test_prepared_native_image_follows_model_order_in_one_history_row() ->
 
 
 @pytest.mark.asyncio
-async def test_native_image_unknown_transport_preserves_only_confirmed_chain() -> None:
+async def test_native_image_unknown_transport_preserves_only_confirmed_chain(native_resources: Any) -> None:
     session = _Session(fail_at=2)
     history: list[str] = []
     state = DeliveryState()
     turn = _turn(state, history)
     response = SimpleNamespace(images=[AgnoImage(content=_PNG_BYTES), AgnoImage(content=_PNG_BYTES)])
 
-    with llm_chat_delivery_scope(state):
+    with (
+        llm_chat_delivery_scope(state),
+        image_inputs_scope(native_resources.inputs),
+        agent_access_scope(native_resources.access),
+    ):
         async with prepared_media_scope():
             assert await turn.prepare_model_images(cast(Session, session), response)
             first, second = list_prepared_media()
+            await _assert_native_resource(native_resources, first)
+            await _assert_native_resource(native_resources, second)
             await _send_msg(cast(Session, session), [{"type": "media", "media_ref": first["media_ref"]}])
             with pytest.raises(DeliveryError):
                 await _send_msg(cast(Session, session), [{"type": "media", "media_ref": second["media_ref"]}])

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from itertools import islice
 from collections.abc import Mapping, Sequence
 
@@ -184,7 +184,9 @@ def summarize_turn_events(events: Sequence[AgentEvent]) -> dict[str, object]:
     execution_refs = {event.execution_ref for event in tools if event.execution_ref}
     tool_count = len(execution_refs) if (tools or captured) and all(event.execution_ref for event in tools) else None
     return {
-        "input_preview": "\n\n".join(event_preview(event, load_event_payload(event)) for event in inputs)
+        "input_preview": _preview(
+            "\n\n".join(event_preview(event, load_event_payload(event)) for event in inputs[:4]), 1200
+        )
         if inputs
         else None,
         "input_count": len(inputs),
@@ -202,7 +204,7 @@ def _timestamp(value: object) -> datetime | None:
             return None
     if not isinstance(value, datetime):
         return None
-    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 def project_turn_timing(turn: AgentTurn, events: Sequence[AgentEvent]) -> dict[str, object]:
@@ -229,7 +231,7 @@ def project_turn_timing(turn: AgentTurn, events: Sequence[AgentEvent]) -> dict[s
         source = "running"
         started = received or _timestamp(turn.created_at)
         if started is not None:
-            elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds() * 1000))
+            elapsed = max(0, int((datetime.now(UTC) - started).total_seconds() * 1000))
     elif audited and last is None:
         source = "not_delivered"
     elif not audited:
@@ -251,7 +253,9 @@ async def turn_list_summaries(turns: Sequence[AgentTurn]) -> dict[int, dict[str,
     turn_ids = [turn.id for turn in turns]
     if not turn_ids:
         return {}
-    payload = type_coerce(AgentEvent.payload_json, JSON)
+    payload = type_coerce(
+        case((func.json_valid(AgentEvent.payload_json) == 1, AgentEvent.payload_json), else_="{}"), JSON
+    )
     async with get_session() as db:
         rows = (
             await db.execute(

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import asyncio
+from hashlib import sha256
 import logging
 from secrets import token_hex
+import binascii
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import field, dataclass
@@ -38,13 +41,16 @@ class PreparedMedia:
     on_confirm: _Callback | None = None
     consumed: bool = False
     confirmed: bool = False
+    image_ref: str = ""
+    resource_ref: str = ""
+    content_digest: str = ""
 
     @property
     def kind(self) -> str:
         return _KINDS[self.element.tag]
 
     def describe(self) -> dict[str, JSONType]:
-        return {
+        result: dict[str, JSONType] = {
             "status": "prepared",
             "media_ref": self.ref,
             "kind": self.kind,
@@ -52,6 +58,11 @@ class PreparedMedia:
             "source_tool": self.tool_name,
             "guidance": "Not sent. Place this media_ref in a send_msg media segment to deliver it once this turn.",
         }
+        if self.image_ref:
+            result["image_ref"] = self.image_ref
+        if self.resource_ref:
+            result["resource_ref"] = self.resource_ref
+        return result
 
 
 @dataclass(slots=True)
@@ -102,6 +113,8 @@ def prepare_media(
     on_confirm: _Callback | None = None,
     provenance: ImageProvenance | None = None,
     metadata: Mapping[str, object] | None = None,
+    image_ref: str = "",
+    resource_ref: str = "",
 ) -> dict[str, JSONType]:
     """Store validated bytes without sending, reserving delivery, or publishing history."""
     state = _state(session)
@@ -123,6 +136,9 @@ def prepare_media(
         current_tool_execution_ref(),
         dict(metadata or {}),
         on_confirm,
+        image_ref=image_ref,
+        resource_ref=resource_ref,
+        content_digest=_content_identity(element, byte_count),
     )
     state.entries[ref] = item
     state.byte_count += byte_count
@@ -201,3 +217,25 @@ async def confirm_media(items: Sequence[PreparedMedia]) -> None:
 
 def list_prepared_media() -> list[dict[str, JSONType]]:
     return [item.describe() for item in _state().entries.values()]
+
+
+def _content_identity(element: Element, byte_count: int) -> str:
+    source = getattr(element, "src", "")
+    if isinstance(source, str) and source.startswith("data:"):
+        header, separator, encoded = source.partition(",")
+        if separator and header.casefold().endswith(";base64") and len(encoded) <= ((_MAX_ITEM_BYTES + 2) // 3) * 4:
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except (ValueError, binascii.Error):
+                raise DeliveryRejected("Prepared media has invalid inline bytes") from None
+            if len(data) != byte_count:
+                raise DeliveryRejected("Prepared media byte count does not match its retained bytes")
+            return "sha256:" + sha256(data).hexdigest()
+    # Merged native messages have immutable structured content rather than one
+    # byte blob. This is an identity of that content, never authorization by URL.
+    return "element-sha256:" + sha256(str(element).encode("utf-8")).hexdigest()
+
+
+def media_reference_identity(session: Session, media_ref: str) -> str:
+    """Identify live prepared content without consuming, reserving, or delivering it."""
+    return resolve_media(session, [media_ref])[0].content_digest

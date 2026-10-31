@@ -11,6 +11,7 @@ from collections.abc import Callable, Awaitable
 
 import litellm
 from agno.media import Image as AgnoImage
+from arclet.entari import Session
 from arclet.letoderea import Contexts
 from entari_plugin_llm import GenericResponse, llm  # entari: plugin
 from agno.models.message import Message as AgnoMessage
@@ -524,6 +525,7 @@ async def generate_chat_response(
     agent_access: AgentAccessContext | None = None,
     resolution: TurnResolution | None = None,
     complete: Callable[[GenerationResponse], Awaitable[None]] | None = None,
+    native_session: Session | None = None,
 ) -> GenerationResponse:
     """Generate with a longer single-attempt timeout for explicit media requests."""
 
@@ -537,6 +539,8 @@ async def generate_chat_response(
     owns_inputs = active_inputs is None
     if active_inputs is None:
         active_inputs = ImageInputs()
+    if native_session is not None:
+        active_inputs.bind_session(native_session)
     intent = (
         media_intent
         if media_intent is not None
@@ -577,6 +581,12 @@ async def generate_chat_response(
         scopes.enter_context(llm_chat_context_scope(ctx))
         scopes.enter_context(agent_access_scope(agent_access) if agent_access is not None else nullcontext())
         await scopes.enter_async_context(prepared_media_scope())
+        from .image_resources import restore_required_resources
+        from .questions.runtime import current_question_resume
+
+        resume = current_question_resume()
+        if resume is not None:
+            await restore_required_resources(native_session, resume.checkpoint.get("resources", []))
         finalization_transcript: list[ChatMessage] | None = None
 
         async def finalize(
@@ -635,6 +645,9 @@ async def generate_chat_response(
                     ),
                 )
             except RuntimeError as exc:
+                paused = current_turn_resolution()
+                if paused is not None and paused.outcome in {"waiting_input", "waiting_input_unknown"}:
+                    return litellm.ModelResponse()
                 if (
                     is_moderation_empty_choices_error(exc)
                     and not active_tool_trace.events

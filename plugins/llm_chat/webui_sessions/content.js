@@ -168,6 +168,16 @@
     return prepared;
   }
 
+  function defer(details, render) {
+    let rendered = false;
+    details._sessionExpand = () => {
+      if (!details.open || rendered) return;
+      rendered = true;
+      render();
+    };
+    details.addEventListener("toggle", details._sessionExpand);
+  }
+
   function createRemainder(value, label = "\u5269\u4f59\u6570\u636e", note = "\u5df2\u6298\u53e0\uff0c\u6253\u5f00\u540e\u67e5\u770b\u4fdd\u7559\u6570\u636e") {
     const details = create("details", "content-remainder");
     const summary = create("summary", "content-remainder-summary", `${label} \u00b7 ${note}`);
@@ -581,7 +591,8 @@
   function invocationSource(value, title = "\u539f\u59cb\u6570\u636e") {
     const details = create("details", "invocation-source");
     details.dataset.detailKey = title;
-    details.append(create("summary", "", title), invocationCode(value));
+    details.append(create("summary", "", title));
+    defer(details, () => details.append(invocationCode(value)));
     return details;
   }
 
@@ -623,12 +634,13 @@
       if (system) item.dataset.detailKey = `system-message-${index}`;
       const title = [roleLabel(record.role), record.name].filter(Boolean).join(" \u00b7 ");
       item.append(create(system ? "summary" : "header", "invocation-message-role", title));
-      if (Object.hasOwn(record, "content") && record.content !== null) item.append(invocationBody(record.content, record.role === "user"));
-      if (record.tool_calls?.length) {
-        item.append(create("p", "invocation-note", "\u8bf7\u6c42\u7684\u5de5\u5177\u8c03\u7528"), invocationCode(record.tool_calls));
-      }
-      const extra = Object.keys(record).filter((key) => !["role", "name", "content", "tool_calls"].includes(key));
-      if (extra.length) item.append(invocationSource(Object.fromEntries(extra.map((key) => [key, record[key]])), "\u6d88\u606f\u5143\u6570\u636e"));
+      const render = () => {
+        if (Object.hasOwn(record, "content") && record.content !== null) item.append(invocationBody(record.content, record.role === "user"));
+        if (record.tool_calls?.length) item.append(create("p", "invocation-note", "请求的工具调用"), invocationCode(record.tool_calls));
+        const extra = Object.keys(record).filter((key) => !["role", "name", "content", "tool_calls"].includes(key));
+        if (extra.length) item.append(invocationSource(Object.fromEntries(extra.map((key) => [key, record[key]])), "消息元数据"));
+      };
+      if (system) defer(item, render); else render();
       list.append(item);
     }
     if (messages.length > MAX_ARRAY_ITEMS) list.append(invocationSource(messages.slice(MAX_ARRAY_ITEMS), "\u5269\u4f59\u6d88\u606f"));
@@ -694,8 +706,10 @@
     summary.append(create("span", "message-reply-text", shortText(excerpt, 100)));
     if (record?.truncated) summary.append(create("span", "content-truncated-badge", "\u5f15\u7528\u5df2\u622a\u65ad"));
     const body = create("div", "message-reply-body");
-    if (depth >= MAX_DEPTH) body.append(create("span", "content-truncated-badge", "\u5d4c\u5957\u5f15\u7528\u8fc7\u6df1"));
-    else body.append(message({ ...record, speaker: null, truncated: false }, options, depth + 1));
+    defer(preview, () => {
+      if (depth >= MAX_DEPTH) body.append(create("span", "content-truncated-badge", "嵌套引用过深"));
+      else body.append(message({ ...record, speaker: null, truncated: false }, options, depth + 1));
+    });
     preview.append(summary, body);
     return preview;
   }
@@ -713,21 +727,37 @@
     }
     summary.append(preview);
     const body = create("div", "message-forward-body");
-    if (depth >= MAX_DEPTH) body.append(create("p", "partial-notice", "\u5d4c\u5957\u804a\u5929\u8bb0\u5f55\u8fc7\u6df1"));
-    else for (const [index, record] of records.entries()) {
-      const role = messageRole(record);
-      const speaker = typeof record?.speaker === "string" && record.speaker ? record.speaker : "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55";
-      const row = create("article", `message-row forwarded-message ${messageClass(role)}`);
-      row.dataset.recordKey = `forward:${index}`;
-      const column = create("div", "message-column");
-      const header = create("header", "message-header");
-      header.append(create("strong", "message-speaker", speaker));
-      const bubble = create("div", "message-bubble");
-      bubble.append(message({ ...record, speaker: null }, options, depth + 1));
-      column.append(header, bubble);
-      row.append(avatar(speaker, role), column);
-      body.append(row);
-    }
+    defer(card, () => {
+      if (depth >= MAX_DEPTH) { body.append(create("p", "partial-notice", "嵌套聊天记录过深")); return; }
+      let offset = 0;
+      const controls = create("div", "actions forward-page-controls");
+      const listing = create("div", "forward-page");
+      const before = create("button", "", "上一页");
+      const after = create("button", "", "下一页");
+      before.type = "button"; after.type = "button";
+      const position = create("span", "muted");
+      controls.append(before, position, after); body.append(controls, listing);
+      const draw = () => {
+        listing.replaceChildren();
+        for (const [index, record] of records.slice(offset, offset + 30).entries()) {
+          const role = messageRole(record);
+          const speaker = typeof record?.speaker === "string" && record.speaker ? record.speaker : "发言人未记录";
+          const row = create("article", `message-row forwarded-message ${messageClass(role)}`);
+          row.dataset.recordKey = `forward:${offset + index}`;
+          const column = create("div", "message-column");
+          const header = create("header", "message-header");
+          header.append(create("strong", "message-speaker", speaker));
+          const bubble = create("div", "message-bubble");
+          bubble.append(message({ ...record, speaker: null }, options, depth + 1));
+          column.append(header, bubble); row.append(avatar(speaker, role), column); listing.append(row);
+        }
+        before.disabled = offset === 0; after.disabled = offset + 30 >= records.length;
+        position.textContent = `${offset + 1}–${Math.min(offset + 30, records.length)} / ${records.length}`;
+      };
+      before.addEventListener("click", () => { offset = Math.max(0, offset - 30); draw(); });
+      after.addEventListener("click", () => { offset += 30; draw(); });
+      draw();
+    });
     card.append(summary, body);
     return card;
   }

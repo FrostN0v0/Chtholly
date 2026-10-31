@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from sqlalchemy import func, select
 from arclet.entari import Session, command, plugin_config
@@ -17,7 +17,9 @@ from .models import ChatScope, ContextSession, ScopePersonaSelection, SessionPer
 from .companion import store as companion_store
 from .personality import session_persona, persona_scope_lock, resolve_scope_persona, remember_session_persona
 from .tool_runtime import registered_tool_schemas
+from .channel_turns import cancel_resumed_participant_turns
 from .context_builder import build_baseline_fingerprint
+from .questions.store import cancel_questions
 from .session_handoff import generate_session_handoff
 from .session_manager import (
     create_session,
@@ -76,6 +78,7 @@ async def _clean_session(scope: ChatScope, channel_id: str, persona: ResolvedPer
             scope, current, baseline, reason=reason, handoff_json="{}", carry_handoff=False
         )
     await remember_session_persona(created.id, persona)
+    await cancel_questions(scope_id=scope.id, reason="reset")
     return created
 
 
@@ -88,6 +91,7 @@ async def new_session_command(session: Session) -> str:
     async with persona_scope_lock(scope.id):
         persona = await resolve_scope_persona(config, scope.id)
         created = await _clean_session(scope, session.channel.id, persona, "manual_new")
+    await cancel_resumed_participant_turns(scope.id)
     return f"已创建新会话（#{created.sequence}，{persona.name}），不会继承上一话题。"
 
 
@@ -103,6 +107,7 @@ async def rollover_session_command(session: Session) -> str:
         current = await get_active_session(scope.id)
         if current is None or current.persona_hash != baseline.persona_hash:
             created = await _clean_session(scope, session.channel.id, persona, "manual_new")
+            await cancel_resumed_participant_turns(scope.id)
             return f"当前角色没有可续接的话题，已创建新会话（#{created.sequence}，{persona.name}）。"
     handoff = await generate_session_handoff(
         current,
@@ -132,8 +137,10 @@ async def hard_reset_session_command(session: Session) -> str:
         persona = await resolve_scope_persona(config, scope.id)
         baseline = await _baseline(scope, persona)
         await seal_scope_sessions(scope.id)
+        await cancel_questions(scope_id=scope.id, reason="reset")
         created = await create_session(scope.id, baseline, start_reason="hard_reset")
         await remember_session_persona(created.id, persona)
+    await cancel_resumed_participant_turns(scope.id)
     return f"已封存旧会话并创建全新会话（#{created.sequence}，{persona.name}）；审计事件未删除。"
 
 
@@ -212,13 +219,15 @@ async def persona_command(session: Session, key: str = "") -> str:
                 selection.persona_key = persona.key
                 selection.updated_at = now
             await db.commit()
+        await cancel_questions(scope_id=scope.id, reason="persona_changed")
         mode = await companion_store.get_mode(scope.id, session_factory=get_session)
         if mode.mode == "companion":
-            await companion_store.rebind_persona(scope.id, persona.key, now=datetime.now(timezone.utc))
+            await companion_store.rebind_persona(scope.id, persona.key, now=datetime.now(UTC))
             runtime = current_companion_service()
             if runtime is not None:
                 await runtime.cancel_scope(scope.id)
                 runtime.wake()
+    await cancel_resumed_participant_turns(scope.id)
     return f"已切换为 {persona.name}，创建新会话（#{sequence}）；不继承上一话题，关系与长期记忆未清除。"
 
 

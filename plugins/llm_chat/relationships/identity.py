@@ -9,6 +9,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import AgentEvent, UserAffect, RelationshipEvidence, RelationshipIdentity
+from ..activity_changes import record_turn_change
 
 
 async def resolve_relationship_owner(db: AsyncSession, user_id: str, channel_id: str) -> str:
@@ -113,3 +114,4 @@ async def merge_relationship_identity(
             event.payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             event.status = "pending"
             event.effect = "none"
+            await record_turn_change(db, event.turn_id)

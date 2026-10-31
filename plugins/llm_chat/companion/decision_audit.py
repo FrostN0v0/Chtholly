@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from .types import ReviewClaim
 from ..models import AgentTurn, AgentEvent, ContextSession
 from .persistence import dumps, naive
+from ..activity_changes import record_turn_change, record_activity_change
 
 DecisionStatus = Literal["not_proposed", "blocked", "queued", "reserved", "interrupted", "failed"]
 
@@ -93,4 +94,6 @@ async def persist_review_decision(
                 created_at=naive(now),
             )
         )
+        await record_turn_change(db, native)
+        await record_activity_change(db, scope_id=claim.scope_id, session_id=None, kind="review", ref=claim.lease_token)
         return True

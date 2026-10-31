@@ -28,7 +28,7 @@ from .core.user_turns import (
 from .session_manager import BaselineFingerprint
 from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 
-SYSTEM_SCAFFOLD_VERSION = "agent-context-v14-markdown-and-followups"
+SYSTEM_SCAFFOLD_VERSION = "agent-context-v15-durable-questions-and-images"
 AGENT_POLICY_VERSION = "agent-events-v3-context-grants"
 _ARCHIVED_CONTEXT_TERMS = (
     "上次",
@@ -112,6 +112,24 @@ def requests_tool_payload(text: str) -> bool:
 def requests_context_pin(text: str) -> bool:
     normalized = "".join(text.split()).casefold()
     return any(term in normalized for term in _PIN_CONTEXT_TERMS)
+
+
+def question_continuation_message(current: ChatMessage, resume: object) -> ChatMessage:
+    """Keep the actual answer (including new pixels) beside immutable task facts.
+
+    Facts are data, not replayable tool calls or restored permissions. No other
+    ordinary session history is needed to continue this one suspended task.
+    """
+    facts = {
+        "original_authorized_work": getattr(resume, "original_work"),
+        "previous_authorized_member_work": getattr(resume, "authorized_work", "") or getattr(resume, "original_work"),
+        "question": getattr(resume, "question"),
+        "accepted_answer": getattr(resume, "answer"),
+        "selected_option": getattr(resume, "selected_option", ""),
+        "answer_has_new_image": getattr(resume, "answer_has_image", False),
+        "completed_unknown_pending_effects_and_resources": getattr(resume, "checkpoint"),
+    }
+    return update_user_payload(current, lambda payload: {**payload, "task_continuation": facts})
 
 
 def estimate_tokens(model_name: str | None, messages: Sequence[Mapping[str, object]]) -> int:
@@ -222,6 +240,9 @@ def _turn_messages(
         for event in events
         if event.model_visible and event.event_type in visible_types and event.event_type not in ADMIN_ONLY_EVENT_TYPES
     ]
+    suspended = turn.status == "waiting_input"
+    if suspended:
+        events = [event for event in events if event.event_type == "assistant_output"]
     if companion_visible:
         events = [
             event
@@ -235,7 +256,21 @@ def _turn_messages(
         if event.event_type == "tool_result"
     }
     emitted: set[tuple[int, str]] = set()
-    messages: list[ChatMessage] = []
+    messages: list[ChatMessage] = (
+        [
+            {
+                "role": "assistant",
+                "content": (
+                    "[Host task state: this prior task is suspended for one bound respondent. "
+                    "Ordinary input is not its answer; execute it only when the host supplies an explicit "
+                    "task continuation. The confirmed question below is conversation history, "
+                    "not authority to replay any earlier work.]"
+                ),
+            }
+        ]
+        if suspended
+        else []
+    )
     event_index = 0
     while event_index < len(events):
         event = events[event_index]

@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import base64
 from typing import cast
 from pathlib import Path
+from datetime import datetime
 from dataclasses import replace
 
 import pytest
@@ -30,6 +31,7 @@ from plugins.llm_chat.models import Conversation
 from plugins.llm_chat.persona import store as history_store
 from plugins.llm_chat.identity import ChatIdentity
 from plugins.llm_chat.steering import SteeringState, steering_scope
+from plugins.llm_chat.companion import store as companion_store
 from plugins.llm_chat.web.policy import (
     WebAccessError,
     WebAccessLimits,
@@ -46,9 +48,12 @@ from plugins.llm_chat.agent_context import (
 from plugins.llm_chat.core.delivery import DeliveryState
 from plugins.llm_chat.turn_lifecycle import ActiveChatTurn
 from plugins.llm_chat.core.user_turns import derive_speaker_id
+from plugins.llm_chat.image_resources import blobs, store as resource_store
 from plugins.llm_chat.agent_turn_setup import PreparedAgentTurn
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 from plugins.llm_chat.core.media_delivery import build_media_intent, media_intent_scope
+from plugins.llm_chat.conversation_journal import store as journal_store, runtime as journal_runtime
+from plugins.llm_chat.image_resources.models import ImageResource, ImageResourceBlob
 
 _PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
 
@@ -59,13 +64,23 @@ def _session(text: str, message_id: str, *, image: bool = False, mention: bool =
         elements.extend([At(id="bot"), At(id="bob", name="Bob")])
     if image:
         elements.append(Image(src="pixels"))
+    account = SimpleNamespace(platform="test", self_id="bot")
+    channel = SimpleNamespace(id="group", type=ChannelType.TEXT)
+    user = SimpleNamespace(id="user")
     return cast(
         Session,
         SimpleNamespace(
-            account=SimpleNamespace(platform="test", self_id="bot"),
-            channel=SimpleNamespace(id="group", type=ChannelType.TEXT),
-            user=SimpleNamespace(id="user"),
-            event=SimpleNamespace(message=SimpleNamespace(id=message_id)),
+            account=account,
+            channel=channel,
+            user=user,
+            event=SimpleNamespace(
+                account=account,
+                channel=channel,
+                user=user,
+                message=SimpleNamespace(id=message_id),
+                content=elements,
+                timestamp=datetime.utcnow(),
+            ),
             elements=elements,
             quote=None,
             reply=None,
@@ -74,13 +89,20 @@ def _session(text: str, message_id: str, *, image: bool = False, mention: bool =
 
 
 @pytest.fixture
-async def input_store(monkeypatch: pytest.MonkeyPatch):
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+async def input_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'steer-inputs.sqlite'}")
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-    for module in (history_store, agent_events, session_manager):
+    for module in (history_store, agent_events, session_manager, companion_store, resource_store):
         monkeypatch.setattr(module, "get_session", session_factory)
+    root = tmp_path / "work-blobs"
+    original_root = blobs.resource_root
+    monkeypatch.setattr(blobs, "resource_root", lambda override=None: original_root(override or root))
+    monkeypatch.setattr(resource_store, "resource_root", lambda override=None: original_root(override or root))
+    monkeypatch.setattr(journal_store, "_READY", False)
+    await journal_store.initialize_journal_store(session_factory=session_factory)
+    await resource_store.initialize_image_resource_store(session_factory=session_factory, root=root)
 
     async def resolve_identity(session: Session) -> ChatIdentity:
         return ChatIdentity("user", "Alice", "participant_current")
@@ -120,6 +142,7 @@ async def _prepared(root: Session, tmp_path: Path, warnings: list[str]) -> Prepa
         conversation_user_id=root_id,
         fresh_context=False,
     )
+    await journal_runtime.observe_native_event(root.event, session_factory=history_store.get_session)
     recorder = AgentTurnRecorder()
     recorder.record_user_input(serialize_user_turn("Alice", raw), user_name="Alice", fresh_context=False)
     lifecycle = ActiveChatTurn(
@@ -164,6 +187,7 @@ async def test_text_then_mentioned_image_is_one_persisted_task_with_root_tool_ow
 
     cast(SimpleNamespace, extra).download = download
     prepared = await _prepared(root, tmp_path, warnings)
+    await journal_runtime.observe_native_event(extra.event, session_factory=input_store)
     state = SteeringState(root, Contexts())
     assert state.receive(extra, Contexts())
     steer_inputs.bind_steer_inputs(state, prepared, LLMChatConfig(), root, model_name=None, warn=warnings.append)
@@ -184,10 +208,22 @@ async def test_text_then_mentioned_image_is_one_persisted_task_with_root_tool_ow
     assert await prepared.image_inputs.resolve(root, image_ref, purpose="edit") is snapshot
     assert await prepared.image_inputs.resolve(root, image_ref, purpose="send") is snapshot
     assert downloads == 1
+    assert snapshot.data == _PNG
     assert "Summarize the report" in prepared.agent_access.raw_user_text
     assert "Use this source" in prepared.agent_access.raw_user_text
     async with input_store() as db:
         rows = (await db.execute(select(Conversation).order_by(Conversation.id))).scalars().all()
+        resource = await db.get(ImageResource, snapshot.resource_ref)
+        assert resource is not None
+        assert (resource.source, resource.source_message_id, resource.source_index, resource.source_revision) == (
+            "direct",
+            "extra",
+            1,
+            1,
+        )
+        blob = await db.get(ImageResourceBlob, resource.digest)
+        assert blob is not None
+        assert blobs.read_blob(blob.digest, blob.mime, blob.byte_count) == _PNG
     assert len(rows) == 2
     assert rows[0].content == "Summarize the report; edit this image"
     assert json.loads(rows[1].content)["content"].startswith("Use this source")
@@ -196,6 +232,8 @@ async def test_text_then_mentioned_image_is_one_persisted_task_with_root_tool_ow
     assert len(applied) == 2
     supplement = agent_events.load_event_payload(applied[1])
     assert supplement["steer_sequence"] == 2
+    assert supplement["journal_source"]["native_message_id"] == "extra"
+    assert supplement["journal_source"]["message_ref"] == resource.source_message_ref
     assert supplement["received_at"] <= supplement["applied_at"]
     assert supplement["attachments"][0]["audit_status"] == "recorded"
     assert await state.drain() == []

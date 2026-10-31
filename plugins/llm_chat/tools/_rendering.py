@@ -11,6 +11,7 @@ from collections.abc import Callable, Awaitable
 from arclet.entari import Image, Session
 
 from ..core.types import JSONType
+from ..image_inputs import current_image_inputs
 from ..core.delivery import DeliveryError
 from ..prepared_media import prepare_media
 from ..core.image_source import IMAGE_FETCH_MAX_BYTES
@@ -67,6 +68,8 @@ async def prepare_image_bytes(
     warn: WarningSink,
     tool_name: str,
     provenance: ImageProvenance | None = None,
+    no_save: bool = False,
+    collection_allowed: bool | None = None,
 ) -> dict[str, JSONType]:
     """Validate and register one image for explicit composition with send_msg."""
 
@@ -79,6 +82,27 @@ async def prepare_image_bytes(
         raise DeliveryError("rendered output is not a supported image") from None
     if image.src[5:].partition(";")[0] not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
         raise DeliveryError("rendered output is not a supported image")
+    image_ref = resource_ref = ""
+    inputs = current_image_inputs()
+    if inputs is not None:
+        from secrets import token_hex
+
+        image_ref = inputs.register_bytes(
+            session,
+            source="web" if tool_name in {"screenshot_web_page", "publish_web_preview"} else "generated",
+            key=("prepared_output", token_hex(16)),
+            data=raw,
+            speaker_role="assistant",
+            no_save=no_save,
+            produced=True,
+            collection_allowed=(
+                tool_name in {"generate_image", "edit_image", "native_image", "html2pic", "markdown2pic", "jinja2pic"}
+            )
+            if collection_allowed is None
+            else collection_allowed,
+        )
+        snapshot = await inputs.resolve(session, image_ref, purpose="inspect")
+        resource_ref = snapshot.resource_ref
 
     return prepare_media(
         session,
@@ -87,6 +111,8 @@ async def prepare_image_bytes(
         tool_name=tool_name,
         history_marker=_IMAGE_HISTORY_MARKER,
         provenance=provenance,
+        image_ref=image_ref,
+        resource_ref=resource_ref,
     )
 
 

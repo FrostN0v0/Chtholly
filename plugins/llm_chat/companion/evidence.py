@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 
-from sqlalchemy import select
+from sqlalchemy import JSON, case, func, select, type_coerce
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ..models import AgentTurn, AgentEvent
-from ..relationships.identity import resolve_relationship_owner
+from ..models import AgentTurn, AgentEvent, RelationshipIdentity
+from ..agent_events import load_event_payload
 from ..scheduled_chat_context import _own_input_text
 
 
@@ -29,7 +29,7 @@ def confirmed_engaged_inputs(events: Sequence[AgentEvent]) -> frozenset[tuple[st
     participation = []
     confirmed = False
     for event in events:
-        payload = json.loads(event.payload_json)
+        payload = load_event_payload(event)
         if not isinstance(payload, Mapping):
             continue
         if event.event_type == "user_input" and event.model_visible:
@@ -84,7 +84,7 @@ def eligible_member_inputs(
     events: Sequence[AgentEvent], fallback_user_id: str
 ) -> list[tuple[Mapping[str, object], str]]:
     """Never let an unattributed sibling become root evidence in a companion turn."""
-    parsed = [(event, json.loads(event.payload_json)) for event in events if event.event_type == "user_input"]
+    parsed = [(event, load_event_payload(event)) for event in events if event.event_type == "user_input"]
     companion = any(isinstance(payload, Mapping) and "host_author" in payload for _, payload in parsed)
     engaged = confirmed_engaged_inputs(events)
     result = []
@@ -122,6 +122,107 @@ async def member_input_events(db: AsyncSession, turn_id: int) -> list[AgentEvent
     )
 
 
+async def has_member_inputs(
+    db: AsyncSession,
+    requests: Sequence[tuple[AgentTurn, str, str]],
+    *,
+    channel_id: str,
+    events_by_turn: Mapping[int, Sequence[AgentEvent]] | None = None,
+) -> dict[tuple[int, str, str], bool]:
+    """Apply the native evidence rules with batched event and alias reads."""
+    turns = {turn.id: turn for turn, _, _ in requests}
+    if not turns:
+        return {}
+    grouped: dict[int, list[AgentEvent]] = {turn_id: list((events_by_turn or {}).get(turn_id, ())) for turn_id in turns}
+    safe = case((func.json_valid(AgentEvent.payload_json) == 1, AgentEvent.payload_json), else_="{}")
+    payload = type_coerce(safe, JSON)
+    ids = [turn_id for turn_id in turns if turn_id not in (events_by_turn or {})]
+    for offset in range(0, len(ids), 100):
+        rows = (
+            await db.execute(
+                select(
+                    AgentEvent.turn_id,
+                    AgentEvent.event_type,
+                    AgentEvent.model_visible,
+                    AgentEvent.status,
+                    case(
+                        (AgentEvent.event_type.in_(("user_input", "companion_participation")), AgentEvent.payload_json),
+                        else_="{}",
+                    ),
+                    case((AgentEvent.event_type == "response_decision", payload["actual_delivery"])),
+                )
+                .where(
+                    AgentEvent.turn_id.in_(ids[offset : offset + 100]),
+                    AgentEvent.event_type.in_(
+                        ("user_input", "companion_participation", "assistant_output", "response_decision")
+                    ),
+                )
+                .order_by(AgentEvent.turn_id, AgentEvent.sequence)
+            )
+        ).all()
+        for turn_id, kind, visible, status, raw, delivery in rows:
+            if kind == "response_decision":
+                raw = json.dumps({"actual_delivery": delivery})
+            grouped[turn_id].append(
+                AgentEvent(turn_id=turn_id, event_type=kind, model_visible=visible, status=status, payload_json=raw)
+            )
+    subjects: dict[int, set[str]] = {}
+    identifiers = {value for _, user, platform_user in requests for value in (user, platform_user) if value}
+    for turn_id, turn in turns.items():
+        events = grouped[turn_id]
+        if not any(event.event_type == "user_input" for event in events):
+            subjects[turn_id] = {turn.user_id} if turn.user_id and turn.trigger_kind == "message" else set()
+        else:
+            subjects[turn_id] = {
+                owner
+                for value, owner in eligible_member_inputs(
+                    events, turn.user_id if turn.trigger_kind == "message" else ""
+                )
+                if member_input_text(value) is not None
+            }
+        identifiers.update(subjects[turn_id])
+    # Native identity resolution permits at most sixteen links, including the root.
+    aliases: dict[str, str] = {}
+    queried: set[str] = set()
+    pending = identifiers
+    for _ in range(16):
+        unknown = pending - queried
+        if not unknown:
+            break
+        queried.update(unknown)
+        rows = []
+        ordered = sorted(unknown)
+        for offset in range(0, len(ordered), 100):
+            rows.extend(
+                (
+                    await db.execute(
+                        select(RelationshipIdentity.source_user_id, RelationshipIdentity.target_user_id).where(
+                            RelationshipIdentity.channel_id == channel_id,
+                            RelationshipIdentity.source_user_id.in_(ordered[offset : offset + 100]),
+                        )
+                    )
+                ).all()
+            )
+        aliases.update(rows)
+        pending = {target for _, target in rows}
+    canonical: dict[str, str] = {}
+    for value in identifiers:
+        current, seen = value, set()
+        while current not in seen and len(seen) < 16:
+            seen.add(current)
+            if current not in aliases:
+                canonical[value] = current
+                break
+            current = aliases[current]
+        else:
+            raise ValueError("Relationship identity mapping contains a cycle or excessive depth")
+    result = {}
+    for turn, user, platform_user in requests:
+        owners = {canonical[value] for value in (user, platform_user) if value}
+        result[(turn.id, user, platform_user)] = any(canonical[value] in owners for value in subjects[turn.id])
+    return result
+
+
 async def has_member_input(
     db: AsyncSession,
     turn: AgentTurn,
@@ -130,20 +231,5 @@ async def has_member_input(
     platform_user_id: str,
     channel_id: str,
 ) -> bool:
-    events = await member_input_events(db, turn.id)
-    inputs = [event for event in events if event.event_type == "user_input"]
-    owners = {await resolve_relationship_owner(db, value, channel_id) for value in (user_id, platform_user_id) if value}
-    if not inputs:
-        # Legacy imports can lack events, but a host-only opening is never human evidence.
-        return (
-            bool(turn.user_id)
-            and turn.trigger_kind == "message"
-            and (await resolve_relationship_owner(db, turn.user_id, channel_id) in owners)
-        )
-    for payload, subject in eligible_member_inputs(events, turn.user_id if turn.trigger_kind == "message" else ""):
-        if (
-            member_input_text(payload) is not None
-            and await resolve_relationship_owner(db, subject, channel_id) in owners
-        ):
-            return True
-    return False
+    result = await has_member_inputs(db, [(turn, user_id, platform_user_id)], channel_id=channel_id)
+    return result[(turn.id, user_id, platform_user_id)]

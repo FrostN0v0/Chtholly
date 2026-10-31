@@ -11,12 +11,15 @@ from entari_plugin_database import get_session
 
 from .models import AgentTurn, AgentEvent, ContextSession
 from .core.types import JSONType
+from .activity_changes import record_turn_change
 from .core.agent_trace import AgentEventDraft
 
 
 async def persist_agent_events(turn_id: int, events: Sequence[AgentEventDraft]) -> None:
     if not events:
         return
+    from .conversation_journal.runtime import link_persisted_sources
+
     rows = [
         AgentEvent(
             turn_id=turn_id,
@@ -38,6 +41,9 @@ async def persist_agent_events(turn_id: int, events: Sequence[AgentEventDraft]) 
     ]
     async with get_session() as db:
         db.add_all(rows)
+        await db.flush()
+        await link_persisted_sources(db, turn_id, rows)
+        await record_turn_change(db, turn_id)
         await db.commit()
 
 
@@ -76,6 +82,8 @@ async def settle_background_tool_result(
                     duration_ms=max(0, int(duration_ms)),
                 )
             )
+            if getattr(updated, "rowcount", None):
+                await record_turn_change(db, turn_id)
             await db.commit()
         if getattr(updated, "rowcount", None):
             return True
@@ -85,11 +93,16 @@ async def settle_background_tool_result(
 
 
 def load_event_payload(event: AgentEvent) -> dict[str, JSONType]:
+    cached = getattr(event, "_admin_parsed_payload", None)
+    if cached is not None and cached[0] == event.payload_json:
+        return cached[1]
     try:
         payload = json.loads(event.payload_json)
     except (TypeError, ValueError):
-        return {}
-    return payload if isinstance(payload, dict) else {}
+        payload = {}
+    result = payload if isinstance(payload, dict) else {}
+    event._admin_parsed_payload = (event.payload_json, result)
+    return result
 
 
 async def load_turn_events(turn_id: int, *, model_visible_only: bool = False) -> list[AgentEvent]:

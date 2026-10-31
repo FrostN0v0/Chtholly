@@ -2,69 +2,48 @@
 
 (function defineSessionActivity(global) {
   const PAGE_SIZE = 40;
+  const MAX_RECORDS = 240;
+  const MAX_MOUNTED = 60;
+  const MAX_DETAILS = 12;
+  const MAX_OPEN = 12;
   const CONCURRENCY = 3;
+  const KINDS = new Set(["message", "turn", "review", "reminder", "reminder_occurrence", "question"]);
+  const SCORE_STATUS = {
+    scored: "\u5df2\u8bc4\u5206", low_score: "\u4f4e\u4e8e\u9608\u503c", ineligible: "\u4e0d\u53c2\u4e0e\u8bc4\u5206",
+    unavailable: "\u8bc4\u5206\u4e0d\u53ef\u7528", refused: "\u8bc4\u5206\u670d\u52a1\u62d2\u7b54",
+  };
 
   function create(hooks) {
-    const { node, button, disclosure, badge, date, request, fetchTurn, renderNative, renderReview, inspect, changed, showError } = hooks;
+    const { node, button, disclosure, badge, date, request, fetchTurn, renderNative, renderReview, messageCoverage, inspect, changed, showError } = hooks;
     let session = null;
     let target = null;
+    let list = null;
+    let controls = null;
+    let coverage = null;
+    let scroller = null;
     let generation = 0;
     let controller = new AbortController();
     let pageJob = null;
     let nextCursor = null;
-    let gapCursor = null;
+    let changeCursor = "";
     let loaded = false;
+    let enabled = true;
+    let latest = true;
+    let notice = "";
     let pageError = "";
     let active = 0;
+    let frame = 0;
+    let anchor = null;
+    let selectedRef = "";
+    const externalPins = new Set();
     const queue = [];
     const records = new Map();
-    const bundles = new Map();
-    let controls = null;
-    let list = null;
-    let latestKeys = new Set();
+    const details = new Map();
+    const instant = (value) => Date.parse(value) || 0;
+    const cancelled = () => new DOMException("读取已停止", "AbortError");
+    const usable = () => enabled && !document.hidden && target?.isConnected && Boolean(target.getClientRects().length);
+    const ordered = () => [...records.values()].sort((a, b) => instant(a.item.created_at) - instant(b.item.created_at) || a.item.key.localeCompare(b.item.key));
 
-    function cancelled() { return new DOMException("\u8bfb\u53d6\u5df2\u505c\u6b62", "AbortError"); }
-    function cancel() {
-      ++generation;
-      controller.abort();
-      controller = new AbortController();
-      for (const job of queue.splice(0)) job.reject(cancelled());
-      pageJob = null;
-      for (const record of records.values()) { record.pending = false; record.job = null; }
-      bundles.clear();
-      renderControls();
-    }
-    function pump() {
-      while (active < CONCURRENCY && queue.length) {
-        const job = queue.shift();
-        if (job.version !== generation || job.signal?.aborted) { job.reject(cancelled()); continue; }
-        ++active;
-        Promise.resolve().then(() => {
-          const signal = AbortSignal.any([job.controllerSignal, ...(job.signal ? [job.signal] : [])]);
-          if (signal.aborted) throw cancelled();
-          return job.run(signal);
-        })
-          .then(job.resolve, job.reject).finally(() => { --active; pump(); });
-      }
-    }
-    function schedule(run, signal) {
-      return new Promise((resolve, reject) => { queue.push({ run, signal, resolve, reject, version: generation, controllerSignal: controller.signal }); pump(); });
-    }
-    function bundle(turnRef, signal, fresh = false) {
-      if (!turnRef) return Promise.reject(new Error("\u539f\u751f\u8f6e\u6b21\u5f15\u7528\u672a\u8bb0\u5f55"));
-      const cached = bundles.get(turnRef);
-      if (cached && (!fresh || cached.pending)) return cached.promise;
-      const entry = { pending: true, promise: null };
-      const version = generation;
-      entry.promise = schedule((signal) => fetchTurn(turnRef, { signal }), signal).then((value) => {
-        if (version !== generation) throw cancelled();
-        entry.pending = false;
-        entry.value = value;
-        return value;
-      }).catch((error) => { if (bundles.get(turnRef) === entry) bundles.delete(turnRef); throw error; });
-      bundles.set(turnRef, entry);
-      return entry.promise;
-    }
     function keyOf(element, root) {
       const parts = [];
       for (let current = element; current && current !== root; current = current.parentElement) {
@@ -72,273 +51,604 @@
       }
       return [...parts, element.dataset.detailKey || element.querySelector("summary")?.textContent || element.tagName].join("|");
     }
-    function preserve(root, update) {
-      const details = new Map([...root.querySelectorAll("details")].map((item) => [keyOf(item, root), item.open]));
+    function captureAnchor() {
+      if (!scroller || !list || !usable()) return;
+      const top = scroller.getBoundingClientRect().top;
+      const row = ordered().find((record) => record.root.getBoundingClientRect().bottom > top + 2);
+      if (!row) { anchor = null; return; }
+      const candidates = [row.root, ...row.root.querySelectorAll("[data-record-key]")].filter((item) => item.getBoundingClientRect().bottom > top + 2);
+      candidates.sort((a, b) => Math.abs(a.getBoundingClientRect().top - top) - Math.abs(b.getBoundingClientRect().top - top));
+      const element = candidates[0] || row.root;
+      anchor = { key: row.item.key, part: element === row.root ? null : keyOf(element, row.root), offset: element.getBoundingClientRect().top - top };
+    }
+    function restoreAnchor(value = anchor) {
+      const row = value && records.get(value.key)?.root;
+      if (!scroller || !row?.isConnected || !usable()) return;
+      const element = value.part ? [...row.querySelectorAll("[data-record-key]")].find((item) => keyOf(item, row) === value.part) : row;
+      if (!element) return;
+      const delta = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top - value.offset;
+      if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
+      anchor = value;
+    }
+    function snapshot(root) {
       const focus = root.contains(document.activeElement) ? document.activeElement : null;
-      const focusKey = focus?.dataset.focusKey;
-      const summaryKey = focus?.tagName === "SUMMARY" ? keyOf(focus.parentElement, root) : null;
-      const contentScroll = new Map([...root.querySelectorAll(".invocation-content, .content-code, .invocation-body")].map((item, index) => [`${keyOf(item, root)}|${index}`, [item.scrollTop, item.scrollLeft]]));
-      const scroller = target?.closest(".inspector");
-      const top = scroller?.scrollTop;
-      const anchor = [...(list?.children || [])].find((item) => item.getBoundingClientRect().bottom > (scroller?.getBoundingClientRect().top || 0));
-      const offset = anchor?.getBoundingClientRect().top;
+      return {
+        opened: new Set([...root.querySelectorAll("details[open]")].map((item) => keyOf(item, root))),
+        focusKey: focus?.dataset.focusKey,
+        summaryKey: focus?.tagName === "SUMMARY" ? keyOf(focus.parentElement, root) : null,
+        scrolls: new Map([...root.querySelectorAll(".invocation-content, .content-code, .invocation-body")].map((item, index) => [`${keyOf(item, root)}|${index}`, [item.scrollTop, item.scrollLeft]])),
+      };
+    }
+    function preserve(root, update) {
+      captureAnchor();
+      const savedAnchor = anchor;
+      const owner = records.get(root.closest(".activity-item")?.dataset.activityKey);
+      const current = snapshot(root);
+      const saved = owner?.restoreState;
+      const opened = new Set([...current.opened, ...(saved?.opened || [])]);
+      const focusKey = current.focusKey || saved?.focusKey;
+      const summaryKey = current.summaryKey || saved?.summaryKey;
+      const scrolls = new Map([...(saved?.scrolls || []), ...current.scrolls]);
       update();
-      for (const item of root.querySelectorAll("details")) {
-        const key = keyOf(item, root);
-        if (details.has(key)) item.open = details.get(key);
-        if (key === summaryKey) item.querySelector("summary")?.focus({ preventScroll: true });
+      for (let depth = 0; depth < 10; ++depth) {
+        let expanded = false;
+        for (const item of root.querySelectorAll("details")) {
+          const key = keyOf(item, root);
+          if (opened.has(key) && !item.open) { item.open = true; item._sessionExpand?.(); expanded = true; }
+          if (key === summaryKey) item.querySelector("summary")?.focus({ preventScroll: true });
+        }
+        if (!expanded) break;
       }
       if (focusKey) [...root.querySelectorAll("[data-focus-key]")].find((item) => item.dataset.focusKey === focusKey)?.focus({ preventScroll: true });
       for (const [index, item] of [...root.querySelectorAll(".invocation-content, .content-code, .invocation-body")].entries()) {
-        const position = contentScroll.get(`${keyOf(item, root)}|${index}`);
+        const position = scrolls.get(`${keyOf(item, root)}|${index}`);
         if (position) { item.scrollTop = position[0]; item.scrollLeft = position[1]; }
       }
-      if (scroller && anchor?.isConnected) scroller.scrollTop = top + anchor.getBoundingClientRect().top - offset;
-      else if (scroller) scroller.scrollTop = top;
+      restoreAnchor(savedAnchor);
+    }
+    function pinned(record) {
+      return record.root.contains(document.activeElement) || Boolean(record.root.querySelector("details[open]"))
+        || (record.item.turn?.turn_ref && record.item.turn.turn_ref === selectedRef);
+    }
+    function cachePinned(key) {
+      const entry = details.get(key);
+      if (entry?.pending && entry.consumers.size) return true;
+      if (key === `turn:${selectedRef}` || externalPins.has(key)) return true;
+      return [...records.values()].some((record) => record.detailKey === key && pinned(record));
+    }
+    function dropDetail(key) {
+      const entry = details.get(key);
+      if (!entry) return;
+      entry.controller.abort(); details.delete(key);
+      for (const record of records.values()) {
+        if (record.detailKey === key && !pinned(record)) {
+          record.bundle = null; record.review = null; record.message = null;
+          record.detailRevision = null;
+          if (record.mounted) renderBody(record);
+        }
+      }
+    }
+    function trimDetails() {
+      for (const [key] of details) {
+        if (details.size <= MAX_DETAILS) break;
+        if (!cachePinned(key)) dropDetail(key);
+      }
+    }
+    function pump() {
+      while (active < CONCURRENCY && queue.length) {
+        const job = queue.shift();
+        if (job.version !== generation || job.signal.aborted || document.hidden) { job.reject(cancelled()); continue; }
+        ++active;
+        Promise.resolve().then(() => {
+          const signal = AbortSignal.any([job.signal, controller.signal]);
+          if (signal.aborted) throw cancelled();
+          return job.run(signal);
+        }).then(job.resolve, job.reject).finally(() => { --active; pump(); });
+      }
+    }
+    function schedule(run, signal) {
+      return new Promise((resolve, reject) => { queue.push({ run, signal, resolve, reject, version: generation }); pump(); });
+    }
+    function consume(entry, signal) {
+      if (signal?.aborted) return Promise.reject(cancelled());
+      const token = {};
+      entry.consumers.add(token);
+      return new Promise((resolve, reject) => {
+        const release = () => { entry.consumers.delete(token); signal?.removeEventListener("abort", abort); };
+        const abort = () => {
+          release(); reject(cancelled());
+          if (entry.pending && !entry.consumers.size) entry.controller.abort();
+        };
+        signal?.addEventListener("abort", abort, { once: true });
+        entry.promise.then((value) => { release(); resolve(value); }, (error) => { release(); reject(error); });
+      });
+    }
+    function detail(key, load, signal, fresh = false) {
+      let entry = details.get(key);
+      if (entry && !fresh) {
+        details.delete(key); details.set(key, entry);
+        return consume(entry, signal);
+      }
+      if (entry) dropDetail(key);
+      entry = { key, pending: true, controller: new AbortController(), consumers: new Set(), promise: null };
+      const version = generation;
+      entry.promise = schedule(load, entry.controller.signal).then((value) => {
+        if (version !== generation || entry.controller.signal.aborted) throw cancelled();
+        entry.pending = false; entry.value = value; trimDetails(); return value;
+      }).catch((error) => { if (details.get(key) === entry) details.delete(key); throw error; });
+      details.set(key, entry);
+      return consume(entry, signal);
+    }
+    function bundle(turnRef, signal, fresh = false) {
+      if (!turnRef) return Promise.reject(new Error("原生轮次引用未记录"));
+      return detail(`turn:${turnRef}`, (signal) => fetchTurn(turnRef, { signal }), signal, fresh);
+    }
+    async function review(scopeRef, reviewRef, signal, fresh = false) {
+      return detail(`review:${scopeRef}:${reviewRef}`, async (signal) => {
+        const result = await request(`/scopes/${encodeURIComponent(scopeRef)}/companion/reviews/${encodeURIComponent(reviewRef)}`, { signal });
+        return result.item;
+      }, signal, fresh);
+    }
+    function messageDetail(messageRef, signal, fresh = false) {
+      const source = session.session_ref;
+      return detail(`message:${source}:${messageRef}`, async (signal) => {
+        const result = await request(`/sessions/${encodeURIComponent(source)}/messages/${encodeURIComponent(messageRef)}`, { signal });
+        return result.item?.message || result.item;
+      }, signal, fresh);
+    }
+    function cancel() {
+      ++generation; controller.abort(); controller = new AbortController(); pageJob = null;
+      for (const job of queue.splice(0)) job.reject(cancelled());
+      for (const [key, entry] of details) if (entry.pending) { entry.controller.abort(); details.delete(key); }
+      for (const record of records.values()) { record.controller?.abort(); record.pending = false; record.job = null; record.root.setAttribute("aria-busy", "false"); }
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0; renderControls();
+    }
+    function setActive(value) {
+      enabled = value;
+      if (!value) cancel();
+      else resume();
     }
     function destination(item) {
       const value = item.destination || item.reminder?.destination;
       if (!value || value.is_source_scope !== false) return "";
-      return value.type === "dm"
-        ? `\u53d1\u5f80\u79c1\u804a ${value.platform_user_id || ""}\uff0c\u975e\u672c\u9891\u9053\u9001\u8fbe`
-        : `\u53d1\u5f80\u5176\u4ed6\u9891\u9053 ${value.channel_id || ""}\uff0c\u975e\u672c\u9891\u9053\u9001\u8fbe`;
+      return value.type === "dm" ? `发往私聊 ${value.platform_user_id || ""}，非本频道送达` : `发往其他频道 ${value.channel_id || ""}，非本频道送达`;
     }
     function metadata(item) {
-      if (item.kind === "review") return "\u590d\u76d8";
-      if (item.kind === "reminder") return `\u63d0\u9192\u8ba1\u5212 \u00b7 ${item.reminder?.goal || ""}`;
-      if (item.kind === "reminder_occurrence") return `\u63d0\u9192\u6267\u884c #${item.occurrence?.sequence ?? "?"}`;
-      if (item.relation === "reminder") return `\u63d0\u9192\u6267\u884c \u00b7 ${item.reminder?.goal || ""}`;
-      if (item.relation === "contact") return "\u4e3b\u52a8\u8054\u7cfb";
-      return `\u5bf9\u8bdd #${item.turn?.sequence ?? "?"}`;
+      if (item.kind === "message") return item.message?.speaker?.name || "发言人未记录";
+      if (item.kind === "question") return `等待用户确认 · ${item.question?.text || "问题未记录"}`;
+      if (item.kind === "review") return "复盘";
+      if (item.kind === "reminder") return `提醒计划 · ${item.reminder?.goal || ""}`;
+      if (item.kind === "reminder_occurrence") return `提醒执行 #${item.occurrence?.sequence ?? "?"}`;
+      if (item.relation === "reminder") return `提醒执行 · ${item.reminder?.goal || ""}`;
+      if (item.relation === "contact") return "主动联系";
+      return `模型轮次 #${item.turn?.sequence ?? "?"}`;
     }
     function renderControls() {
       if (!controls) return;
-      const focus = controls.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
+      const focused = controls.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
       controls.replaceChildren();
-      const older = button(pageJob ? "\u6b63\u5728\u8bfb\u53d6\u2026" : gapCursor ? "\u7ee7\u7eed\u540c\u6b65\u4e2d\u95f4\u8bb0\u5f55" : "\u52a0\u8f7d\u66f4\u65e9\u8bb0\u5f55", () => loadPage(gapCursor ? "gap" : "older"));
+      const older = button(pageJob ? "正在读取…" : "加载更早记录", () => loadPage("older"));
       older.dataset.focusKey = "activity:older";
-      older.disabled = Boolean(pageJob) || (!nextCursor && !gapCursor && loaded);
-      const refresh = button("\u5237\u65b0\u5bf9\u8bdd", () => refreshFeed());
-      refresh.dataset.focusKey = "activity:refresh";
-      refresh.disabled = Boolean(pageJob);
+      older.disabled = Boolean(pageJob) || (!nextCursor && loaded);
+      const refresh = button(latest ? "同步更新" : "返回最新记录", () => latest ? refreshFeed() : loadPage("reset"));
+      refresh.dataset.focusKey = "activity:refresh"; refresh.disabled = Boolean(pageJob);
       controls.append(older, refresh);
       if (pageError) controls.append(node("p", "error", pageError));
-      else if (gapCursor) controls.append(node("p", "muted", "\u5c1a\u6709\u672a\u540c\u6b65\u8bb0\u5f55"));
-      else if (loaded && !nextCursor) controls.append(node("span", "muted", "\u5df2\u5230\u4f1a\u8bdd\u8d77\u70b9"));
-      if (focus) [...controls.querySelectorAll("[data-focus-key]")].find((item) => item.dataset.focusKey === focus)?.focus({ preventScroll: true });
+      if (notice) controls.append(node("p", "partial-notice", notice));
+      if (coverage && !coverage.hidden) controls.append(coverage);
+      if (focused) [...controls.querySelectorAll("[data-focus-key]")].find((item) => item.dataset.focusKey === focused)?.focus({ preventScroll: true });
+    }
+    function renderCoverage(value) {
+      if (!coverage || !value) return;
+      const version = JSON.stringify(value);
+      if (coverage.dataset.version === version) return;
+      const focused = coverage.contains(document.activeElement);
+      coverage.dataset.version = version;
+      coverage.replaceChildren();
+      const summary = node("summary", "", "i");
+      summary.title = "\u8bb0\u5f55\u8303\u56f4";
+      summary.setAttribute("aria-label", summary.title);
+      summary.dataset.focusKey = "activity:coverage";
+      const detail = node("div", "activity-coverage-popover");
+      for (const entry of Array.isArray(value) ? value : [value]) {
+        if (!entry || typeof entry !== "object") continue;
+        if (entry.collection_started_at) detail.append(node("p", "", `\u8bb0\u5f55\u8d77\u70b9\uff1a${date(entry.collection_started_at)}`));
+        if (entry.archive_complete === false || entry.legacy_complete === false) detail.append(node("p", "muted", "\u90e8\u5206\u5386\u53f2\u672a\u8bb0\u5f55"));
+        if (entry.status === "not_ready") detail.append(node("p", "muted", "\u5f52\u6863\u672a\u5c31\u7eea"));
+        if (entry.gaps?.length) detail.append(node("p", "muted", `${entry.gaps.length} \u6bb5\u8bb0\u5f55\u7f3a\u5931`));
+      }
+      coverage.hidden = !detail.childNodes.length;
+      coverage.append(summary, detail);
+      if (!coverage.hidden) controls.append(coverage);
+      if (focused) summary.focus({ preventScroll: true });
     }
     function renderReminder(item) {
       const body = node("div", "activity-reminder-state");
       const reminder = item.reminder || {};
-      body.append(node("p", "", reminder.goal || "\u63d0\u9192\u76ee\u6807\u672a\u8bb0\u5f55"));
-      body.append(node("p", "activity-reminder-meta", `${date(reminder.due_at)} \u00b7 ${reminder.delivery === "dm" ? "\u79c1\u804a" : reminder.delivery === "channel" ? "\u9891\u9053" : "\u76ee\u7684\u5730\u672a\u8bb0\u5f55"}`));
+      body.append(node("p", "", reminder.goal || "提醒目标未记录"), node("p", "activity-reminder-meta", `${date(reminder.due_at)} · ${reminder.delivery === "dm" ? "私聊" : reminder.delivery === "channel" ? "频道" : "目的地未记录"}`));
       if (destination(item)) body.append(node("p", "partial-notice", destination(item)));
       if (reminder.paused_reason) body.append(node("p", "partial-notice", reminder.paused_reason));
-      if (reminder.source_turn_ref) body.append(button("\u67e5\u770b\u521b\u5efa\u8f6e\u6b21", () => hooks.evidence({ turn_ref: reminder.source_turn_ref, session_ref: item.session_ref })));
+      if (reminder.source_turn_ref) body.append(button("查看创建轮次", () => hooks.evidence({ turn_ref: reminder.source_turn_ref, session_ref: item.session_ref })));
+      return body;
+    }
+    function scoreBadge(decision) {
+      const known = typeof decision.score === "number" && Number.isFinite(decision.score);
+      const item = node("span", `message-score${known && decision.admitted ? " is-admitted" : ""}`, known ? `${decision.score}\u5206` : "\u2014");
+      item.dataset.decisionRef = decision.decision_ref || "";
+      const numeric = (value) => typeof value === "number" && Number.isFinite(value) ? String(value) : "\u672a\u8bb0\u5f55";
+      item.title = `${SCORE_STATUS[decision.status] || "\u8bc4\u5206\u672a\u8bb0\u5f55"}\n\u9608\u503c ${numeric(decision.threshold)} \u00b7 \u7f6e\u4fe1\u5ea6 ${numeric(decision.confidence)}\n${decision.batch_count ?? "?"} \u6761\u6d88\u606f\u7684\u5171\u540c\u8bc4\u5206`;
+      if (decision.fallback) item.title += "\n\u4e3b\u6a21\u578b\u56de\u9000\u5224\u5b9a";
+      item.setAttribute("aria-label", known ? `\u8bc4\u5206 ${decision.score}` : "\u8bc4\u5206\u672a\u8bb0\u5f55");
+      return item;
+    }
+    function renderMessageContent(message, record) {
+      const speaker = typeof message.speaker === "object" ? message.speaker?.name : message.speaker;
+      const role = message.speaker?.role || message.role || (message.direction === "outgoing" ? "assistant" : "participant");
+      const row = node("div", `message-row journal-message ${SessionContent.messageClass(role)}`);
+      const column = node("div", "message-column");
+      const heading = node("header", "message-header");
+      heading.append(node("strong", "message-speaker", speaker || "发言人未记录"), node("time", "message-time", date(record.item.created_at)));
+      if (message.edited) heading.append(node("span", "badge", "已编辑"));
+      if (message.deleted) heading.append(node("span", "badge badge-danger", "已删除"));
+      for (const decision of message.decisions || []) heading.append(scoreBadge(decision));
+      const bubble = node("div", "message-bubble");
+      bubble.append(SessionContent.message({ ...message, content: message.content_available === false ? "" : message.content, speaker: null, truncated: message.content_truncated }, {
+        renderImages(body, saved) { hooks.appendJournalImages?.(body, saved, session.session_ref, message.message_ref); },
+      }));
+      if (message.content_available === false) bubble.append(node("p", "muted message-content-unavailable", "\u6b63\u6587\u672a\u7559\u5b58"));
+      if (message.reply_to_message_ref && !message.reply_to) {
+        const reply = disclosure("查看被回复消息", "", "message-reply-preview journal-reply");
+        reply.item.dataset.detailKey = `reply:${message.reply_to_message_ref}`;
+        let pending = false;
+        reply.item.addEventListener("toggle", async () => {
+          if (!reply.item.open || pending || reply.content.childNodes.length) return;
+          pending = true;
+          try {
+            const value = await messageDetail(message.reply_to_message_ref, record.controller?.signal);
+            if (reply.item.isConnected && reply.item.open) reply.content.append(SessionContent.message({ ...value, speaker: typeof value.speaker === "object" ? value.speaker?.name : value.speaker }));
+          } catch (error) { if (error?.name !== "AbortError") reply.content.append(node("p", "error", error.message)); }
+          finally { pending = false; }
+        });
+        bubble.prepend(reply.item);
+      }
+      column.append(heading, bubble);
+      row.append(SessionContent.avatar(speaker, role), column);
+      return row;
+    }
+    function renderQuestion(item) {
+      const question = item.question || {};
+      const body = node("div", "activity-question-state");
+      body.append(SessionContent.markdown(question.text || "问题未记录"));
+      if (question.options?.length) {
+        const options = node("ul", "question-options");
+        for (const option of question.options) options.append(node("li", "", typeof option === "string" ? option : option.label || option.text || option.value || "选项"));
+        body.append(options);
+      }
+      body.append(node("p", "muted", `状态：${question.status || "未记录"} · 到期 ${date(question.expires_at)}`));
+      if (question.answer_preview) body.append(node("h4", "", "真实用户回答"), SessionContent.markdown(question.answer_preview));
+      if (question.answered_at) body.append(node("p", "muted", `回答时间 ${date(question.answered_at)}`));
+      for (const [ref, title] of [[question.source_turn_ref, "查看提问轮次"], [question.resume_turn_ref, "查看续接轮次"]]) {
+        if (ref) body.append(button(title, () => hooks.evidence({ turn_ref: ref, session_ref: item.session_ref })));
+      }
       return body;
     }
     function renderBody(record) {
+      if (!record.mounted || !record.body) return;
       const item = record.item;
-      preserve(record.root, () => {
+      preserve(record.body, () => {
         record.body.replaceChildren();
-        if (record.error) {
-          record.body.append(node("p", "error", record.error), button("\u91cd\u8bd5\u8bfb\u53d6", () => ensure(record, true)));
-          return;
-        }
-        if (item.kind === "reminder") { record.body.append(renderReminder(item)); return; }
-        if (item.kind === "reminder_occurrence") {
-          record.body.append(node("p", "partial-notice", item.recording_status === "invalid"
-            ? "\u539f\u751f\u6267\u884c\u8bb0\u5f55\u5173\u8054\u65e0\u6548"
-            : "\u672c\u6b21\u6267\u884c\u672a\u7559\u5b58\u539f\u751f\u8f6e\u6b21\u8bb0\u5f55"));
-          if (destination(item)) record.body.append(node("p", "partial-notice", destination(item)));
-          const outcome = node("p", "activity-occurrence-outcome");
-          outcome.append(badge(item.occurrence?.state));
-          record.body.append(outcome, renderReminder(item));
-          return;
-        }
-        if (item.kind === "review" && record.review) record.body.append(renderReview(record.review, null, record.bundle));
-        if (record.bundle && item.kind !== "review") {
-          record.body.append(renderNative(record.bundle, { background: item.relation === "reminder" || item.relation === "contact" || item.kind === "review", includeReview: false, destination: destination(item) }));
-          if (record.fold) {
-            const choose = button("\u68c0\u67e5\u672c\u8f6e\u4e0a\u4e0b\u6587\u4e0e\u5173\u7cfb", () => inspect(record.bundle));
-            choose.dataset.focusKey = `${item.key}:inspect`;
-            record.body.append(choose);
+        if (item.kind === "message") {
+          record.body.append(renderMessageContent(item.message || {}, record));
+          if (item.message?.message_ref && item.message.content_truncated) {
+            const full = disclosure("\u5c55\u5f00", "", "journal-full-message");
+            full.item.dataset.detailKey = "full-message";
+            if (record.message) full.content.append(renderMessageContent({ ...record.message, content_truncated: false }, record));
+            else full.content.append(node("p", "muted", "\u8bfb\u53d6\u4e2d\u2026"));
+            full.item.addEventListener("toggle", () => { if (full.item.open) ensure(record).catch(showError); });
+            record.body.append(full.item);
           }
-        } else if (record.pending && (item.kind !== "review" || !record.review)) record.body.append(node("p", "activity-loading", "\u6b63\u5728\u8bfb\u53d6\u539f\u751f\u8bb0\u5f55\u2026"));
-        if (record.nativeError) record.body.append(node("p", "error", record.nativeError), button("\u91cd\u8bd5\u8bfb\u53d6\u8bf7\u6c42\u4e0e\u5de5\u5177", () => ensure(record, true)));
+        } else if (item.kind === "question") record.body.append(renderQuestion(item));
+        else if (item.kind === "reminder") record.body.append(renderReminder(item));
+        else if (item.kind === "reminder_occurrence") {
+          record.body.append(node("p", "partial-notice", item.recording_status === "invalid" ? "原生执行记录关联无效" : "本次执行未留存原生轮次记录"), badge(item.occurrence?.state), renderReminder(item));
+        } else if (record.bundle || record.review) {
+          if (item.kind === "review" && record.review) record.body.append(renderReview(record.review, null, record.bundle));
+          else if (record.bundle) {
+            record.body.append(renderNative(record.bundle, { background: item.relation === "reminder" || item.relation === "contact", includeReview: false, destination: destination(item) }));
+            const choose = button("检查本轮上下文与关系", () => { select(item.turn?.turn_ref); inspect(record.bundle); });
+            choose.dataset.focusKey = `${item.key}:inspect`; record.body.append(choose);
+          }
+        } else if (record.fold?.item.open && !record.error) record.body.append(node("p", "activity-loading", record.pending ? "正在读取原生记录…" : "展开后读取原生记录"));
+        if (item.kind === "turn") {
+          const coverage = messageCoverage(item.turn);
+          const missing = [!coverage.incoming ? "输入" : "", !coverage.outgoing ? "送达" : ""].filter(Boolean).join("与");
+          if (missing) record.body.prepend(node("p", "partial-notice", `${missing}归档不完整：未被消息卡覆盖的原生或旧记录仍在本轮展示，不代表完整聊天归档。`));
+        }
+        if (record.error) record.body.append(node("p", "error", record.error), button("重试读取", () => ensure(record, true)));
       });
+      if (record.bundle || record.message || record.review) record.restoreState = null;
     }
     async function ensure(record, fresh = false) {
+      if (!usable() || !record.mounted) return;
       if (record.pending) return record.job;
       const item = record.item;
-      if (!["turn", "review"].includes(item.kind)) return;
-      if (!fresh && (record.bundle || (record.review && !record.review.native_turn))) return;
-      record.pending = true;
-      record.error = "";
-      record.nativeError = "";
+      if (!["message", "turn", "review"].includes(item.kind)) return;
+      fresh ||= Boolean(record.needsFresh);
+      if (!fresh && record.detailRevision === item.revision && (record.bundle || record.message || record.review)) return;
+      record.pending = true; record.error = "";
+      record.root.setAttribute("aria-busy", "true");
+      record.controller?.abort(); record.controller = new AbortController();
+      const signal = record.controller.signal;
       const version = generation;
-      renderBody(record);
+      const revision = item.revision;
       record.job = (async () => {
-        if (item.kind === "review") {
-          try {
-            record.review = await review(item.scope_ref, item.review.review_ref);
-            if (version !== generation) return;
-          } catch (error) { if (version === generation && error?.name !== "AbortError") record.error = error.message; return; }
-        }
-        const turnRef = item.turn?.turn_ref || record.review?.native_turn?.turn_ref;
-        if (turnRef) {
-          try {
-            const value = await bundle(turnRef, undefined, fresh);
-            if (version !== generation) return;
-            record.bundle = { ...value, activity: record.item };
-            changed?.(record.bundle);
-          } catch (error) { if (version === generation && error?.name !== "AbortError") record.nativeError = error.message; }
-        }
-      })().finally(() => {
-        if (version !== generation) return;
-        record.pending = false;
-        record.job = null;
-        renderBody(record);
-      });
-      return record.job;
-    }
-    async function review(scopeRef, reviewRef, signal) {
-      const result = await schedule((signal) => request(`/scopes/${encodeURIComponent(scopeRef)}/companion/reviews/${encodeURIComponent(reviewRef)}`, { signal }), signal);
-      return result.item;
-    }
-    function makeRecord(item) {
-      const root = node("article", `activity-item activity-${item.kind}`);
-      root.dataset.recordKey = item.key;
-      root.dataset.activityKey = item.key;
-      const folded = item.kind !== "turn" || item.relation === "reminder";
-      let body;
-      let fold;
-      if (folded) {
-        fold = disclosure(metadata(item), "", "record-card activity-disclosure");
-        fold.item.dataset.detailKey = "activity-record";
-        fold.summary.append(badge(item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status));
-        fold.summary.append(node("span", "activity-record-time", date(item.review?.started_at || item.created_at)));
-        body = fold.content;
-        root.append(fold.item);
-      } else {
-        const heading = node("div", "activity-turn-heading");
-        heading.append(node("span", "muted", `${metadata(item)} \u00b7 ${date(item.created_at)}`));
-        const choose = button("\u68c0\u67e5\u672c\u8f6e", () => record.bundle ? inspect(record.bundle) : ensure(record).then(() => record.bundle && inspect(record.bundle)), "quiet-button");
-        choose.dataset.focusKey = `${item.key}:inspect`;
-        heading.append(choose);
-        body = node("div", "activity-turn-body");
-        root.append(heading, body);
-      }
-      const record = { item, root, body, fold, signature: JSON.stringify(item), bundle: null, review: null, pending: false, error: "", nativeError: "", job: null };
-      fold?.item.addEventListener("toggle", () => { if (fold.item.open) ensure(record).catch(showError); });
-      renderBody(record);
-      if (!folded) ensure(record).catch(showError);
-      return record;
-    }
-    function merge(items, mode, cursor) {
-      const existing = new Set(records.keys());
-      const overlaps = items.some((item) => existing.has(item.key));
-      if (mode === "refresh") latestKeys = new Set(items.map((item) => item.key));
-      preserve(list, () => {
-        for (const placeholder of list.querySelectorAll(".empty")) placeholder.remove();
-        for (const item of items) {
-          if (!item || typeof item.key !== "string" || !["turn", "review", "reminder", "reminder_occurrence"].includes(item.kind)) continue;
-          let record = records.get(item.key);
-          if (!record) { record = makeRecord(item); records.set(item.key, record); }
-          else if (record.signature !== JSON.stringify(item)) {
-            record.item = item;
-            record.signature = JSON.stringify(item);
-            if (record.fold) {
-              record.fold.summary.querySelector(".disclosure-title").textContent = metadata(item);
-              const status = record.fold.summary.querySelector(".badge");
-              status?.replaceWith(badge(item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status));
-              record.fold.summary.querySelector(".activity-record-time").textContent = date(item.review?.started_at || item.created_at);
-            }
-            if (record.bundle || record.review || !record.fold || record.fold.item.open) ensure(record, true).catch(showError);
-            else renderBody(record);
+        if (item.kind === "message") {
+          record.detailKey = `message:${session.session_ref}:${item.message.message_ref}`;
+          const value = await messageDetail(item.message.message_ref, signal, fresh);
+          if (version !== generation || signal.aborted || record.item.revision !== revision) return;
+          record.message = value;
+        } else {
+          if (item.kind === "review") {
+            const value = await review(item.scope_ref, item.review.review_ref, signal, fresh);
+            if (version !== generation || signal.aborted || record.item.revision !== revision) return;
+            record.review = value;
+          }
+          const turnRef = item.turn?.turn_ref || record.review?.native_turn?.turn_ref;
+          if (turnRef) {
+            record.detailKey = `turn:${turnRef}`;
+            const value = await bundle(turnRef, signal, fresh);
+            if (version !== generation || signal.aborted) return;
+            record.bundle = { ...value, activity: record.item }; changed?.(record.bundle);
           }
         }
-        const instant = (value) => Date.parse(value) || 0;
-        const ordered = [...records.values()].sort((a, b) => instant(a.item.created_at) - instant(b.item.created_at) || a.item.key.localeCompare(b.item.key));
-        let previous = null;
-        for (const record of ordered) {
-          const expected = previous ? previous.nextElementSibling : list.firstElementChild;
-          if (record.root !== expected) list.insertBefore(record.root, expected);
-          previous = record.root;
-        }
-      });
-      if (mode === "refresh" && loaded && existing.size) {
-        if (!gapCursor) gapCursor = !overlaps && cursor ? cursor : null;
-      } else if (mode === "gap") gapCursor = !overlaps && cursor ? cursor : null;
-      else nextCursor = cursor;
-      loaded = true;
-      if (!records.size) list.replaceChildren(node("p", "empty", "\u672c\u9875\u6682\u65e0\u6d3b\u52a8\u8bb0\u5f55"));
+        if (version === generation && !signal.aborted && record.item.revision === revision) { record.detailRevision = revision; record.needsFresh = false; }
+      })().catch((error) => { if (version === generation && error?.name !== "AbortError") record.error = error.message; })
+        .finally(() => {
+          if (version !== generation || record.controller.signal !== signal) return;
+          record.pending = false; record.job = null;
+          record.root.setAttribute("aria-busy", "false");
+          if (record.mounted) renderBody(record);
+        });
+      return record.job;
     }
-    async function loadPage(mode = "refresh") {
-      if (!session || document.hidden) return;
+    function mount(record) {
+      if (record.mounted) return;
+      record.mounted = true; record.dirty = false;
+      record.root.classList.remove("activity-placeholder"); record.root.style.minHeight = "";
+      record.controller = new AbortController();
+      const item = record.item;
+      if (item.kind === "message") {
+        record.body = node("div", "activity-message-body"); record.root.append(record.body);
+      } else {
+        const fold = disclosure(metadata(item), "", `record-card activity-disclosure ${item.kind === "turn" ? "activity-turn-summary" : ""}`);
+        fold.item.dataset.detailKey = "activity-record";
+        fold.summary.dataset.focusKey = `${item.key}:expand`;
+        fold.summary.append(badge(item.question?.status || item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status), node("span", "activity-record-time", date(item.review?.started_at || item.created_at)));
+        if (item.kind === "turn") {
+          const turn = item.turn || {};
+          fold.summary.append(node("span", "muted activity-turn-counts", `${turn.model_call_count ?? "?"} 次模型 · ${turn.tool_call_count ?? "?"} 次工具`));
+        }
+        record.fold = fold; record.body = fold.content; record.root.append(fold.item);
+        fold.item.addEventListener("toggle", () => {
+          if (fold.item.open) ensure(record).catch(showError);
+          else { record.controller?.abort(); record.pending = false; record.job = null; record.root.setAttribute("aria-busy", "false"); trimDetails(); }
+          captureAnchor(); scheduleWindow();
+        });
+      }
+      record.root.addEventListener("toggle", record.onToggle, true);
+      renderBody(record); sizes.observe(record.root);
+    }
+    function unmount(record) {
+      if (!record.mounted || pinned(record)) return;
+      sizes.unobserve(record.root);
+      record.height = Math.max(40, record.root.getBoundingClientRect().height);
+      record.controller?.abort(); record.pending = false; record.job = null;
+      record.root.setAttribute("aria-busy", "false");
+      record.root.removeEventListener("toggle", record.onToggle, true);
+      record.root.replaceChildren(); record.root.classList.add("activity-placeholder");
+      record.root.style.minHeight = `${record.height}px`;
+      record.mounted = false; record.body = null; record.fold = null;
+      record.bundle = null; record.review = null; record.message = null; record.detailRevision = null;
+    }
+    function makeRecord(item) {
+      const root = node("article", `activity-item activity-${item.kind} activity-placeholder`);
+      root.dataset.recordKey = item.key; root.dataset.activityKey = item.key; root.style.minHeight = item.kind === "message" ? "150px" : "58px";
+      const record = { item, root, body: null, fold: null, mounted: false, height: item.kind === "message" ? 150 : 58, bundle: null, review: null, message: null, pending: false, error: "", job: null, detailRevision: null, detailKey: "", controller: null, onToggle: null };
+      record.onToggle = (event) => {
+        if (event.target.open && [...records.values()].filter((entry) => entry !== record && pinned(entry)).length >= MAX_OPEN) {
+          event.target.open = false; notice = "已固定 12 条展开/选中记录；请先折叠一条再展开其他记录。"; renderControls(); return;
+        }
+        if (event.target.open && event.target.classList.contains("journal-full-message")) ensure(record).catch(showError);
+        if (!event.target.open) record.restoreState = null;
+        captureAnchor(); scheduleWindow();
+      };
+      return record;
+    }
+    function windowRows() {
+      frame = 0;
+      if (!usable() || !scroller || !list) return;
+      const viewport = scroller.getBoundingClientRect();
+      const rows = ordered();
+      const near = rows.filter((record) => {
+        const rect = record.root.getBoundingClientRect();
+        return rect.bottom > viewport.top - 700 && rect.top < viewport.bottom + 700;
+      });
+      const center = (viewport.top + viewport.bottom) / 2;
+      near.sort((a, b) => Math.abs(a.root.getBoundingClientRect().top - center) - Math.abs(b.root.getBoundingClientRect().top - center));
+      const visible = new Set(near.slice(0, MAX_MOUNTED).map((record) => record.item.key));
+      const saved = anchor;
+      for (const record of rows) {
+        if (record.dirty && enabled && (visible.has(record.item.key) || pinned(record))) {
+          preserve(record.root, () => {
+            record.controller?.abort(); sizes.unobserve(record.root); record.root.removeEventListener("toggle", record.onToggle, true);
+            record.root.replaceChildren(); record.mounted = false; record.dirty = false;
+            record.bundle = null; record.review = null; record.message = null; record.detailRevision = null; record.pending = false;
+            mount(record);
+          });
+          if (record.root.querySelector("details[open]")) ensure(record, true).catch(showError);
+        }
+        if (visible.has(record.item.key) || pinned(record)) mount(record);
+        else unmount(record);
+      }
+      restoreAnchor(saved); trimDetails();
+    }
+    function scheduleWindow() { if (!frame && usable()) frame = requestAnimationFrame(windowRows); }
+    const sizes = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const record = records.get(entry.target.dataset.activityKey);
+        if (record?.mounted) record.height = Math.max(40, entry.target.getBoundingClientRect().height);
+      }
+      restoreAnchor(); scheduleWindow();
+    });
+    function onScroll() { captureAnchor(); scheduleWindow(); }
+    function trimRecords(mode) {
+      const rows = ordered();
+      if (mode === "older") rows.reverse();
+      for (const record of rows) {
+        if (records.size <= MAX_RECORDS) break;
+        const rect = record.root.getBoundingClientRect();
+        const viewport = scroller.getBoundingClientRect();
+        if (pinned(record) || (rect.bottom > viewport.top && rect.top < viewport.bottom)) continue;
+        record.controller?.abort(); sizes.unobserve(record.root); record.root.remove(); records.delete(record.item.key);
+        if (mode === "older") latest = false;
+      }
+      for (const record of rows) {
+        if (records.size <= MAX_RECORDS) break;
+        if (!records.has(record.item.key) || pinned(record) || record.item.key === anchor?.key) continue;
+        record.controller?.abort(); sizes.unobserve(record.root); record.root.remove(); records.delete(record.item.key);
+        if (mode === "older") latest = false;
+      }
+      if (records.size >= MAX_RECORDS) notice = "为保持性能，仅保留附近 240 条摘要；展开与选中记录固定保留。可返回最新记录。";
+    }
+    function merge(result, mode) {
+      preserve(list, () => {
+        for (const key of result.removed_keys || []) {
+          const record = records.get(key);
+          if (!record) continue;
+          record.controller?.abort(); sizes.unobserve(record.root); record.root.remove(); records.delete(key);
+        }
+        const oldest = ordered()[0]?.item;
+        for (const item of result.items || []) {
+          if (!item || typeof item.key !== "string" || !KINDS.has(item.kind)) continue;
+          let record = records.get(item.key);
+          if (!record) {
+            if (mode === "changes" && (!latest || (oldest && instant(item.created_at) < instant(oldest.created_at)))) {
+              if (!latest) notice = "有新记录。返回最新记录可查看；当前历史阅读位置未变。";
+              continue;
+            }
+            record = makeRecord(item); records.set(item.key, record);
+          } else if (record.item.revision !== item.revision) {
+            const wasOpen = Boolean(record.root.querySelector("details[open]"));
+            record.restoreState = snapshot(record.root);
+            record.item = item;
+            record.needsFresh = true;
+            record.controller?.abort(); record.pending = false; record.job = null;
+            record.root.setAttribute("aria-busy", "false");
+            if (record.mounted && enabled) {
+              if (record.fold) {
+                record.fold.summary.querySelector(".disclosure-title").textContent = metadata(item);
+                record.fold.summary.querySelector(".badge")?.replaceWith(badge(item.question?.status || item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status));
+                record.fold.summary.querySelector(".activity-record-time").textContent = date(item.review?.started_at || item.created_at);
+                const counts = record.fold.summary.querySelector(".activity-turn-counts");
+                if (counts) counts.textContent = `${item.turn?.model_call_count ?? "?"} 次模型 · ${item.turn?.tool_call_count ?? "?"} 次工具`;
+              }
+              if (item.kind === "message" || !wasOpen) {
+                if (!wasOpen) { record.bundle = null; record.review = null; record.message = null; record.detailRevision = null; }
+                renderBody(record);
+              }
+            } else record.dirty = true;
+            if (enabled && (wasOpen || item.turn?.turn_ref === selectedRef)) ensure(record, true).catch(showError);
+            else if (!enabled && item.turn?.turn_ref === selectedRef) bundle(selectedRef, undefined, true).then((value) => {
+              if (record.item.revision !== item.revision) return;
+              record.bundle = { ...value, activity: item }; record.detailRevision = item.revision; record.needsFresh = false;
+              changed?.(record.bundle);
+            }).catch(showError);
+          }
+        }
+        let previous = null;
+        for (const record of ordered()) {
+          const expected = previous ? previous.root.nextElementSibling : list.firstElementChild;
+          if (record.root !== expected) list.insertBefore(record.root, expected);
+          previous = record;
+        }
+        trimRecords(mode);
+        for (const placeholder of list.querySelectorAll(":scope > .empty")) placeholder.remove();
+        if (!records.size) list.append(node("p", "empty", "本页暂无活动记录"));
+      });
+      renderCoverage(result.coverage); loaded = true;
+      scheduleWindow();
+    }
+    async function loadPage(mode = "initial") {
+      if (!session || document.hidden || !target?.isConnected) return;
       if (pageJob) return pageJob;
-      const cursor = mode === "gap" ? gapCursor : mode === "older" ? nextCursor : null;
-      if (mode !== "refresh" && !cursor && loaded) return;
+      if (mode === "older" && !nextCursor && loaded) return;
       const version = generation;
       const source = session.session_ref;
+      const cursor = mode === "older" ? nextCursor : null;
       pageError = "";
       pageJob = (async () => {
         try {
-          const query = new URLSearchParams({ view: "activity", limit: String(PAGE_SIZE), ...(cursor ? { cursor } : {}) });
+          const query = new URLSearchParams({ view: "activity", limit: String(PAGE_SIZE), ...(cursor ? { cursor } : {}), ...(mode === "changes" && changeCursor ? { after: changeCursor } : {}) });
           const result = await request(`/sessions/${encodeURIComponent(source)}/turns?${query}`, { signal: controller.signal });
           if (version !== generation || source !== session?.session_ref) return;
+          if (result.reset_required) {
+            notice = "同步游标已过期；请重新载入最新记录以补齐变更。";
+            latest = false; changeCursor = ""; return;
+          }
+          if (mode === "reset") {
+            for (const record of records.values()) { record.controller?.abort(); sizes.unobserve(record.root); }
+            records.clear(); list.replaceChildren(); latest = true; notice = ""; loaded = false;
+          }
           const next = result.next_cursor || null;
-          if (next && next === cursor) throw new Error("\u6d3b\u52a8\u5206\u9875\u6e38\u6807\u672a\u524d\u8fdb\uff0c\u5df2\u505c\u6b62\u8bfb\u53d6\u3002");
-          merge(result.items || [], mode, next);
+          if (mode !== "changes" && next && next === cursor) throw new Error("活动分页游标未前进，已停止读取。");
+          if (mode !== "changes" || result.items?.length || result.removed_keys?.length) merge(result, mode);
+          if (mode !== "changes") nextCursor = next;
+          if (mode !== "older" && result.change_cursor) changeCursor = result.change_cursor;
+          return Boolean(result.has_more_changes);
         } catch (error) { if (version === generation && error?.name !== "AbortError") pageError = error.message; }
         finally { if (version === generation) { pageJob = null; renderControls(); } }
       })();
-      renderControls();
-      return pageJob;
+      renderControls(); return pageJob;
     }
     async function refreshFeed() {
-      await loadPage("refresh");
-      if (document.hidden) return;
-      const jobs = [];
-      for (const record of records.values()) {
-        if (!latestKeys.has(record.item.key)) continue;
-        const evaluation = record.bundle?.inspection?.relationship_evaluation;
-        if (record.item.turn?.status === "running" || ["active", "pending"].includes(record.item.review?.status)
-          || ["pending", "running"].includes(evaluation?.status)) {
-          if (!record.fold || record.fold.item.open || record.bundle) jobs.push(ensure(record, true));
-        }
-      }
-      await Promise.all(jobs);
+      if (document.hidden || !target?.isConnected) return;
+      if (!loaded || !changeCursor) { if (!loaded) await loadPage(); return; }
+      let more = true;
+      for (let page = 0; more && page < 4 && !document.hidden && target?.isConnected; ++page) more = await loadPage("changes");
+      if (more) { notice = "仍有增量变更待同步；下一次同步将从持久游标继续。"; renderControls(); }
     }
     async function open(element, selected) {
-      cancel();
-      session = selected;
-      target = element;
-      records.clear();
-      nextCursor = null; gapCursor = null; loaded = false; pageError = "";
-      latestKeys.clear();
-      controls = node("div", "actions activity-controls");
-      list = node("div", "activity-feed");
+      cancel(); scroller?.removeEventListener("scroll", onScroll);
+      for (const record of records.values()) sizes.unobserve(record.root);
+      records.clear(); details.clear(); externalPins.clear(); selectedRef = "";
+      session = selected; target = element; enabled = true; anchor = null;
+      nextCursor = null; changeCursor = ""; loaded = false; latest = true; notice = ""; pageError = "";
+      controls = node("div", "actions activity-controls"); coverage = node("details", "activity-coverage"); coverage.hidden = true;
+      list = node("div", "activity-feed"); list.dataset.windowLimit = String(MAX_RECORDS);
       target.replaceChildren(controls, list);
-      if (!session) { list.append(node("p", "empty", "\u8bf7\u9009\u62e9\u4e00\u4e2a\u666e\u901a\u4f1a\u8bdd")); return; }
-      await loadPage();
+      scroller = target.closest(".inspector"); scroller?.addEventListener("scroll", onScroll, { passive: true });
+      if (!session) { list.append(node("p", "empty", "请选择一个普通会话")); return; }
+      await loadPage(); captureAnchor(); windowRows();
     }
     async function reveal(turnRef) {
-      const record = [...records.values()].find((entry) => entry.item.turn?.turn_ref === turnRef
-        || entry.item.review?.native_turn?.turn_ref === turnRef || entry.review?.native_turn?.turn_ref === turnRef);
+      const record = [...records.values()].find((entry) => entry.item.turn?.turn_ref === turnRef || entry.item.review?.native_turn?.turn_ref === turnRef || entry.review?.native_turn?.turn_ref === turnRef);
       if (!record) return false;
+      select(turnRef); mount(record);
       if (record.fold) record.fold.item.open = true;
-      await ensure(record);
-      record.root.scrollIntoView({ block: "center" });
-      const focus = record.fold?.summary || record.root.querySelector("button");
-      focus?.focus({ preventScroll: true });
+      await ensure(record); record.root.scrollIntoView({ block: "center" });
+      record.fold?.summary.focus({ preventScroll: true });
       if (record.bundle) inspect(record.bundle);
-      return true;
+      captureAnchor(); return true;
     }
+    function select(turnRef) { selectedRef = turnRef || ""; trimDetails(); scheduleWindow(); }
+    function pin(turnRef, value) { if (value) externalPins.add(`turn:${turnRef}`); else externalPins.delete(`turn:${turnRef}`); trimDetails(); }
     function resume() {
-      for (const record of records.values()) if (!record.fold || record.fold.item.open) ensure(record).catch(showError);
+      enabled = true; scheduleWindow();
+      if (!loaded) refreshFeed().catch(showError);
+      for (const record of records.values()) if (record.mounted && record.root.querySelector("details[open]")) ensure(record).catch(showError);
     }
-    return Object.freeze({ open, cancel, resume, refresh: refreshFeed, reveal, bundle, review });
+    return Object.freeze({ open, cancel, resume, setActive, select, pin, refresh: refreshFeed, reveal, bundle, review });
   }
   global.SessionActivity = Object.freeze({ create });
 })(window);

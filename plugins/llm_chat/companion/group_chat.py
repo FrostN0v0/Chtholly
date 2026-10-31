@@ -12,6 +12,7 @@ from arclet.entari.plugin.model import Plugin
 
 from .. import chat_handler
 from .runtime import current_companion_service
+from ..question_routing import try_resume_question
 
 _owner = Plugin.current()
 if _owner is not None and _owner.module.__name__ == __name__:
@@ -36,6 +37,8 @@ async def admit_group_message(
     if runtime is None:
         return False
     directed = await chat_handler._addressed_to_me(session, is_reply_me, is_notice_me)
+    if await try_resume_question(session, ctx, config=chat_handler.config, directed=directed, companion_only=True):
+        return True
     return await runtime.admit_dialogue(session, ctx, directed=directed)
 
 

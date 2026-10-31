@@ -88,6 +88,9 @@ async def invoke_with_steering(
                     await recorder.flush()
                 raise RuntimeError("Steered request exceeds the captured input budget")
         revision = state.application_revision
+        applied = getattr(state, "model_request_applied", None)
+        if applied is not None:
+            await applied()
         response = await invoke(messages, *args, **kwargs)
         if not state.pending:
             return response

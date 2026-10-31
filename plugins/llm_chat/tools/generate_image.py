@@ -98,6 +98,7 @@ def register_generate_image(
                 raise DeliveryError("image references require an active llm_chat generation")
             references = []
             if inputs is not None:
+                await inputs.bind_media_requirements(session)
                 references = [await inputs.resolve(session, ref, purpose="reference") for ref in requested_refs]
                 if use_persona_reference:
                     references.append(await inputs.resolve_persona(session))
@@ -105,9 +106,10 @@ def register_generate_image(
                 "generated",
                 reference_image_refs=tuple(reference.image_ref for reference in references),
                 reference_sources=tuple(reference.source for reference in references),
+                reference_digests=tuple(reference.digest for reference in references),
             )
             if requirements is not None and not requirements.accepts(provenance):
-                raise DeliveryError("this turn requires at least one matched web reference from capture_web_reference")
+                raise DeliveryError("selected reference bytes do not satisfy this turn's required image sources")
             request: dict[str, object] = {
                 "model": model.name,
                 "prompt": normalized_prompt,
@@ -141,6 +143,7 @@ def register_generate_image(
                     }
                 )
             async with runtime.semaphore:
+                record_tool_evidence({"external_effect_attempted": True, "external_effect_kind": "image_provider"})
                 response = await asyncio.wait_for(provider(**request), timeout=runtime.timeout_seconds)
             data = await image_response_bytes(session, response)
             if references:
@@ -177,7 +180,7 @@ def register_generate_image(
             raise
         except (ValueError, ImageInputError) as exc:
             raise DeliveryError(str(exc)) from None
-        except asyncio.TimeoutError:
+        except TimeoutError:
             runtime.warn("generate_image failed: timeout")
             raise DeliveryError("image generation timed out") from None
         except Exception as exc:
@@ -190,6 +193,8 @@ def register_generate_image(
             warn=runtime.warn,
             tool_name="generate_image",
             provenance=provenance,
+            no_save=any(reference.no_save for reference in references),
+            collection_allowed=all(reference.collection_allowed for reference in references),
         )
 
     return register_tool(dispatcher, generate_image)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 import asyncio
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from contextlib import contextmanager
 from contextvars import ContextVar
 from collections.abc import Mapping, Callable, Iterator, Awaitable
@@ -20,6 +20,7 @@ from .agent_attachments import store_agent_attachment, remove_agent_attachments
 from .core.image_source import IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
 from .delivery_projection import _Projection
 from .web.reference_capture import _fetch_public_direct_image
+from .conversation_journal.projection import receipt_projection
 
 _REMOTE_CAPTURE_SECONDS = 1.0
 _MAX_INLINE_SOURCE_CHARS = ((IMAGE_FETCH_MAX_BYTES + 2) // 3) * 4 + 256
@@ -27,7 +28,7 @@ _CURRENT: ContextVar[DeliveryAudit | None] = ContextVar("llm_chat_delivery_audit
 
 
 def _iso(value: datetime) -> str:
-    return value.replace(tzinfo=timezone.utc).isoformat()
+    return value.replace(tzinfo=UTC).isoformat()
 
 
 async def _drain_tasks(tasks: set[asyncio.Task[None]]) -> None:
@@ -152,7 +153,14 @@ class DeliveryAudit:
         return roots[0] if len(roots) == 1 else None
 
     def enqueue(
-        self, message: MessageChain, confirmed_at: datetime, elapsed: int, execution_ref: str
+        self,
+        message: MessageChain,
+        confirmed_at: datetime,
+        elapsed: int,
+        execution_ref: str,
+        *,
+        native_message_ids: tuple[str, ...] = (),
+        native_message_fingerprints: Mapping[str, str] | None = None,
     ) -> asyncio.Task[None]:
         # Snapshot immutable text/source strings while the actual sent chain is
         # still at the receipt boundary. No storage or network I/O is done here.
@@ -167,7 +175,17 @@ class DeliveryAudit:
             projection.message.truncated = True
             content = "[已确认发送，内容捕获失败]"
             projection.message.parts.append(content)
-        task = asyncio.create_task(self._capture_guarded(projection, content, confirmed_at, elapsed, execution_ref))
+        task = asyncio.create_task(
+            self._capture_guarded(
+                projection,
+                content,
+                confirmed_at,
+                elapsed,
+                execution_ref,
+                native_message_ids=native_message_ids,
+                native_message_fingerprints=native_message_fingerprints,
+            )
+        )
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
         return task
@@ -177,17 +195,41 @@ class DeliveryAudit:
         await _drain_tasks(self._tasks)
 
     async def _capture_guarded(
-        self, projection: _Projection, content: str, confirmed_at: datetime, elapsed: int, execution_ref: str
+        self,
+        projection: _Projection,
+        content: str,
+        confirmed_at: datetime,
+        elapsed: int,
+        execution_ref: str,
+        *,
+        native_message_ids: tuple[str, ...] = (),
+        native_message_fingerprints: Mapping[str, str] | None = None,
     ) -> None:
         try:
-            await self.capture(projection, content, confirmed_at, elapsed, execution_ref)
+            await self.capture(
+                projection,
+                content,
+                confirmed_at,
+                elapsed,
+                execution_ref,
+                native_message_ids=native_message_ids,
+                native_message_fingerprints=native_message_fingerprints,
+            )
         except asyncio.CancelledError:
             self._warn("delivery audit persistence cancelled after confirmation")
         except Exception as exc:
             self._warn(f"delivery audit failed after confirmation: {type(exc).__name__}")
 
     async def capture(
-        self, projection: _Projection, content: str, confirmed_at: datetime, elapsed: int, execution_ref: str
+        self,
+        projection: _Projection,
+        content: str,
+        confirmed_at: datetime,
+        elapsed: int,
+        execution_ref: str,
+        *,
+        native_message_ids: tuple[str, ...] = (),
+        native_message_fingerprints: Mapping[str, str] | None = None,
     ) -> None:
         # FIFO admission keeps simultaneous sends in their receipt order, not download order.
         async with self._lock:
@@ -241,6 +283,8 @@ class DeliveryAudit:
                     "content": content,
                     "message": projection.structure(),
                     "attachments": attachments,
+                    "native_message_ids": list(native_message_ids),
+                    "native_message_fingerprints": dict(native_message_fingerprints or {}),
                     "received_at" if self.timing_source == "received_to_confirmed_delivery" else "triggered_at": _iso(
                         self.received_at
                     ),
@@ -321,7 +365,20 @@ def install_delivery_audit() -> Callable[[], Awaitable[None]]:
             if not audit.matches(event):
                 return
             elapsed = max(0, round((confirmed_monotonic - audit.started) * 1000))
-            task = audit.enqueue(event.message, confirmed_at, elapsed, current_tool_execution_ref())
+            native_ids = tuple(str(receipt.id or "") for receipt in event.result)
+            fingerprints = {
+                str(receipt.id): receipt_projection(receipt.content).fingerprint
+                for receipt in event.result
+                if receipt.id
+            }
+            task = audit.enqueue(
+                event.message,
+                confirmed_at,
+                elapsed,
+                current_tool_execution_ref(),
+                native_message_ids=native_ids,
+                native_message_fingerprints=fingerprints,
+            )
             pending.add(task)
             task.add_done_callback(pending.discard)
         except Exception as exc:

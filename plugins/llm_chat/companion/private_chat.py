@@ -15,6 +15,7 @@ from . import store
 from .. import chat_handler
 from ..models import ChatScope
 from .runtime import current_companion_service
+from ..question_routing import try_resume_question
 
 _owner = Plugin.current()
 if _owner is not None and _owner.module.__name__ == __name__:
@@ -50,6 +51,8 @@ if _owner is not None and _owner.module.__name__ == __name__:
     @_owner.dispatch(MessageCreatedEvent).register(priority=900)
     @enter_if(_should_handle_private)
     async def on_private_chat(session: Session, ctx: Contexts):
+        if await try_resume_question(session, ctx, config=chat_handler.config, directed=True, companion_only=True):
+            return BLOCK
         runtime = current_companion_service()
         if runtime is not None:
             await runtime.admit_dialogue(session, ctx, directed=True)

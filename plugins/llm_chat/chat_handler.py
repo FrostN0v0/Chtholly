@@ -62,6 +62,7 @@ from .agent_turn_setup import PreparedAgentTurn, prepare_agent_turn
 from .agent_attachments import capture_user_input_images
 from .companion.runtime import record_companion_chat, interrupt_companion_for_input
 from .reaction_feedback import (
+    ReactionFeedback,
     MessageReactionFeedback,
     settle_reaction_update,
     llm_chat_reaction_scope,
@@ -106,8 +107,32 @@ config = plugin_config(LLMChatConfig)
 plug = Plugin.current()
 
 
-plugin.collect_disposes(cancel_active_participant_turns)
+async def close_chat_runtime() -> None:
+    from .questions.runtime import close_question_runtime
+
+    await cancel_active_participant_turns()
+    await close_question_runtime()
+
+
+plugin.collect_disposes(close_chat_runtime)
 plugin.collect_disposes(cancel_pending_evaluations)
+
+
+@plug.dispatch(MessageCreatedEvent).register(priority=825)
+async def on_question_answer(
+    session: Session,
+    ctx: Contexts,
+    is_reply_me: bool = False,
+    is_notice_me: bool = False,
+):
+    from .question_routing import try_resume_question
+
+    if _is_prefixed_command(session.elements.extract_plain_text()):
+        return None
+    directed = await _addressed_to_me(session, is_reply_me, is_notice_me)
+    if await try_resume_question(session, ctx, config=config, directed=directed, companion_only=False):
+        return BLOCK
+    return None
 
 
 @plug.dispatch(MessageCreatedEvent).register(priority=900)
@@ -118,13 +143,20 @@ async def on_chat(session: Session, ctx: Contexts):
 
 
 async def handle_chat_turn(
-    session: Session, ctx: Contexts, *, quiet: bool = False, turn_config: LLMChatConfig | None = None
+    session: Session,
+    ctx: Contexts,
+    *,
+    quiet: bool = False,
+    turn_config: LLMChatConfig | None = None,
+    feedback: ReactionFeedback | None = None,
 ):
     """Share native execution while companion admission remains scope-owned."""
     steering = current_steering()
     if not isinstance(steering, DialogueSteeringState):
         interrupt_companion_for_input(session)
-    reaction = None if quiet else MessageReactionFeedback(session, _LOGGER.warning)
+    reaction = (
+        feedback if feedback is not None else (None if quiet else MessageReactionFeedback(session, _LOGGER.warning))
+    )
     inputs = ImageInputs(warn=_LOGGER.warning)
     with (
         group_delivery_scope(
@@ -138,7 +170,7 @@ async def handle_chat_turn(
         try:
             if reaction is not None:
                 await reaction.set_stage("processing")
-            result = await _run_chat(session, ctx, reaction, turn_config=turn_config)
+            result = await _run_chat(session, ctx, reaction, turn_config=turn_config, allow_failure_reply=not quiet)
             if reaction is not None and not reaction.terminal:
                 await reaction.finish("failed")
             return result
@@ -162,9 +194,10 @@ async def handle_chat_turn(
 async def _run_chat(
     session: Session,
     ctx: Contexts,
-    reaction: MessageReactionFeedback | None,
+    reaction: ReactionFeedback | None,
     *,
     turn_config: LLMChatConfig | None = None,
+    allow_failure_reply: bool = True,
 ):
     active_config = turn_config or config
     model_text = session.elements.extract_plain_text().strip()
@@ -201,7 +234,8 @@ async def _run_chat(
     except Exception as exc:
         _LOGGER.warning(f"user identity resolve failed: {summarize_exception(exc)}")
         if reaction is not None:
-            await send_with_delivery(session, _CHAT_FAILURE_REPLY, None)
+            if allow_failure_reply:
+                await send_with_delivery(session, _CHAT_FAILURE_REPLY, None)
             await reaction.finish("failed")
         return BLOCK
     user_name = identity.display_name
@@ -280,7 +314,13 @@ async def _run_chat(
             )
             raise
     status = await run_prepared_agent_turn(
-        session, ctx, prepared, model_name=model_name, turn_config=active_config, reaction=reaction
+        session,
+        ctx,
+        prepared,
+        model_name=model_name,
+        turn_config=active_config,
+        reaction=reaction,
+        allow_failure_reply=allow_failure_reply,
     )
     if isinstance(steering, DialogueSteeringState):
         steering.status = status
@@ -293,8 +333,9 @@ async def run_prepared_agent_turn(
     prepared: PreparedAgentTurn,
     *,
     model_name: str | None,
-    reaction: MessageReactionFeedback | None = None,
+    reaction: ReactionFeedback | None = None,
     turn_config: LLMChatConfig | None = None,
+    allow_failure_reply: bool = True,
 ) -> str:
     """Run and finalize a prepared chat or scheduled turn; settlement belongs to the caller."""
     active_config = turn_config or config
@@ -344,6 +385,7 @@ async def run_prepared_agent_turn(
                     agent_access=agent_access,
                     resolution=resolution,
                     complete=complete,
+                    native_session=session,
                 )
         except asyncio.CancelledError:
             turn.capture_tool_events()
@@ -360,7 +402,7 @@ async def run_prepared_agent_turn(
                 if reaction is not None:
                     await reaction.finish("partial" if delivery_state.confirmed_deliveries else "failed")
                 return "partial" if delivery_state.confirmed_deliveries else "failed"
-            if reaction is None:
+            if reaction is None or not allow_failure_reply:
                 await turn.preserve_and_rollback()
                 return "failed"
             failure_reply = _MEDIA_FAILURE_REPLY if media_requested else _CHAT_FAILURE_REPLY
@@ -385,7 +427,10 @@ async def run_prepared_agent_turn(
             await turn.preserve_and_rollback()
         raise
     finally:
-        if turn_status not in {"completed", "declined", "silent", "cancelled"} and delivery_state.confirmed_deliveries:
+        if (
+            turn_status not in {"completed", "declined", "silent", "waiting_input", "cancelled"}
+            and delivery_state.confirmed_deliveries
+        ):
             turn_status = "partial"
 
         async def finalize_with_delivery_audit() -> None:

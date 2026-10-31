@@ -47,6 +47,7 @@ from .core.media_delivery import (
 from .core.artifact_access import is_artifact_request
 from .companion.participants import current_companion_participants
 from .core.tool_trace_safety import compact_text
+from .conversation_journal.runtime import stamp_user_input_sources
 
 if TYPE_CHECKING:
     from .agent_turn_setup import PreparedAgentTurn
@@ -112,12 +113,14 @@ def bind_steer_inputs(
     state.request_model_name = model_name
     state.media_request_timeout = captured.media_request_timeout
     own_clauses = request_clauses(original_access.raw_user_text)
+    own_authorized_inputs = [original_access.authorized_work or original_access.raw_user_text]
 
     def refresh_policy(new_text: str = "") -> None:
         trusted_text = "\n;\n".join(own_clauses)
         access = replace(
             original_access,
             raw_user_text=trusted_text,
+            authorized_work="\n\n".join(own_authorized_inputs),
             allow_archived_sessions=_ordered_flag(own_clauses, requests_archived_context),
             allow_payload_delivery=_ordered_flag(own_clauses, requests_tool_payload),
             allow_context_pin=_ordered_flag(own_clauses, requests_context_pin),
@@ -329,6 +332,7 @@ def bind_steer_inputs(
                     created_at=applied_at,
                 )
             inputs.commit_input_audit(session=session)
+            await stamp_user_input_sources(recorder, session)
             if not await recorder.flush():
                 raise SteerInputRejected("input_audit_persistence_failed")
             applied_messages[item.sequence] = message
@@ -336,6 +340,7 @@ def bind_steer_inputs(
                 identity.user_id == original_access.user_id and bool(getattr(state, "directed")(session))
             ):
                 own_clauses.extend(request_clauses(raw_text))
+                own_authorized_inputs.append(raw_text)
                 refresh_policy("\n;\n".join(request_clauses(raw_text)))
             return message
         except SteerInputRejected as exc:

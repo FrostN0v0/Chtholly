@@ -13,11 +13,14 @@ from arclet.entari.event.plugin import PluginLoadedSuccess
 from graia.amnesia.builtins.sqla import SqlalchemyService
 
 from .config import LLMChatConfig
+from .questions import initialize_question_store
 from .agent_migration import migrate_legacy_agent_events
 from .chat_evaluation import resume_relationship_evaluations
+from .image_resources import initialize_image_resource_store
 from .session_manager import migrate_turn_origin_columns
 from .relationships.recovery import recover_unqueued_evidence
 from .relationships.migration import initialize_relationship_store
+from .conversation_journal.store import initialize_journal_store
 
 _LOGGER = log.wrapper("[llm_chat.agent]")
 _CONFIG = plugin_config(LLMChatConfig)
@@ -31,6 +34,9 @@ async def _initialize_store() -> None:
         if _initialized:
             return
         await migrate_turn_origin_columns()
+        await initialize_journal_store()
+        await initialize_image_resource_store()
+        await initialize_question_store()
         imported = await migrate_legacy_agent_events()
         await initialize_relationship_store()
         recovered = await recover_unqueued_evidence(_CONFIG.eval_model or _CONFIG.model or "default")

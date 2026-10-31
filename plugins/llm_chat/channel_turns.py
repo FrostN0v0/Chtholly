@@ -26,12 +26,14 @@ _Handler = Callable[[Session, Contexts], Coroutine[Any, Any, object]]
 class _ActiveParticipantTurn:
     task: asyncio.Task[object]
     state: SteeringState
+    resume_scope_id: int | None = None
 
 
 @dataclass(slots=True, eq=False)
 class _Admission:
     caller: asyncio.Task[Any] | None = None
     ready: asyncio.Event = field(default_factory=asyncio.Event)
+    resume_scope_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -88,6 +90,37 @@ async def cancel_active_participant_turns() -> None:
         await asyncio.gather(*settling, return_exceptions=True)
 
 
+async def cancel_resumed_participant_turns(scope_id: int) -> None:
+    """Cancel only this scope's isolated continuations and waiting answers."""
+    from .steering import current_steering
+    from .companion.runtime import current_companion_service
+
+    runtime = current_companion_service()
+    if runtime is not None:
+        await runtime.dialogues.cancel_isolated(scope_id)
+
+    inherited = current_steering()
+    caller = asyncio.current_task()
+    owned = [active for active in tuple(_ACTIVE_PARTICIPANT_TURNS.values()) if active.resume_scope_id == scope_id]
+    tasks = {active.task for active in owned if active.task is not caller}
+    self_owned = {active.task for active in owned if active.state is inherited}
+    for queue in tuple(_PARTICIPANT_ADMISSIONS.values()):
+        tasks.update(
+            item.caller
+            for item in tuple(queue.waiting)
+            if item.resume_scope_id == scope_id and item.caller is not None and item.caller is not caller
+        )
+    for active in owned:
+        active.state.accepting = False
+        active.state.closed = True
+    for task in tasks - self_owned:
+        if not task.done():
+            task.cancel()
+    settling = tasks - self_owned
+    if settling:
+        await asyncio.gather(*settling, return_exceptions=True)
+
+
 def _release_admission(queue: _ParticipantAdmissionQueue, admission: _Admission) -> None:
     with suppress(ValueError):
         queue.waiting.remove(admission)
@@ -100,10 +133,14 @@ def steer_participant_turn(handler: _Handler) -> _Handler:
 
     @wraps(handler)
     async def wrapped(session: Session, ctx: Contexts) -> object:
+        from .questions.runtime import current_question_resume
+
+        resume = current_question_resume()
+        resume_scope_id = resume.scope_id if resume is not None else None
         scope = participant_scope(session)
         unload_generation = _UNLOAD_GENERATION
         queue = _PARTICIPANT_ADMISSIONS.setdefault(scope, _ParticipantAdmissionQueue())
-        admission = _Admission(caller=asyncio.current_task())
+        admission = _Admission(caller=asyncio.current_task(), resume_scope_id=resume_scope_id)
         owner: asyncio.Task[object] | None = None
         async with queue.lock:
             queue.waiting.append(admission)
@@ -125,11 +162,15 @@ def steer_participant_turn(handler: _Handler) -> _Handler:
                     if active is None:
                         state = SteeringState(session, ctx)
                         owner = asyncio.create_task(_run_participant_turn(handler, session, ctx, state))
-                        _ACTIVE_PARTICIPANT_TURNS[scope] = _ActiveParticipantTurn(owner, state)
+                        _ACTIVE_PARTICIPANT_TURNS[scope] = _ActiveParticipantTurn(owner, state, resume_scope_id)
                         _release_admission(queue, admission)
                         received = False
                     else:
-                        received = active.state.receive(session, ctx)
+                        received = (
+                            resume_scope_id is None
+                            and active.resume_scope_id is None
+                            and active.state.receive(session, ctx)
+                        )
                         if received:
                             _release_admission(queue, admission)
                 if owner is not None:

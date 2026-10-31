@@ -10,6 +10,7 @@ from entari_plugin_database import get_session
 
 from .schema import migrate_evidence_identity
 from ..models import AgentTurn, AgentEvent, MigrationState, RelationshipEvidence
+from ..activity_changes import record_turn_change
 
 _MIGRATION_KEY = "relationship_affect_v1"
 
@@ -58,6 +59,7 @@ async def initialize_relationship_store() -> None:
                 event.payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
                 event.status = "pending"
                 event.effect = "none"
+                await record_turn_change(db, event.turn_id)
         await db.commit()
 
 

@@ -40,6 +40,8 @@ const state = {
   pollTimer: null, pollBusy: false, payload: null, action: null, actionBusy: false,
   newestFirst: true, sessionLoading: false, tabScroll: {},
   channel: null, channelLoad: 0, channelLoading: false, channelError: "",
+  scopeCursor: "", scopeNext: null, scopePrevious: [],
+  sessionCursor: "", sessionNext: null, sessionPrevious: [], inspectionRevision: null,
 };
 
 function node(tag, className = "", text = "") {
@@ -115,6 +117,12 @@ function showError(error) {
 const bridgeOrigin = new URL(document.URL).origin;
 const inFrame = window.parent !== window;
 const bridgeRequests = new Map();
+const bridgeFlights = new Map();
+const maxBridgeReads = 16;
+function finishBridgeFlight(id) {
+  const timer = bridgeFlights.get(id);
+  if (timer !== undefined) { clearTimeout(timer); bridgeFlights.delete(id); }
+}
 let bridgeReady = !inFrame;
 let pageActive = true;
 let pageController = new AbortController();
@@ -137,6 +145,7 @@ window.addEventListener("message", (event) => {
     for (const pending of bridgeRequests.values()) pending.send();
     return;
   }
+  if (Object.hasOwn(message, "error") || Object.hasOwn(message, "result")) finishBridgeFlight(message.id);
   const pending = bridgeRequests.get(message.id);
   if (!pending || !pending.sent) return;
   if (Object.hasOwn(message, "error")) pending.finish(new Error(String(message.error)));
@@ -160,15 +169,17 @@ function bridgeApi(url, options, signal) {
       send() {
         if (pending.sent || !bridgeReady || !bridgeRequests.has(id)) return;
         if (signal.aborted || !pageActive) return pending.finish(abortError());
+        if (options.method === "GET" && bridgeFlights.size >= maxBridgeReads) return pending.finish(new Error("后台读取仍在结束，请稍后重试。"));
         pending.sent = true;
         try {
+          if (options.method === "GET") bridgeFlights.set(id, setTimeout(() => finishBridgeFlight(id), timeout + 10000));
           window.parent.postMessage({ id, method: "api", payload: {
             url, method: options.method, timeout,
             headers: { "Content-Type": "application/json", ...(options.headers || {}) },
             ...(options.body != null ? { data: JSON.parse(options.body) } : {}),
             ...(options.responseType === "blob" ? { responseType: "blob" } : {}),
           } }, bridgeOrigin);
-        } catch (error) { pending.finish(error); }
+        } catch (error) { finishBridgeFlight(id); pending.finish(error); }
       },
     };
     const timer = setTimeout(() => pending.finish(new Error(options.method === "GET"
@@ -248,9 +259,18 @@ function disclosure(title, note = "", className = "") {
   item.append(summary, content);
   return { item, summary, content };
 }
+function lazyBody(item, render) {
+  let rendered = false;
+  item._sessionExpand = () => {
+    if (!item.open || rendered) return;
+    rendered = true; render();
+  };
+  item.addEventListener("toggle", item._sessionExpand);
+}
 function rawDetails(title, value) {
   const item = node("details", "raw-details");
-  item.append(node("summary", "", title), node("pre", "code", text(value)));
+  item.append(node("summary", "", title));
+  lazyBody(item, () => item.append(node("pre", "code", text(value))));
   return item;
 }
 function empty(target, message) { target.replaceChildren(node("p", "empty", message)); }
@@ -258,11 +278,11 @@ function usageDetails(usage) {
   const item = node("details", "usage-details");
   item.dataset.recordKey = "usage";
   item.append(node("summary", "", `Token ${compactTokens(usage?.total_tokens)}${usage?.coverage?.complete === false ? " \xb7 \u90e8\u5206\u7edf\u8ba1" : ""}`));
-  item.append(SessionCharts.usage(usage));
+  lazyBody(item, () => item.append(SessionCharts.usage(usage)));
   return item;
 }
 function personaName(persona) { return persona?.name || "人格未记录"; }
-function selectedBundle() { return { inspection: state.inspection, events: state.events }; }
+function selectedBundle() { return { inspection: state.inspection, events: state.events, revision: state.inspectionRevision, activity: state.inspectedActivity }; }
 function eventByRef(ref, bundle = selectedBundle()) { return bundle.events.find((event) => event.event_ref === ref); }
 function eventTitle(event) { return event?.title || event?.tool || label(event?.event_type); }
 function eventPreview(event) { return typeof event?.preview === "string" ? event.preview : event?.preview?.text; }
@@ -332,9 +352,11 @@ function emotionSnapshot(snapshot, title, key) {
     item.append(node("p", "", emotion.cause ?? "\u539f\u56e0\u672a\u8bb0\u5f55"));
     const evidence = disclosure("\u60c5\u7eea\u8bc1\u636e\u4e0e\u65f6\u95f4", "", "emotion-evidence");
     evidence.item.dataset.detailKey = `${key}:emotion:${index}`;
+    lazyBody(evidence.item, () => {
     evidence.content.append(evidenceLinks(emotion.evidence_turn_ids, `${key}:emotion:${index}`));
     const updated = typeof emotion.updated_at === "number" ? new Date(emotion.updated_at * 1000) : null;
     evidence.content.append(node("p", "muted", `\u66f4\u65b0\u65f6\u95f4\uff1a${updated && Number.isFinite(updated.getTime()) ? updated.toLocaleString() : "\u672a\u8bb0\u5f55"}`));
+    });
     item.append(evidence.item);
     panel.append(item);
   }
@@ -368,65 +390,85 @@ function relationshipPanel() {
   if (shown) {
     const impression = disclosure("\u5173\u7cfb\u5370\u8c61\u4e0e\u60c5\u7eea", (shown.emotions || []).map((emotion) => emotion.name).join(" \xb7 "));
     impression.item.dataset.detailKey = "affect-details";
+    lazyBody(impression.item, () => {
     impression.content.append(snapshotDescription(shown, evaluated ? "\u8bc4\u4f30\u540e\u5370\u8c61" : "\u751f\u6210\u524d\u5370\u8c61"));
     const feelings = node("div", "affect-comparison");
     if (evaluated) feelings.append(emotionSnapshot(evaluation.before, "\u8bc4\u4f30\u524d\u60c5\u7eea", "before"));
     feelings.append(emotionSnapshot(shown, evaluated ? "\u8bc4\u4f30\u540e\u60c5\u7eea" : "\u751f\u6210\u65f6\u60c5\u7eea", "after"));
     impression.content.append(feelings);
+    });
     panel.append(impression.item);
   }
   if (evaluation || snapshot) {
     const evidence = disclosure("\u8bc1\u636e\u4e0e\u539f\u59cb\u8bb0\u5f55", count ? `${count} \u8f6e\u8bc1\u636e` : "");
     evidence.item.dataset.detailKey = "evaluation-evidence";
+    lazyBody(evidence.item, () => {
     if (evaluation) {
       evidence.content.append(evidenceLinks(evaluation.evidence_turn_ids, evaluation.event_ref));
       evidence.content.append(node("p", "muted", `\u8bc4\u4f30\u6a21\u578b ${evaluation.model || "\u672a\u8bb0\u5f55"} \xb7 ${date(evaluation.finished_at)}`), eventButton(evaluation.event_ref, "\u5b8c\u6574\u8bc4\u4f30\u8bb0\u5f55"));
     }
     const generation = state.events.find((event) => event.event_type === "persona_state");
     if (generation) evidence.content.append(eventButton(generation.event_ref, "\u751f\u6210\u65f6\u5feb\u7167", "relationship"));
+    });
     panel.append(evidence.item);
   }
   const legacy = state.events.find((event) => event.event_type === "persona_state");
   if (!snapshot && !evaluated && legacy?.persona?.relation?.length) {
     const old = disclosure("\u5386\u53f2\u5173\u7cfb\u8bb0\u5f55");
     old.item.dataset.detailKey = "legacy-relation";
+    lazyBody(old.item, () => {
     for (const row of legacy.persona.relation) old.content.append(node("p", "", `${row.label}\uff1a${row.value}`));
     old.content.append(eventButton(legacy.event_ref, "\u5b8c\u6574\u5386\u53f2\u5feb\u7167"));
+    });
     panel.append(old.item);
   }
   if (view.engagement) {
     const history = disclosure("\u5386\u53f2\u56de\u5e94\u610f\u5411", view.engagement.level_label || "");
     history.item.dataset.detailKey = "legacy-engagement";
+    lazyBody(history.item, () => {
     history.content.append(node("p", "", view.engagement.tone || ""));
     const event = state.events.find((item) => item.event_type === "engagement_decision");
     history.content.append(eventButton(event?.event_ref, "\u5b8c\u6574\u5386\u53f2\u610f\u5411"));
+    });
     panel.append(history.item);
   }
   return panel;
 }
 
-async function loadScopes() {
+async function loadScopes(cursor = state.scopeCursor, direction = "refresh") {
   const generation = ++state.scopeLoad;
   status("正在同步…");
-  const result = await request("/scopes?limit=500");
+  const query = new URLSearchParams({ limit: "40", ...(cursor ? { cursor } : {}) });
+  const result = await request(`/scopes?${query}`);
   if (generation !== state.scopeLoad) return;
+  if (direction === "next") state.scopePrevious.push(state.scopeCursor);
+  else if (direction === "previous") state.scopePrevious.pop();
+  state.scopeCursor = cursor || ""; state.scopeNext = result.next_cursor || null;
   const oldScope = state.scope?.scope_ref;
   const previousView = $("sessions-workspace").dataset.view;
   state.scopes = result.items || [];
   $("scope-select").replaceChildren();
   for (const scope of state.scopes) {
     const option = node("option", "", scope.channel_name || scope.display_name || scope.channel_id || "未命名频道");
-    option.value = scope.scope_ref;
-    $("scope-select").append(option);
+    option.value = scope.scope_ref; $("scope-select").append(option);
   }
   state.scope = state.scopes.find((scope) => scope.scope_ref === oldScope) || state.scopes[0] || null;
-  if (oldScope !== state.scope?.scope_ref) { state.sessions = []; state.session = null; state.channel = null; }
+  if (oldScope !== state.scope?.scope_ref) {
+    state.sessions = []; state.session = null; state.channel = null;
+    state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
+  }
   $("scope-select").value = state.scope?.scope_ref || "";
-  renderScope();
+  renderScope(); renderNavigationControls();
   if (!await loadSessions(state.session?.session_ref) || generation !== state.scopeLoad) return;
   if (oldScope === state.scope?.scope_ref && previousView === "list") $("sessions-workspace").dataset.view = "list";
-  await loadChannelOverview();
-  if (generation === state.scopeLoad) status(state.scopes.length ? "\u5df2\u540c\u6b65" : "\u6682\u65e0\u804a\u5929\u8303\u56f4");
+  if (generation === state.scopeLoad) status(state.scopes.length ? "已同步" : "暂无聊天范围");
+}
+function renderNavigationControls() {
+  $("scope-previous").disabled = !state.scopePrevious.length;
+  $("scope-next").disabled = !state.scopeNext;
+  $("session-previous").disabled = !state.sessionPrevious.length || state.sessionLoading;
+  $("session-next").disabled = !state.sessionNext || state.sessionLoading;
+  $("session-page").textContent = `第 ${state.sessionPrevious.length + 1} 页`;
 }
 function renderScope() {
   const scope = state.scope;
@@ -479,6 +521,9 @@ async function loadChannelOverview() {
 }
 async function openNativeEvidence(turnRef) {
   evidenceController?.abort();
+  const previous = $("native-dialog").dataset.turnRef;
+  if (previous) activity.pin(previous, false);
+  $("native-dialog").dataset.turnRef = turnRef; activity.pin(turnRef, true);
   const controller = new AbortController();
   evidenceController = controller;
   $("native-title").textContent = "\u539f\u751f\u8f6e\u6b21\u8bc1\u636e";
@@ -497,23 +542,28 @@ async function openNativeEvidence(turnRef) {
   }
 }
 
-async function loadSessions(preferredRef = "") {
+async function loadSessions(preferredRef = "", cursor = state.sessionCursor, direction = "refresh") {
   stopPolling();
   const generation = ++state.sessionLoad;
   const scope = state.scope;
-  const result = scope ? await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?limit=500&purpose=chat`) : { items: [] };
+  const query = new URLSearchParams({ limit: "40", purpose: "chat", ...(cursor ? { cursor } : {}) });
+  const result = scope ? await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`) : { items: [] };
   if (generation !== state.sessionLoad || scope !== state.scope) return false;
+  if (direction === "next") state.sessionPrevious.push(state.sessionCursor);
+  else if (direction === "previous") state.sessionPrevious.pop();
+  else if (direction === "reset") state.sessionPrevious = [];
+  state.sessionCursor = cursor || ""; state.sessionNext = result.next_cursor || null;
   state.sessions = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
   const selected = state.sessions.find((item) => item.session_ref === preferredRef)
     || state.sessions.find((item) => item.status === "active") || state.sessions[0] || null;
+  renderNavigationControls();
   if (selected && selected.session_ref === state.session?.session_ref) {
     state.session = selected;
     const navigation = state.navigation;
     const [detail] = await Promise.all([request(`/sessions/${encodeURIComponent(selected.session_ref)}`), activity.refresh()]);
     if (navigation !== state.navigation || scope !== state.scope) return false;
     state.detail = detail.item;
-    refreshPanels(); startPolling();
-    return true;
+    refreshPanels(); startPolling(); return true;
   }
   return selectSession(selected);
 }
@@ -521,7 +571,7 @@ function renderSessions() { $("session-count").textContent = `(${state.sessions.
 async function selectSession(session) {
   if (session && session.session_ref === state.session?.session_ref && state.detail) {
     $("sessions-workspace").dataset.view = "detail";
-    activity.resume(); startPolling();
+    activity.setActive($("tab-io").getAttribute("aria-selected") === "true"); startPolling();
     return true;
   }
   stopPolling();
@@ -529,6 +579,8 @@ async function selectSession(session) {
   const generation = beginNavigation();
   state.session = session;
   state.detail = null; state.turn = null; state.inspection = null; state.inspectedActivity = null; state.events = [];
+  state.inspectionRevision = null;
+  for (const id of ["timeline-view", "context-view", "relationship-view", "turn-overview"]) { $(id).replaceChildren(); delete $(id).dataset.revision; }
   state.sessionLoading = Boolean(session);
   state.tabScroll = {};
   delete document.querySelector(".inspector").dataset.activeTab;
@@ -551,6 +603,7 @@ function renderSession() {
   const container = $("session-detail");
   container.replaceChildren();
   $("session-details-button").disabled = !state.scope;
+  if (!$("session-dialog").open) return;
   if (!state.detail) {
     if (state.sessionLoading) empty(container, "\u6b63\u5728\u8bfb\u53d6\u4f1a\u8bdd\u2026");
     return;
@@ -564,34 +617,50 @@ function renderSession() {
   usage.append(SessionCharts.usage(detail.usage));
   container.append(usage);
   const context = disclosure("\u4e0a\u4e0b\u6587\u4e0e\u4f1a\u8bdd\u4ea4\u63a5", detail.model || "\u6a21\u578b\u672a\u8bb0\u5f55");
+  lazyBody(context.item, () => {
   context.content.append(SessionContent.value(detail.context ?? "\u4e0a\u4e0b\u6587\u672a\u8bb0\u5f55"));
   if (detail.handoff && Object.keys(detail.handoff).length) context.content.append(SessionContent.value(detail.handoff));
+  });
   container.append(context.item);
   const anchors = disclosure("\u56fa\u5b9a\u4e8b\u4ef6", `${detail.anchors?.length || 0} \u9879`);
+  lazyBody(anchors.item, () => {
   for (const anchor of detail.anchors || []) {
     const row = node("div", "anchor-row");
     row.append(eventButton(anchor.event_ref, anchor.label || "\u56fa\u5b9a\u4e8b\u4ef6"), button("\u53d6\u6d88\u56fa\u5b9a", () => confirmUnpin(anchor)));
     anchors.content.append(row);
   }
   if (!detail.anchors?.length) anchors.content.append(node("p", "muted", "\u6682\u65e0\u56fa\u5b9a\u4e8b\u4ef6"));
+  });
   container.append(anchors.item, rawDetails("\u539f\u59cb\u4f1a\u8bdd\u6570\u636e", detail));
 }
 function inspectBundle(bundle) {
-  state.inspection = bundle.inspection;
-  state.inspectedActivity = bundle.activity || null;
-  state.events = bundle.events;
-  state.turn = bundle.inspection.turn;
-  refreshPanels();
+  if (!bundle?.inspection?.turn) return;
+  const revision = bundle.activity?.revision ?? bundle.revision;
+  const same = state.turn?.turn_ref === bundle.inspection.turn.turn_ref && state.inspectionRevision === revision;
+  state.inspection = bundle.inspection; state.inspectedActivity = bundle.activity || null;
+  state.events = bundle.events || []; state.turn = bundle.inspection.turn; state.inspectionRevision = revision;
+  activity.select(state.turn.turn_ref);
+  if (!same) refreshPanels();
 }
 function renderTurns() {
   $("turn-order-button").textContent = state.newestFirst ? "\u6700\u65b0\u5728\u4e0a" : "\u6700\u65e9\u5728\u4e0a";
   $("turn-order-button").setAttribute("aria-pressed", String(state.newestFirst));
   sessionTree.render($("turn-list"), { scope: state.scope, sessions: state.sessions, session: state.session, newestFirst: state.newestFirst });
+  renderNavigationControls();
+}
+function messageTimelineCoverage(turn) {
+  const directions = turn?.message_directions_in_timeline;
+  const refs = turn?.message_event_refs;
+  return {
+    incoming: directions?.incoming === true,
+    outgoing: directions?.outgoing === true,
+    incomingRefs: Array.isArray(refs?.incoming) ? refs.incoming : undefined,
+    outgoingRefs: Array.isArray(refs?.outgoing) ? refs.outgoing : undefined,
+  };
 }
 async function fetchTurn(turnRef, options = {}) {
-  const ref = encodeURIComponent(turnRef);
-  const [inspection, events] = await Promise.all([request(`/turns/${ref}/inspection`, options), request(`/turns/${ref}/events`, options)]);
-  return { inspection: inspection.item, events: events.items || [] };
+  const result = await request(`/turns/${encodeURIComponent(turnRef)}/bundle`, options);
+  return { inspection: result.inspection, events: result.events || [], revision: result.revision };
 }
 function renderOverview(inspection) {
   const target = $("turn-overview");
@@ -645,33 +714,49 @@ function renderOverview(inspection) {
 }
 function renderWorkspace() {
   const header = $("turn-header");
-  header.replaceChildren(node("h2", "", state.session ? `\u4f1a\u8bdd #${state.session.sequence}` : "\u5bf9\u8bdd\u8bb0\u5f55"));
-  $("tab-io").textContent = "\u5bf9\u8bdd\u8bb0\u5f55";
+  header.replaceChildren(node("h2", "", state.session ? `会话 #${state.session.sequence}` : "对话记录"));
+  $("tab-io").textContent = "对话记录";
   $("collapse-details-button").disabled = !state.session;
   $("overview-toggle").disabled = !state.inspection;
-  const selectedTab = tabs.find((tab) => tab.getAttribute("aria-selected") === "true");
-  $("inspection-label").textContent = (selectedTab || $("tab-io")).textContent;
-  if (!state.inspection) {
-    $("turn-overview").replaceChildren();
-    for (const id of ["timeline-view", "context-view", "relationship-view"]) empty($(id), "\u8bf7\u5728\u5bf9\u8bdd\u4e2d\u9009\u62e9\u8981\u68c0\u67e5\u7684\u8f6e\u6b21\u3002");
-    return;
-  }
-  header.append(node("p", "turn-identifier", `\u68c0\u67e5\u8f6e\u6b21 ${state.turn.turn_ref}`));
-  renderOverview(state.inspection);
-  renderTimeline(); renderContext();
-  $("relationship-view").replaceChildren(relationshipPanel());
+  const selectedTab = tabs.find((tab) => tab.getAttribute("aria-selected") === "true") || $("tab-io");
+  $("inspection-label").textContent = selectedTab.textContent;
+  if (state.inspection) header.append(node("p", "turn-identifier", `检查轮次 ${state.turn.turn_ref}`));
+  renderActivePanel();
+  if (document.querySelector(".inspector").dataset.overviewOpen === "true") renderActiveOverview();
+}
+function renderActiveOverview() {
+  const target = $("turn-overview");
+  const revision = `${state.turn?.turn_ref || ""}:${state.inspectionRevision ?? ""}`;
+  if (target.dataset.revision === revision) return;
+  if (state.inspection) renderOverview(state.inspection); else target.replaceChildren();
+  target.dataset.revision = revision;
+}
+function renderActivePanel() {
+  const tab = tabs.find((item) => item.getAttribute("aria-selected") === "true") || $("tab-io");
+  if (tab.dataset.tab === "io") return;
+  const target = $(`${tab.dataset.tab}-view`);
+  const revision = `${state.turn?.turn_ref || ""}:${state.inspectionRevision ?? ""}`;
+  if (target.dataset.revision === revision) return;
+  if (!state.inspection) empty(target, "请在对话中选择要检查的轮次。");
+  else if (tab.dataset.tab === "timeline") renderTimeline();
+  else if (tab.dataset.tab === "context") renderContext();
+  else target.replaceChildren(relationshipPanel());
+  target.dataset.revision = revision;
 }
 function callPanel(title, preview, ref, { path = "", mode = "result", folded = false, bundle = selectedBundle() } = {}) {
   const panel = node(folded ? "details" : "div", "call-panel");
   if (folded) panel.dataset.detailKey = "request-messages";
   const heading = node(folded ? "summary" : "div", "call-panel-heading");
   heading.append(node("h4", "", title), eventButton(ref, "\u5b8c\u6574\u8bb0\u5f55", path, bundle));
-  const display = preview?.kind === "messages" ? preview.items : preview?.kind === "value" ? preview.value : preview;
-  const value = !ref ? "\u672c\u8f6e\u672a\u8bb0\u5f55" : display ?? "\u6458\u8981\u672a\u8bb0\u5f55";
-  const body = SessionContent.invocation(value, mode);
-  body.dataset.detailKey = title;
-  panel.append(heading, body);
-  if (preview?.truncated) panel.append(node("p", "partial-notice", "\u6458\u8981\u5df2\u622a\u65ad"));
+  panel.append(heading);
+  const render = () => {
+    const display = preview?.kind === "messages" ? preview.items : preview?.kind === "value" ? preview.value : preview;
+    const value = !ref ? "本轮未记录" : display ?? "摘要未记录";
+    const body = SessionContent.invocation(value, mode); body.dataset.detailKey = title;
+    panel.append(body);
+    if (preview?.truncated) panel.append(node("p", "partial-notice", "摘要已截断"));
+  };
+  if (folded) lazyBody(panel, render); else render();
   return panel;
 }
 function traceIcon(kind) {
@@ -703,11 +788,13 @@ function modelCard(call, index, bundle = selectedBundle()) {
   meta.append(node("span", "record-duration", duration(call.duration_ms)));
   if (call.usage) meta.append(node("span", "record-usage", `\u2191${compactTokens(call.usage.input_tokens)} \u2193${compactTokens(call.usage.output_tokens)}`));
   summary.append(meta);
+  lazyBody(item, () => {
   content.append(
     callPanel("\u6a21\u578b\u8f93\u51fa", call.output_display ?? call.output_preview, call.response_event_ref, { mode: "model", bundle }),
     callPanel("\u8bf7\u6c42\u6d88\u606f", call.input_display ?? call.input_preview, call.request_event_ref, { mode: "model", folded: true, bundle }),
     rawDetails("\u8bf7\u6c42\u4fe1\u606f", { request_id: call.request_id, request_event_ref: call.request_event_ref, response_event_ref: call.response_event_ref, attempt: call.attempt, capture_status: call.capture_status, usage: call.usage }),
   );
+  });
   return item;
 }
 function toolCard(call, index, includeDeliveries = true, bundle = selectedBundle()) {
@@ -720,7 +807,11 @@ function toolCard(call, index, includeDeliveries = true, bundle = selectedBundle
   if (call.status !== "succeeded") meta.append(badge(call.status));
   meta.append(node("span", "record-duration", duration(call.duration_ms)));
   summary.append(meta);
-  if (includeDeliveries) for (const delivery of deliveries) content.append(deliveryCard(delivery, `tool-delivery:${delivery.event_ref}`, bundle));
+  lazyBody(item, () => {
+  const coverage = messageTimelineCoverage(bundle.activity?.turn || bundle.inspection?.turn);
+  if (includeDeliveries && !coverage.outgoing) for (const delivery of deliveries) {
+    if (!coverage.outgoingRefs?.includes(delivery.event_ref)) content.append(deliveryCard(delivery, `tool-delivery:${delivery.event_ref}`, bundle));
+  }
   if (call.delivery_source === "legacy_incomplete") content.append(node("p", "muted", "\u65e7\u8bb0\u5f55\u7f3a\u5c11\u72ec\u7acb\u9001\u8fbe\u51ed\u636e"));
   const panels = node("div", "call-panels");
   const argumentsPanel = callPanel("\u53c2\u6570", call.arguments_display ?? call.arguments_preview, call.call_event_ref, { path: call.arguments_path || "", mode: "arguments", bundle });
@@ -732,6 +823,7 @@ function toolCard(call, index, includeDeliveries = true, bundle = selectedBundle
   if (call.images?.length) content.append(node("h4", "", "\u5de5\u5177\u9644\u4ef6"));
   appendImages(content, { event_ref: call.result_event_ref, images: call.images });
   content.append(rawDetails("\u6267\u884c\u8bb0\u5f55", { effect: call.effect, evidence: call.evidence, execution_ref: call.execution_ref, call_event_ref: call.call_event_ref, result_event_ref: call.result_event_ref }));
+  });
   return item;
 }
 function timelineCalls(includeDeliveries = true, bundle = selectedBundle()) {
@@ -752,11 +844,13 @@ function renderTimeline() {
   for (const call of calls) target.append(call.card());
   const audit = node("details", "audit-list");
   audit.append(node("summary", "", `原始审计事件（${state.events.length}）`));
+  lazyBody(audit, () => {
   for (const event of state.events) {
     const row = node("div", "audit-row");
     row.append(eventButton(event.event_ref, eventTitle(event)), badge(event.status || event.effect), node("span", "muted", date(event.created_at)));
     audit.append(row);
   }
+  });
   target.append(audit);
 }
 function renderContext() {
@@ -771,6 +865,7 @@ function renderContext() {
   overview.append(node("p", "", `${personaName(state.inspection.persona)} · ${label(context.capture_status || "not_recorded")}`), links);
   target.append(overview);
   const budgets = disclosure("\u4e0a\u4e0b\u6587\u9884\u7b97");
+  lazyBody(budgets.item, () => {
   const values = context.budgets;
   if (values && Object.keys(values).length) {
     const list = node("dl", "fields");
@@ -782,12 +877,14 @@ function renderContext() {
     budgets.content.append(list);
   } else budgets.content.append(node("p", "muted", "本轮未记录"));
   budgets.content.append(eventButton(ref, "预算原始记录", "budgets"));
+  });
   target.append(budgets.item);
   const selection = disclosure("\u5386\u53f2\u9009\u62e9");
-  selection.content.append(SessionContent.value(context.selection ?? "\u672a\u8bb0\u5f55"), eventButton(ref, "\u5b8c\u6574\u9009\u62e9\u8bb0\u5f55", "selection"));
+  lazyBody(selection.item, () => selection.content.append(SessionContent.value(context.selection ?? "未记录"), eventButton(ref, "完整选择记录", "selection")));
   target.append(selection.item);
   const blockCount = Array.isArray(context.blocks) ? `${context.blocks.length} 个命名块` : "命名块未记录";
   const blocks = disclosure("注入内容", blockCount);
+  lazyBody(blocks.item, () => {
   if (!Array.isArray(context.blocks)) blocks.content.append(node("p", "muted", "本轮未记录命名块"));
   else if (!context.blocks.length) blocks.content.append(node("p", "muted", "已记录：无命名注入块"));
   else for (const [index, block] of context.blocks.entries()) {
@@ -797,58 +894,98 @@ function renderContext() {
     blocks.content.append(row);
   }
   blocks.content.append(eventButton(ref, "全部注入块", "blocks"));
+  });
   target.append(blocks.item);
 }
 const attachmentCache = new Map();
 const attachmentQueue = new Set();
 const attachmentConsumers = new WeakMap();
+const attachmentThumbs = new Set();
 const imageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const maxImageBytes = 6 * 1024 * 1024;
+const maxAttachmentBytes = 24 * 1024 * 1024;
+const maxAttachmentEntries = 24;
 let attachmentLoads = 0;
 const attachmentVisibility = new IntersectionObserver((entries) => {
   for (const { target, isIntersecting } of entries) {
-    if (!isIntersecting) continue;
-    attachmentVisibility.unobserve(target);
-    const entry = attachmentConsumers.get(target);
-    if (entry && attachmentCache.get(entry.path) === entry && !entry.url && !entry.error && !entry.loading) attachmentQueue.add(entry);
+    const consumer = attachmentConsumers.get(target);
+    if (!consumer) continue;
+    consumer.visible = isIntersecting && Boolean(target.getClientRects().length);
+    if (consumer.visible && !consumer.explicit) attachThumbnail(target);
+    else if (!consumer.visible) detachThumbnail(target);
   }
   pumpAttachments();
 }, { rootMargin: "200px" });
 const attachmentRemoval = new MutationObserver(() => {
-  for (const entry of attachmentCache.values()) {
-    for (const thumb of entry.consumers.keys()) {
-      if (!thumb.isConnected) {
-        attachmentVisibility.unobserve(thumb);
-        entry.consumers.delete(thumb);
-      }
-    }
-    if (!entry.consumers.size) releaseAttachment(entry);
+  for (const thumb of attachmentThumbs) {
+    if (thumb.isConnected) continue;
+    detachThumbnail(thumb); attachmentVisibility.unobserve(thumb); attachmentThumbs.delete(thumb);
   }
+  trimAttachments();
 });
 attachmentRemoval.observe(document.body, { childList: true, subtree: true });
 
 function releaseAttachment(entry) {
-  attachmentCache.delete(entry.path);
-  attachmentQueue.delete(entry);
-  entry.controller.abort();
-  for (const thumb of entry.consumers.keys()) attachmentVisibility.unobserve(thumb);
+  attachmentCache.delete(entry.path); attachmentQueue.delete(entry); entry.controller.abort();
+  for (const thumb of entry.consumers) {
+    const consumer = attachmentConsumers.get(thumb);
+    if (!consumer) continue;
+    consumer.entry = null; consumer.img.removeAttribute("src");
+    consumer.caption.textContent = "点击读取图片";
+  }
   entry.consumers.clear();
-  if (entry.url) {
-    if ($("image-preview").getAttribute("src") === entry.url) {
-      $("image-preview").removeAttribute("src");
-      if ($("image-dialog").open) $("image-dialog").close();
-    }
-    URL.revokeObjectURL(entry.url);
-    entry.url = null;
+  if (entry.url) { URL.revokeObjectURL(entry.url); entry.url = null; }
+}
+function trimAttachments() {
+  let bytes = [...attachmentCache.values()].reduce((total, entry) => total + entry.bytes, 0);
+  const entries = [...attachmentCache.values()].sort((a, b) => Number(Boolean(a.consumers.size)) - Number(Boolean(b.consumers.size)));
+  for (const entry of entries) {
+    if (attachmentCache.size <= maxAttachmentEntries && bytes <= maxAttachmentBytes) break;
+    if (entry.url && $("image-dialog").open && $("image-preview").getAttribute("src") === entry.url) continue;
+    bytes -= entry.bytes; releaseAttachment(entry);
   }
 }
 function disposeAttachments() {
+  if ($("image-dialog").open) $("image-dialog").close();
+  $("image-preview").removeAttribute("src");
   for (const entry of attachmentCache.values()) releaseAttachment(entry);
 }
-function renderAttachment(entry, thumb, img) {
-  thumb.disabled = !entry.url || entry.error;
-  if (entry.error) img.replaceWith(node("span", "muted", "图片不可用"));
-  else if (entry.url) img.src = entry.url;
+function detachThumbnail(thumb) {
+  const consumer = attachmentConsumers.get(thumb);
+  if (!consumer?.entry) return;
+  const entry = consumer.entry;
+  entry.consumers.delete(thumb); consumer.entry = null; consumer.img.removeAttribute("src");
+  if (!entry.consumers.size && !entry.url) releaseAttachment(entry);
+}
+function showAttachment(thumb) {
+  const consumer = attachmentConsumers.get(thumb);
+  const entry = consumer?.entry;
+  if (!entry?.url || !thumb.isConnected || !pageActive || document.hidden) return;
+  consumer.wantPreview = false;
+  $("image-title").textContent = consumer.title;
+  $("image-preview").src = entry.url; $("image-preview").alt = consumer.title;
+  $("image-caption").textContent = consumer.description;
+  if (!$("image-dialog").open) $("image-dialog").showModal();
+}
+function renderAttachment(entry, thumb) {
+  const consumer = attachmentConsumers.get(thumb);
+  if (!consumer || consumer.entry !== entry) return;
+  thumb.disabled = entry.error;
+  consumer.caption.textContent = entry.error ? "图片不可用" : entry.url ? short(consumer.title, 40) : "正在读取图片…";
+  if (entry.url) consumer.img.src = entry.url;
+  if (consumer.wantPreview && entry.url) showAttachment(thumb);
+}
+function attachThumbnail(thumb) {
+  const consumer = attachmentConsumers.get(thumb);
+  if (!consumer || !thumb.isConnected || !pageActive || document.hidden || !thumb.getClientRects().length) return;
+  let entry = attachmentCache.get(consumer.path);
+  if (!entry) {
+    entry = { path: consumer.path, controller: new AbortController(), consumers: new Set(), url: null, bytes: 0, error: false, loading: false };
+  } else attachmentCache.delete(consumer.path);
+  attachmentCache.set(consumer.path, entry); consumer.entry = entry; entry.consumers.add(thumb);
+  renderAttachment(entry, thumb);
+  if (!entry.url && !entry.error && !entry.loading) attachmentQueue.add(entry);
+  trimAttachments(); pumpAttachments();
 }
 async function loadAttachment(entry) {
   try {
@@ -861,39 +998,49 @@ async function loadAttachment(entry) {
       : prefix.startsWith("GIF87a") || prefix.startsWith("GIF89a") ? "image/gif"
       : prefix.startsWith("RIFF") && prefix.slice(8, 12) === "WEBP" ? "image/webp" : "";
     if (mime !== blob.type) throw new Error("图片附件类型不匹配");
-    if (!pageActive || entry.controller.signal.aborted || attachmentCache.get(entry.path) !== entry) return;
-    entry.url = URL.createObjectURL(blob);
+    if (!pageActive || document.hidden || entry.controller.signal.aborted || attachmentCache.get(entry.path) !== entry) return;
+    entry.bytes = blob.size; entry.url = URL.createObjectURL(blob);
   } catch (error) {
     if (attachmentCache.get(entry.path) !== entry || error?.name === "AbortError") return;
     entry.error = true;
   }
-  for (const [thumb, img] of entry.consumers) if (thumb.isConnected) renderAttachment(entry, thumb, img);
+  for (const thumb of entry.consumers) if (thumb.isConnected) renderAttachment(entry, thumb);
+  trimAttachments();
 }
 function pumpAttachments() {
   while (pageActive && !document.hidden && attachmentLoads < 4 && attachmentQueue.size) {
-    const entry = attachmentQueue.values().next().value;
-    attachmentQueue.delete(entry);
-    if (attachmentCache.get(entry.path) !== entry || entry.loading || entry.url || entry.error) continue;
-    entry.loading = true;
-    ++attachmentLoads;
-    loadAttachment(entry).finally(() => {
-      entry.loading = false;
-      --attachmentLoads;
-      pumpAttachments();
-    });
+    const entry = attachmentQueue.values().next().value; attachmentQueue.delete(entry);
+    if (attachmentCache.get(entry.path) !== entry || !entry.consumers.size || entry.loading || entry.url || entry.error) continue;
+    entry.loading = true; ++attachmentLoads;
+    loadAttachment(entry).finally(() => { entry.loading = false; --attachmentLoads; pumpAttachments(); });
   }
+}
+function refreshVisibleAttachments() {
+  for (const thumb of attachmentThumbs) {
+    if (!thumb.isConnected || !thumb.getClientRects().length || document.hidden) detachThumbnail(thumb);
+    attachmentVisibility.unobserve(thumb);
+    if (thumb.isConnected && !document.hidden) attachmentVisibility.observe(thumb);
+  }
+}
+function attachmentThumbnail(path, title, description = "", explicit = false) {
+  const thumb = button("", () => {
+    const consumer = attachmentConsumers.get(thumb);
+    consumer.wantPreview = true; attachThumbnail(thumb); showAttachment(thumb);
+  }, "image-button");
+  const img = node("img"); img.alt = title; img.loading = "lazy";
+  const caption = node("span", "muted", explicit ? "点击读取保存图片" : short(title, 40));
+  thumb.append(img, caption); thumb.title = title; thumb.dataset.focusKey = `image:${path}`;
+  attachmentConsumers.set(thumb, { path, title, description, img, caption, entry: null, visible: false, explicit, wantPreview: false });
+  attachmentThumbs.add(thumb); attachmentVisibility.observe(thumb);
+  img.addEventListener("error", () => { img.removeAttribute("src"); caption.textContent = "图片不可用"; thumb.disabled = true; });
+  return thumb;
 }
 function appendImages(target, event) {
   if (!event?.images?.length || typeof event.event_ref !== "string") return;
   const grid = node("div", "images");
   for (const image of event.images) {
     if (image.status === "unrecorded" || image.status === "unavailable") {
-      const label = image.name || image.label || "Image";
-      const status = image.status === "unavailable" ? "\u539f\u56fe\u4e0d\u53ef\u7528" : "\u56fe\u7247\u5ba1\u8ba1\u672a\u8bb0\u5f55";
-      const placeholder = node("div", "image-button");
-      placeholder.append(node("span", "muted", status), node("span", "muted", short(label, 40)));
-      grid.append(placeholder);
-      continue;
+      grid.append(node("span", "image-button muted", image.status === "unavailable" ? "原图不可用" : "图片审计未记录")); continue;
     }
     let source;
     try {
@@ -904,32 +1051,18 @@ function appendImages(target, event) {
         || !source.pathname.startsWith(prefix) || !/^(?:input|reference|output)_[0-9a-f]{32}$/.test(source.pathname.slice(prefix.length))) continue;
       if (image.bytes > maxImageBytes || (image.mime && !imageTypes.has(image.mime))) continue;
     } catch { continue; }
-    const path = source.pathname.slice(apiBase.length);
-    let entry = attachmentCache.get(path);
-    if (!entry) {
-      entry = { path, controller: new AbortController(), consumers: new Map(), url: null, error: false, loading: false };
-      attachmentCache.set(path, entry);
-    }
-    const imageLabel = image.name || image.label || image.meaning || "事件关联图片";
-    const thumb = button("", () => {
-      if (!entry.url || entry.error || attachmentCache.get(path) !== entry || !thumb.isConnected) return;
-      $("image-title").textContent = imageLabel;
-      $("image-preview").src = entry.url;
-      $("image-preview").alt = imageLabel;
-      $("image-caption").textContent = image.text || image.meaning || "";
-      $("image-dialog").showModal();
-    }, "image-button");
-    thumb.title = imageLabel;
-    thumb.dataset.focusKey = `image:${target.closest("[data-record-key]")?.dataset.recordKey || ""}:${source.pathname}`;
-    const img = node("img");
-    img.alt = imageLabel; img.loading = "lazy";
-    img.addEventListener("error", () => { thumb.disabled = true; img.replaceWith(node("span", "muted", "图片不可用")); });
-    thumb.append(img, node("span", "muted", short(imageLabel, 40)));
-    entry.consumers.set(thumb, img);
-    attachmentConsumers.set(thumb, entry);
-    renderAttachment(entry, thumb, img);
-    if (!entry.url && !entry.error) attachmentVisibility.observe(thumb);
-    grid.append(thumb);
+    grid.append(attachmentThumbnail(source.pathname.slice(apiBase.length), image.name || image.label || image.meaning || "事件关联图片", image.text || image.meaning || ""));
+  }
+  target.append(grid);
+}
+function appendJournalImages(target, record, sessionRef, messageRef) {
+  if (!record?.images?.length || typeof messageRef !== "string") return;
+  const grid = node("div", "images journal-images");
+  for (const image of record.images) {
+    if (!Number.isInteger(image.index) || image.index < 0) continue;
+    if (image.available !== true) { grid.append(node("span", "image-button muted", "保存图片不可用")); continue; }
+    const path = `/sessions/${encodeURIComponent(sessionRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}`;
+    grid.append(attachmentThumbnail(path, `保存图片 ${image.index + 1}`, "原消息的私有归档附件；仅在显式点击时读取。", true));
   }
   target.append(grid);
 }
@@ -1025,6 +1158,7 @@ function inputCard(event, index, steering, bundle = selectedBundle(), host = fal
 function renderNativeFlow(bundle, { background = false, includeReview = true, destination = "" } = {}) {
   const { inspection, events } = bundle;
   const turn = inspection.turn;
+  const coverage = messageTimelineCoverage(bundle.activity?.turn || turn);
   const flow = node("div", "conversation-flow");
   flow.dataset.recordKey = turn.turn_ref;
   if (destination) flow.append(node("p", "partial-notice", destination));
@@ -1033,7 +1167,8 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
   const applied = new Set(events.filter((event) => event.event_type === "user_input" && event.steering).map((event) => event.steering.sequence));
   const checkpoints = new Map(events.filter((event) => event.event_type === "steer_checkpoint" && event.steering).map((event) => [event.steering.sequence, event.steering]));
   const inputs = events.filter((event) => event.event_type === "user_input" || (event.event_type === "steer_received" && event.steering && !applied.has(event.steering.sequence)));
-  const rows = reflection ? [] : inputs.map((event, index) => ({
+  const visibleInputs = coverage.incoming ? [] : inputs.filter((event) => !coverage.incomingRefs?.includes(event.event_ref));
+  const rows = reflection ? [] : visibleInputs.map((event, index) => ({
     sequence: event.sequence, kind: "input",
     card: () => inputCard(event, index, event.event_type === "user_input" ? event.steering : checkpoints.get(event.steering?.sequence) || event.steering, bundle, background || (turn.trigger_kind && turn.trigger_kind !== "message")),
   }));
@@ -1045,7 +1180,8 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
       && tool.deliveries?.some((delivery) => delivery.source === "message_delivery" && confirmedRefs.has(delivery.event_ref));
     if (!representedSend) rows.push({ ...entry, kind: "call" });
   }
-  for (const [index, output] of outputs.entries()) {
+  const visibleOutputs = coverage.outgoing ? [] : outputs.filter((output) => !coverage.outgoingRefs?.includes(output.event_ref));
+  for (const [index, output] of visibleOutputs.entries()) {
     const event = { ...eventByRef(output.event_ref, bundle), ...output };
     rows.push({ sequence: event.sequence, kind: output.source === "message_delivery" ? "output" : "legacy", card: () => deliveryCard(event, `output:${output.event_ref || index}`, bundle) });
   }
@@ -1059,12 +1195,12 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
     if ((row.kind === "input" && (background || (turn.trigger_kind && turn.trigger_kind !== "message"))) || row.kind === "legacy") {
       const panel = disclosure(row.kind === "input" ? "\u5bbf\u4e3b\u89e6\u53d1\u4e0e\u51c6\u5907\u8f93\u5165" : "\u5386\u53f2\u6458\u8981\uff08\u9001\u8fbe\u672a\u77e5\uff09", "", "record-card activity-preparation");
       panel.item.dataset.recordKey = `${turn.turn_ref}:${row.kind}:${row.sequence ?? flow.children.length}`;
-      panel.content.append(row.card());
+      lazyBody(panel.item, () => panel.content.append(row.card()));
       flow.append(panel.item);
     } else flow.append(row.card());
   }
-  if (!reflection && !inputs.length) flow.prepend(node("p", "partial-notice", background ? "\u5bbf\u4e3b\u89e6\u53d1\u8f93\u5165\u672a\u8bb0\u5f55" : "\u7528\u6237\u8f93\u5165\u672a\u8bb0\u5f55"));
-  if (!reflection && !outputs.some((output) => output.source === "message_delivery")) {
+  if (!reflection && !coverage.incoming && !inputs.length) flow.prepend(node("p", "partial-notice", background ? "宿主触发输入未记录" : "用户输入未记录"));
+  if (!reflection && !coverage.outgoing && !outputs.some((output) => output.source === "message_delivery")) {
     const message = turn.status === "silent" ? "\u672c\u8f6e\u4e3b\u52a8\u6c89\u9ed8" : turn.status === "running" ? "\u6b63\u5728\u751f\u6210\uff0c\u5c1a\u65e0\u786e\u8ba4\u9001\u8fbe" : "\u65e0\u5df2\u786e\u8ba4\u56de\u590d";
     flow.append(node("p", "flow-gap conversation-status", message));
   }
@@ -1090,10 +1226,14 @@ function refreshPanels() {
     [...root.querySelectorAll(".content-code, .invocation-message > .invocation-body")].map((item, index) => [`${detailKey(root)}|${index}`, item]));
   const contentScroll = new Map(contentScrollers().map(([key, item]) => [key, { top: item.scrollTop, left: item.scrollLeft }]));
   const pageScroll = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
-  renderTurns(); renderSession(); renderWorkspace();
-  for (const item of document.querySelectorAll(".workspace details, #session-detail details")) {
-    item.open = opened.has(detailKey(item));
-    if (focusedDetail === detailKey(item)) item.querySelector("summary")?.focus({ preventScroll: true });
+  renderTurns(); if ($("session-dialog").open) renderSession(); renderWorkspace();
+  for (let depth = 0; depth < 10; ++depth) {
+    let expanded = false;
+    for (const item of document.querySelectorAll(".workspace details, #session-detail details")) {
+      if (opened.has(detailKey(item)) && !item.open) { item.open = true; item._sessionExpand?.(); expanded = true; }
+      if (focusedDetail === detailKey(item)) item.querySelector("summary")?.focus({ preventScroll: true });
+    }
+    if (!expanded) break;
   }
   if (focusKey) {
     [...document.querySelectorAll(".workspace [data-focus-key], #session-detail [data-focus-key]")]
@@ -1130,9 +1270,11 @@ async function pollActivity() {
   try {
     if ($("sessions-workspace").dataset.view === "detail" && state.session) await activity.refresh();
     else {
-      const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?limit=500&purpose=chat`);
+      const query = new URLSearchParams({ limit: "40", purpose: "chat", ...(state.sessionCursor ? { cursor: state.sessionCursor } : {}) });
+      const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`);
       if (generation !== state.navigation || scope !== state.scope) return;
       state.sessions = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
+      state.sessionNext = result.next_cursor || null; renderNavigationControls();
       renderSessions(); renderTurns();
     }
   } catch (error) { showError(error); }
@@ -1146,7 +1288,7 @@ function disposePayload() {
 function openPayload(ref, title, path = "", bundle = selectedBundle()) {
   if (!ref) return;
   disposePayload();
-  state.payload = { ref, title, path, bundle, text: "", next: 0, total: null, loaded: 0, busy: false, all: false, controller: null, hasPage: false, source: false };
+  state.payload = { ref, title, path, bundle, chunks: [], next: 0, total: null, loaded: 0, busy: false, all: false, controller: null, hasPage: false, source: false, digest: null, revision: null, pageStart: 0, rich: false, followTail: true };
   $("payload-title").textContent = title;
   $("payload-path").value = path;
   $("payload-error").textContent = "";
@@ -1165,18 +1307,39 @@ function setPayloadMode(source) {
   $("payload-reader-button").setAttribute("aria-pressed", String(!source));
   $("payload-source-button").setAttribute("aria-pressed", String(source));
 }
-function renderPayloadContent() {
+function renderPayloadContent(chunk = null) {
   const payload = state.payload;
   if (!payload) return;
-  $("payload-output").textContent = payload.text;
-  let value = payload.text;
-  try { value = JSON.parse(payload.text); } catch { /* Incomplete pages stay explicitly partial. */ }
   const target = $("payload-reader");
-  target.replaceChildren();
-  if (payload.next !== null) target.append(node("p", "partial-notice", "\u5185\u5bb9\u672a\u5b8c\u5168\u52a0\u8f7d"));
+  const output = $("payload-output");
+  const end = Math.min(payload.pageStart + 8, payload.chunks.length);
+  if (chunk !== null && payload.chunks.length === 1) { target.replaceChildren(); output.replaceChildren(); }
+  if (chunk !== null && payload.followTail && !payload.rich) {
+    const part = node("pre", "payload-chunk", chunk); part.dataset.chunk = String(payload.chunks.length - 1);
+    target.append(part); output.append(document.createTextNode(chunk));
+    while (target.childNodes.length > 8) target.firstChild.remove();
+    while (output.childNodes.length > 8) output.firstChild.remove();
+  } else if (chunk === null) {
+    target.replaceChildren(); output.replaceChildren(); payload.rich = false;
+    for (let index = payload.pageStart; index < end; ++index) {
+      const part = node("pre", "payload-chunk", payload.chunks[index]); part.dataset.chunk = String(index);
+      target.append(part); output.append(document.createTextNode(payload.chunks[index]));
+    }
+  }
+  $("payload-page-controls").hidden = payload.chunks.length <= 8;
+  $("payload-page-previous").disabled = payload.pageStart === 0;
+  $("payload-page-next").disabled = end >= payload.chunks.length;
+  $("payload-page-position").textContent = `片段 ${payload.chunks.length ? payload.pageStart + 1 : 0}–${end} / ${payload.chunks.length}`;
+}
+function renderRichPayload() {
+  const payload = state.payload;
+  if (!payload?.hasPage || payload.next !== null) return;
+  let value = payload.chunks.join("");
+  try { value = JSON.parse(value); } catch { /* Saved plain text remains plain text. */ }
   const kind = eventByRef(payload.ref, payload.bundle)?.event_type;
   const mode = ["model_request", "model_response"].includes(kind) ? "model" : kind === "assistant_tool_call" ? "arguments" : "result";
-  target.append(SessionContent.invocation(value, mode));
+  $("payload-reader").replaceChildren(SessionContent.invocation(value, mode));
+  payload.rich = true; setPayloadMode(false);
 }
 function payloadError(error) {
   if (error?.name !== "AbortError" && state.payload) $("payload-error").textContent = error instanceof Error ? error.message : "读取失败，可重试。";
@@ -1193,6 +1356,7 @@ function renderPayloadProgress() {
   $("payload-path").disabled = payload.busy || payload.all;
   $("payload-copy-button").disabled = !payload.hasPage;
   $("payload-copy-button").textContent = complete ? "复制完整内容" : "复制已加载（部分）";
+  $("payload-rich-button").disabled = !complete || payload.busy;
 }
 async function loadPayloadPage() {
   const payload = state.payload;
@@ -1203,22 +1367,25 @@ async function loadPayloadPage() {
   renderPayloadProgress();
   try {
     const offset = payload.next;
-    const query = new URLSearchParams({ path: payload.path, offset: String(offset), limit: "16000" });
+    const query = new URLSearchParams({ path: payload.path, offset: String(offset), limit: "16000", ...(payload.digest ? { digest: payload.digest } : {}) });
     const result = await request(`/events/${encodeURIComponent(payload.ref)}/payload?${query}`, { signal: payload.controller.signal });
     if (payload !== state.payload) return;
     const item = result.item;
     if (!["json", "text"].includes(item.format) || item.stored === true) throw new Error("服务器未提供可分页的负载，请升级后端；已加载内容保留。");
     if (item.offset !== offset || (item.next_offset !== null && (!Number.isInteger(item.next_offset) || item.next_offset <= offset))) throw new Error("负载分页位置异常，已停止加载并保留已有内容。");
     if (payload.total !== null && payload.total !== item.total_chars) throw new Error("记录已更新，请重新读取以避免混合不同版本。");
+    if (typeof item.digest !== "string" || !item.digest) throw new Error("负载缺少版本摘要，无法安全拼接分页。");
+    if (payload.digest && (payload.digest !== item.digest || payload.revision !== item.revision)) throw new Error("记录版本已更新，请重新读取；已有内容未被混合。");
     if (item.format === "json" && (offset !== 0 || item.next_offset !== null)) throw new Error("JSON 分页格式异常。");
     const chunk = item.format === "json" ? JSON.stringify(item.data, null, 2) : item.data;
     if (typeof chunk !== "string") throw new Error("负载文本格式异常。");
-    payload.text += chunk;
+    payload.digest = item.digest; payload.revision = item.revision; payload.chunks.push(chunk);
+    if (payload.followTail && payload.chunks.length > 8) payload.pageStart = payload.chunks.length - 8;
     payload.next = item.next_offset;
     payload.total = item.total_chars;
     payload.loaded = item.next_offset ?? item.total_chars;
     payload.hasPage = true;
-    renderPayloadContent();
+    renderPayloadContent(chunk);
   } finally {
     payload.busy = false;
     if (payload === state.payload) renderPayloadProgress();
@@ -1270,7 +1437,7 @@ function confirmRollover(carry) {
     message: carry ? "生成交接并关闭当前会话，创建继续会话。" : "关闭当前话题，不携带会话交接。关系、画像、长期记忆和审计记录保留。",
     action: async () => {
       const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions/${encodeURIComponent(session.session_ref)}/rollover`, { method: "POST", body: JSON.stringify({ carry_handoff: carry }) });
-      if (state.scope === scope) await loadSessions(result.item.session_ref);
+      if (state.scope === scope) await loadSessions(result.item.session_ref, "", "reset");
     },
   });
 }
@@ -1288,6 +1455,8 @@ const sessionTree = SessionTree.create({ node, button, date, label, personaName,
 const activity = SessionActivity.create({
   node, button, disclosure, badge, date, request, fetchTurn, showError,
   renderNative: renderNativeFlow, renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
+  appendJournalImages,
+  messageCoverage: messageTimelineCoverage,
   inspect: inspectBundle, evidence: selectEvidenceTurn,
   changed(bundle) { if (state.turn?.turn_ref === bundle.inspection.turn.turn_ref) inspectBundle(bundle); },
 });
@@ -1312,6 +1481,9 @@ function selectTab(selected) {
   scroller.dataset.activeTab = selected.dataset.tab;
   scroller.scrollTop = state.tabScroll[selected.dataset.tab] || 0;
   $("inspection-label").textContent = selected.textContent;
+  activity.setActive(selected.dataset.tab === "io");
+  renderActivePanel();
+  refreshVisibleAttachments();
 }
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
@@ -1333,7 +1505,7 @@ $("overview-toggle").addEventListener("click", () => {
   inspector.dataset.overviewOpen = String(open);
   $("overview-toggle").setAttribute("aria-expanded", String(open));
   $("overview-toggle").textContent = open ? "\u6536\u8d77\u4fe1\u606f" : "\u4fe1\u606f";
-  if (open) $("turn-overview").scrollIntoView({ block: "nearest" });
+  if (open) { renderActiveOverview(); $("turn-overview").scrollIntoView({ block: "nearest" }); }
 });
 $('scope-select').addEventListener("change", () => {
   ++state.scopeLoad;
@@ -1343,8 +1515,13 @@ $('scope-select').addEventListener("change", () => {
   state.sessions = [];
   renderScope();
   state.channel = null;
-  loadSessions().then(loadChannelOverview).catch(showError);
+  state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
+  loadSessions().catch(showError);
 });
+$("scope-previous").addEventListener("click", () => loadScopes(state.scopePrevious.at(-1), "previous").catch(showError));
+$("scope-next").addEventListener("click", () => loadScopes(state.scopeNext, "next").catch(showError));
+$("session-previous").addEventListener("click", () => loadSessions("", state.sessionPrevious.at(-1), "previous").catch(showError));
+$("session-next").addEventListener("click", () => loadSessions("", state.sessionNext, "next").catch(showError));
 $("turn-order-button").addEventListener("click", () => {
   state.newestFirst = !state.newestFirst;
   renderTurns();
@@ -1352,7 +1529,7 @@ $("turn-order-button").addEventListener("click", () => {
 });
 $("back-to-turns").addEventListener("click", () => {
   $("sessions-workspace").dataset.view = "list";
-  navigationController.abort(); navigationController = new AbortController(); activity.cancel();
+  navigationController.abort(); navigationController = new AbortController(); activity.setActive(false); refreshVisibleAttachments();
   $("turn-list").querySelector("[aria-current=true]")?.focus({ preventScroll: true });
   startPolling();
 });
@@ -1370,12 +1547,16 @@ document.addEventListener("keydown", (event) => {
 });
 $("session-details-button").addEventListener("click", () => {
   $("session-dialog").showModal();
+  renderSession();
   if (state.scope) reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
   loadChannelOverview().catch(showError);
 });
 $("session-dialog").addEventListener("close", () => reviewArchive.cancel());
 $("payload-reader-button").addEventListener("click", () => setPayloadMode(false));
 $("payload-source-button").addEventListener("click", () => setPayloadMode(true));
+$("payload-rich-button").addEventListener("click", renderRichPayload);
+$("payload-page-previous").addEventListener("click", () => { if (state.payload) { state.payload.followTail = false; state.payload.pageStart = Math.max(0, state.payload.pageStart - 8); renderPayloadContent(); } });
+$("payload-page-next").addEventListener("click", () => { if (state.payload) { state.payload.pageStart = Math.min(Math.max(0, state.payload.chunks.length - 8), state.payload.pageStart + 8); state.payload.followTail = state.payload.pageStart + 8 >= state.payload.chunks.length; renderPayloadContent(); } });
 $("refresh-button").addEventListener("click", () => loadScopes().catch(showError));
 $("collapse-details-button").addEventListener("click", () => {
   for (const item of document.querySelectorAll(".inspector details[open]")) item.open = false;
@@ -1387,7 +1568,7 @@ $("hard-reset-button").addEventListener("click", () => {
   if (!scope) return;
   confirmAction({ title: "硬重置会话", message: "所有旧会话将封存并从模型访问路径移除。审计事件不会删除。", dangerous: true, requireToken: true, action: async () => {
     const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/hard-reset`, { method: "POST", body: JSON.stringify({ confirmation: "CONFIRM" }) });
-    if (state.scope === scope) await loadSessions(result.item.session_ref);
+    if (state.scope === scope) await loadSessions(result.item.session_ref, "", "reset");
   } });
 });
 $("confirm-action-button").addEventListener("click", () => runAction().catch(showError));
@@ -1405,14 +1586,19 @@ $("payload-stop-button").addEventListener("click", () => {
 $("payload-copy-button").addEventListener("click", async () => {
   const payload = state.payload;
   if (!payload?.hasPage) return;
-  const loadedText = payload.text;
+  const loadedText = payload.chunks.join("");
   const complete = payload.next === null;
   try { await SessionContent.copyText(loadedText); if (payload === state.payload) $("payload-copy-button").textContent = complete ? "\u5df2\u590d\u5236\u5b8c\u6574\u5185\u5bb9" : "\u5df2\u590d\u5236\u90e8\u5206\u5185\u5bb9"; }
   catch { $("payload-error").textContent = "剪贴板不可用，请选中已加载文本手动复制。"; }
 });
 $("payload-dialog").addEventListener("close", () => { disposePayload(); $("payload-output").textContent = ""; $("payload-reader").replaceChildren(); });
-$("image-dialog").addEventListener("close", () => $("image-preview").removeAttribute("src"));
-$("native-dialog").addEventListener("close", () => { evidenceController?.abort(); $("native-body").replaceChildren(); });
+$("image-dialog").addEventListener("close", () => { $("image-preview").removeAttribute("src"); trimAttachments(); });
+$("native-dialog").addEventListener("close", () => {
+  evidenceController?.abort();
+  const ref = $("native-dialog").dataset.turnRef;
+  if (ref) activity.pin(ref, false);
+  delete $("native-dialog").dataset.turnRef; $("native-body").replaceChildren();
+});
 $("pin-event-button").addEventListener("click", () => {
   const scope = state.scope, payload = state.payload;
   if (!scope || !payload) return;
@@ -1427,14 +1613,15 @@ document.addEventListener("visibilitychange", () => {
     stopPolling();
     navigationController.abort(); navigationController = new AbortController();
     activity.cancel(); reviewArchive.cancel(); evidenceController?.abort();
+    for (const entry of attachmentCache.values()) if (!entry.url) releaseAttachment(entry);
+    refreshVisibleAttachments();
     disposePayload();
     if ($("payload-dialog").open) $("payload-dialog").close();
     if ($("native-dialog").open) $("native-dialog").close();
   } else {
-    if ($("sessions-workspace").dataset.view === "detail") activity.resume();
+    if ($("sessions-workspace").dataset.view === "detail") activity.setActive($("tab-io").getAttribute("aria-selected") === "true");
     if ($("session-dialog").open && state.scope) reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
-    for (const entry of attachmentCache.values()) if (!entry.url && !entry.error) attachmentQueue.add(entry);
-    pumpAttachments(); startPolling();
+    refreshVisibleAttachments(); startPolling();
   }
 });
 window.addEventListener("pagehide", () => {

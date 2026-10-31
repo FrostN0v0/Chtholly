@@ -53,7 +53,16 @@ def incoming(session, *, directed=False, sequence=2, ctx=None):
 
 @asynccontextmanager
 async def prepared_dialogue(
-    database, monkeypatch, root, *, initial=(), defer=None, settings=None, root_item=None, attachment_root=None
+    database,
+    monkeypatch,
+    root,
+    *,
+    initial=(),
+    defer=None,
+    settings=None,
+    root_item=None,
+    attachment_root=None,
+    feedback=None,
 ):
     # Preparation-only cases must never reach a real provider. Native generation
     # cases replace this empty script at their explicit completion boundary.
@@ -62,7 +71,7 @@ async def prepared_dialogue(
     await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
     settings = settings or config(max_input_tokens=100_000, output_reserve_tokens=0)
     root_item = root_item or incoming(root, directed=True, sequence=1)
-    state = DialogueSteeringState(root_item, (root_item, *initial), defer_input=defer)
+    state = DialogueSteeringState(root_item, (root_item, *initial), defer_input=defer, feedback=feedback)
     for item in initial:
         assert state.admit(item)
     registry = CompanionParticipantRegistry(settings, root, identity(root))

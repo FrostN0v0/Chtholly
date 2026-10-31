@@ -10,7 +10,7 @@ from pathlib import Path
 from secrets import token_hex
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import replace, dataclass
 from collections.abc import Mapping, Callable, Hashable, Iterator, Awaitable
 
 from arclet.entari import Session
@@ -26,7 +26,7 @@ from .core.self_reference import load_self_reference_image
 if TYPE_CHECKING:
     from .steering import SteeringState
 
-ImageSource = Literal["direct", "quoted", "forward", "channel", "avatar", "web", "persona"]
+ImageSource = Literal["direct", "quoted", "forward", "channel", "avatar", "web", "persona", "generated"]
 ImagePurpose = Literal["inspect", "send", "edit", "reference", "collect"]
 ImageSpeakerRole = Literal["current_user", "assistant", "participant", "unknown"]
 ImageMessageContext = Literal["current_input", "reply_to", "forward", "channel", "reference"]
@@ -37,10 +37,11 @@ _PERMISSIONS: dict[str, frozenset[str]] = {
     "direct": frozenset({"inspect", "send", "edit", "reference", "collect"}),
     "quoted": frozenset({"inspect", "send", "edit", "reference", "collect"}),
     "forward": frozenset({"inspect", "send", "edit", "reference"}),
-    "channel": frozenset({"inspect", "send", "edit", "reference"}),
+    "channel": frozenset({"inspect", "send", "edit", "reference", "collect"}),
     "avatar": frozenset({"inspect", "send", "edit", "reference"}),
-    "web": frozenset({"reference"}),
+    "web": frozenset({"inspect", "reference"}),
     "persona": frozenset({"reference"}),
+    "generated": frozenset({"inspect", "send", "edit", "reference", "collect"}),
 }
 
 
@@ -59,6 +60,10 @@ class ImageSnapshot:
     audit_status: str = "unrecorded"
     speaker_role: ImageSpeakerRole = "unknown"
     message_context: ImageMessageContext = "reference"
+    resource_ref: str = ""
+    no_save: bool = False
+    collection_allowed: bool = False
+    produced: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +94,13 @@ class _Input:
     message_context: ImageMessageContext = "reference"
     observation: Literal["unobserved", "pixels", "description"] = "unobserved"
     description: str = ""
+    resource_ref: str = ""
+    no_save: bool = False
+    collection_allowed: bool = False
+    source_message_id: str = ""
+    source_index: int = 0
+    source_cursor: str = ""
+    produced: bool = False
 
 
 def _session_owner(session: Session) -> tuple[str, ...]:
@@ -121,6 +133,7 @@ class ImageInputs:
         self.persona_reference_path: str | None = None
         self.supports_image_input = False
         self._owner: tuple[str, ...] | None = None
+        self._native_session: Session | None = None
         self._closed = False
         self._entries: dict[str, _Input] = {}
         self._positions: dict[int, str] = {}
@@ -140,6 +153,7 @@ class ImageInputs:
         owner = _session_owner(session)
         if self._owner is None:
             self._owner = owner
+            self._native_session = session
         if self._steering is not None:
             admitted = self._admitted.get(owner)
             if admitted is None or admitted[0] is not getattr(session, "event", None):
@@ -147,6 +161,13 @@ class ImageInputs:
         elif owner != self._owner:
             raise ImageInputError("Image reference belongs to another account, channel, or turn")
         return owner
+
+    def bind_session(self, session: Session) -> None:
+        self._check(session)
+
+    @property
+    def native_session(self) -> Session | None:
+        return None if self._closed else self._native_session
 
     def admit_input(self, session: Session, *, state: SteeringState) -> None:
         """Admit only an exact real event already owned by the host's logical task."""
@@ -167,6 +188,7 @@ class ImageInputs:
             raise ImageInputError("Image input was not admitted to this task")
         self._steering = state
         self._owner = root_owner
+        self._native_session = root
         self._admitted[root_owner] = (getattr(root, "event", None), 1)
         self._admitted[owner] = (getattr(session, "event", None), entry.sequence)
 
@@ -209,6 +231,13 @@ class ImageInputs:
         index: int = 0,
         speaker_role: ImageSpeakerRole | None = None,
         message_context: ImageMessageContext | None = None,
+        resource_ref: str = "",
+        no_save: bool = False,
+        collection_allowed: bool | None = None,
+        source_message_id: str = "",
+        source_index: int = 0,
+        source_cursor: str = "",
+        produced: bool = False,
     ) -> str:
         owner = self._check(session)
         if source not in _PERMISSIONS:
@@ -222,6 +251,18 @@ class ImageInputs:
         if len(self._entries) >= MAX_IMAGE_INPUT_REFERENCES:
             raise ImageInputError("The image reference capacity for this turn is exhausted")
         original_index = index
+        if source in {"direct", "quoted"}:
+            from .image_resources.restrictions import forbids_saving
+
+            native = getattr(session, "quote", None) if source == "quoted" else getattr(session, "elements", "")
+            no_save = no_save or forbids_saving(str(getattr(native, "message", native) or ""))
+        if not source_message_id:
+            if source == "direct":
+                source_message_id = owner[4]
+            elif source == "quoted":
+                source_message_id = str(getattr(getattr(session, "quote", None), "id", "") or "")
+        if source_index <= 0 and source in {"direct", "quoted"}:
+            source_index = sum(entry.source == source and entry.owner == owner for entry in self._entries.values()) + 1
         if source in {"direct", "quoted"} and index > 0:
             if owner != self._owner:
                 offset = self._input_offsets.setdefault(owner, max(self._positions, default=0))
@@ -238,6 +279,15 @@ class ImageInputs:
             owner=owner,
             original_index=original_index,
             steer_sequence=sequence,
+            resource_ref=resource_ref,
+            no_save=no_save,
+            collection_allowed=(source in {"direct", "quoted", "generated"})
+            if collection_allowed is None
+            else collection_allowed,
+            source_message_id=source_message_id,
+            source_index=source_index,
+            source_cursor=source_cursor,
+            produced=produced or source == "generated",
             speaker_role=speaker_role or ("current_user" if source == "direct" else "unknown"),
             message_context=message_context
             or (
@@ -285,6 +335,13 @@ class ImageInputs:
         index: int = 0,
         speaker_role: ImageSpeakerRole | None = None,
         message_context: ImageMessageContext | None = None,
+        resource_ref: str = "",
+        no_save: bool = False,
+        collection_allowed: bool | None = None,
+        source_message_id: str = "",
+        source_index: int = 0,
+        source_cursor: str = "",
+        produced: bool = False,
     ) -> str:
         self._check(session)
 
@@ -299,6 +356,13 @@ class ImageInputs:
             index=index,
             speaker_role=speaker_role,
             message_context=message_context,
+            resource_ref=resource_ref,
+            no_save=no_save,
+            collection_allowed=collection_allowed,
+            source_message_id=source_message_id,
+            source_index=source_index,
+            source_cursor=source_cursor,
+            produced=produced,
         )
         acquisition = self._entries[ref].acquisition
         if acquisition.task is None and acquisition.pixels is None and not acquisition.error:
@@ -336,8 +400,12 @@ class ImageInputs:
             raise ImageInputError("Unknown image reference for this turn")
         if owner != self._owner and entry.owner != owner:
             raise ImageInputError("Image reference belongs to another admitted input")
-        if purpose not in _PERMISSIONS[entry.source]:
+        if purpose not in _PERMISSIONS[entry.source] and not (
+            purpose == "send" and entry.source == "web" and entry.produced
+        ):
             raise ImageInputError("This image source is not authorized for the requested use")
+        if purpose == "collect" and (entry.no_save or not entry.collection_allowed):
+            raise ImageInputError("This image is restricted from meme collection")
         if purpose == "collect" and self._owner is not None and entry.owner[:4] != self._owner[:4]:
             raise ImageInputError("Another participant's image cannot enter the current user's collection")
         if entry.snapshot is not None:
@@ -378,8 +446,68 @@ class ImageInputs:
                 "recorded" if attachment is not None else "unrecorded",
                 entry.speaker_role,
                 entry.message_context,
+                entry.resource_ref,
+                entry.no_save,
+                entry.collection_allowed,
+                entry.produced,
             )
+            await self._persist_snapshot(session, entry)
+        if purpose == "collect" and (entry.snapshot.no_save or not entry.snapshot.collection_allowed):
+            raise ImageInputError("This image is restricted from meme collection")
         return entry.snapshot
+
+    async def _persist_snapshot(self, session: Session, entry: _Input) -> None:
+        from .agent_context import current_agent_access, current_agent_access_is_live
+        from .image_resources.store import save_snapshot
+
+        access = current_agent_access()
+        if access is None or not current_agent_access_is_live() or entry.snapshot is None:
+            return
+        from .image_resources.restrictions import forbids_saving
+
+        if forbids_saving(access.raw_user_text):
+            entry.no_save = True
+        if entry.source == "channel" and entry.source_cursor and not entry.source_message_id:
+            from plugins.channel_perception.queries import get_message_image_target
+            from plugins.channel_perception.schemas import PerceptionScope
+
+            from .image_resources.store import history_visibility_config
+
+            config = history_visibility_config()
+            if config is None:
+                raise ImageInputError("Historical image source visibility cannot be revalidated")
+            scope = PerceptionScope(
+                str(session.account.platform), str(session.account.self_id), "", str(session.channel.id)
+            )
+            target = await get_message_image_target(scope, entry.source_cursor, config=config)
+            if target is None or entry.source_index > target[1]:
+                raise ImageInputError("The historical image source is no longer visible")
+            entry.source_message_id = target[0]
+        if entry.source_message_id:
+            from .image_resources.store import source_state
+
+            state = await source_state(access.scope_id, entry.source_message_id, entry.source_cursor)
+            if state is not None and (state.get("deleted") or state.get("no_save")):
+                entry.no_save = True
+        entry.snapshot = replace(
+            entry.snapshot, no_save=entry.no_save, collection_allowed=entry.collection_allowed and not entry.no_save
+        )
+        try:
+            resource_ref = await save_snapshot(
+                session,
+                entry.snapshot,
+                source_message_id=entry.source_message_id,
+                source_index=entry.source_index,
+                source_cursor=entry.source_cursor,
+                no_save=entry.no_save,
+            )
+        except (OSError, ValueError) as exc:
+            if self.warn is not None:
+                self.warn(f"image work cache unavailable: {type(exc).__name__}")
+            return
+        if resource_ref:
+            entry.resource_ref = resource_ref
+            entry.snapshot = replace(entry.snapshot, resource_ref=resource_ref)
 
     async def resolve_persona(self, session: Session) -> ImageSnapshot:
         self._check(session)
@@ -393,6 +521,56 @@ class ImageInputs:
 
         ref = self.register(session, source="persona", key=("persona", path), load=load)
         return await self.resolve(session, ref, purpose="reference")
+
+    async def bind_media_requirements(self, session: Session) -> None:
+        """Bind unambiguous ORIGINAL inputs before inspecting any tool-selected ref."""
+        import re
+
+        from .agent_context import current_agent_access
+        from .core.media_delivery import current_media_requirements
+        from .image_resources.store import mark_required_resource
+
+        requirements = current_media_requirements()
+        if requirements is None:
+            return
+        access = current_agent_access()
+        raw = access.raw_user_text if access is not None else ""
+        reference_requested = (
+            requirements.intent.media_requested
+            and not requirements.intent.requires_web_reference
+            and bool(re.search(r"参考|参照|仿照|照着|根据.{0,12}(?:图|照片)|based on|reference", raw, re.IGNORECASE))
+        )
+        if not requirements.intent.requires_source_edit and not reference_requested:
+            return
+        owner = self._check(session)
+        # Cached current inputs still carry resource_ref; only distinguish native input
+        # positions from acquired cross-turn snapshots, never choose an arbitrary tool ref.
+        originals = [
+            (ref, entry)
+            for ref, entry in self._entries.items()
+            if entry.owner == owner
+            and entry.source in {"direct", "quoted"}
+            and (entry.index > 0 or not entry.resource_ref)
+        ]
+        selected = originals[0][0] if len(originals) == 1 else ""
+        ordinal = re.search(r"第\s*([1-9][0-9]?|[一二三四五六七八九十])\s*(?:张|幅|个)?\s*(?:图|照片)", raw)
+        if ordinal:
+            value = ordinal.group(1)
+            position = int(value) if value.isdigit() else "一二三四五六七八九十".index(value) + 1
+            selected = next((ref for ref, entry in originals if entry.index == position), "")
+            if not selected:
+                raise ImageInputError("The requested original image position is unavailable")
+        if not selected:
+            return
+        purpose = "edit" if requirements.intent.requires_source_edit else "reference"
+        snapshot = await self.resolve(session, selected, purpose=purpose)
+        role = "source" if requirements.intent.requires_source_edit else "reference"
+        if role == "source":
+            requirements.bind_source(snapshot.image_ref, snapshot.digest)
+        else:
+            requirements.bind_references(((snapshot.image_ref, snapshot.digest),))
+        if snapshot.resource_ref:
+            await mark_required_resource(snapshot.resource_ref, role)
 
     def input_ref(self, index: int) -> str:
         if self._closed or type(index) is not int or index not in self._positions:
@@ -474,6 +652,10 @@ class ImageInputs:
             "message_context": entry.message_context,
             "observation": entry.observation,
         }
+        if entry.resource_ref:
+            view["resource_ref"] = entry.resource_ref
+        if entry.source in {"channel", "generated"} or entry.no_save:
+            view["collection_allowed"] = entry.collection_allowed and not entry.no_save
         if entry.description:
             view["description"] = entry.description
         if entry.steer_sequence > 1:
@@ -523,6 +705,7 @@ class ImageInputs:
         self._committed_input_owners.clear()
         self._input_offsets.clear()
         self._steering = None
+        self._native_session = None
         self._byte_count = 0
 
 
@@ -546,3 +729,12 @@ def image_inputs_scope(inputs: ImageInputs) -> Iterator[None]:
 
 def current_image_inputs() -> ImageInputs | None:
     return _ACTIVE_IMAGE_INPUTS.get()
+
+
+async def image_reference_identity(session: Session, image_ref: str, *, purpose: ImagePurpose = "reference") -> str:
+    """Hash actual authorized pixels for effect deduplication, never as an access grant."""
+    inputs = current_image_inputs()
+    if inputs is None:
+        raise ImageInputError("Image replay identity requires the current generation")
+    snapshot = await inputs.resolve(session, image_ref, purpose=purpose)
+    return "sha256:" + snapshot.digest

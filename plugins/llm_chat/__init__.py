@@ -51,6 +51,11 @@ if plug is not None and plug.module.__name__ == __name__:
         config=LLMChatConfig,
     )
     plug.register_schema(fragment=localize_llm_chat_schema, replace=True)
+    from .conversation_journal.runtime import install_journal_observer  # entari: package
+    from .questions.runtime import install_question_input_observer  # entari: package
+
+    plugin.collect_disposes(install_journal_observer())
+    plugin.collect_disposes(install_question_input_observer())
     from . import model_state_runtime as model_state_runtime  # entari: package
 
     from . import tool_runtime as tool_runtime  # entari: package

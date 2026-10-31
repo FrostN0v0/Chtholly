@@ -12,6 +12,7 @@ async def send_turn_transport(
     on_confirmed: Callable[[], None] | None = None,
 ) -> Any:
     from .companion.delivery import send_companion_transport
+    from .questions.delivery import observe_question_receipts
     from .reminders.delivery import send_reminder_transport
     from .companion.dialogue_transport import send_dialogue_transport
 
@@ -21,6 +22,7 @@ async def send_turn_transport(
             # Observe actual acknowledgement before a cancellable receipt-store
             # commit, so cancellation cannot erase an already delivered prefix.
             on_confirmed()
+        await observe_question_receipts(receipts)
         return receipts
 
     return await send_dialogue_transport(

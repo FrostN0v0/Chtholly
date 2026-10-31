@@ -22,7 +22,7 @@ from ..image_inputs import ImageSnapshot, ImageInputError, current_image_inputs
 from ._registration import register_tool
 from ..agent_context import current_agent_access
 from ..core.delivery import current_llm_chat_delivery
-from ..core.tool_trace import current_tool_execution_ref
+from ..core.tool_trace import record_tool_evidence, current_tool_execution_ref
 
 MemeImporter = Callable[[LLMChatConfig, ImageSnapshot], Awaitable[MemeImportResult]]
 
@@ -41,9 +41,9 @@ class TagImageToolContext:
 
 def _result_message(result: MemeImportResult) -> str:
     if result.status == "created":
-        return "Collected the current image as a reusable meme."
+        return "Collected the selected image as a reusable meme."
     if result.status == "duplicate":
-        return "The current image is already in the meme collection."
+        return "The selected image is already in the meme collection."
     return "The existing meme now has searchable tags."
 
 
@@ -91,7 +91,7 @@ async def _settle_background_collection(
                 turn_id=turn_id,
                 execution_ref=execution_ref,
                 status="cancelled",
-                effect="none",
+                effect="unknown",
                 outcome={"error_code": "cancelled", "error": "Background image collection was cancelled"},
                 started=started,
             )
@@ -145,11 +145,14 @@ def _continue_in_background(
     task.add_done_callback(_PENDING_COLLECTIONS.discard, context=Context())
 
 
-def cancel_pending_image_collections() -> None:
-    """Cancel detached image imports during plugin unload or hot reload."""
-
-    for task in tuple(_PENDING_COLLECTIONS):
+async def cancel_pending_image_collections() -> None:
+    """Cancel and drain detached imports before plugin unload or hot reload."""
+    tasks = tuple(_PENDING_COLLECTIONS)
+    for task in tasks:
         task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _PENDING_COLLECTIONS.difference_update(tasks)
 
 
 def register_tag_image(
@@ -158,30 +161,34 @@ def register_tag_image(
 ) -> Subscriber[JSONType]:
     """Register generation-scoped meme collection."""
 
-    async def tag_image(session: Session, image_index: int = 1) -> JSONType:
-        """Collect one reusable meme, reaction image, or sticker from the current direct or replied images.
+    async def tag_image(session: Session, image_ref: str) -> JSONType:
+        """Collect one authorized reusable meme, reaction image, or sticker by exact image_ref.
 
-        Use only for an image already attached directly to the current message or its hydrated reply when it is
-        clearly reusable as an emotional reaction, reply scene, sticker, or meme. image_index is a 1-based index over
-        all direct images first and then all replied images. Never use this for generated or sent images, bare
-        unavailable markers, ordinary or sensitive images, or images inside forwarded messages.
+        Current direct/quoted images, acquired visible history and your own generated
+        suitable memes can be collected. Work assets are not already in the collection.
+        Never collect ordinary photos, chat screenshots, documents, QR/payment codes,
+        identities, credentials, private/no-save images, web/persona/avatar/forward
+        references or generated derivatives restricted by those sources. Pure host-
+        autonomous work has no collection write permission. A pending result continues
+        once in the background: do not retry or claim success before it settles.
 
         Args:
-            image_index (int): Optional 1-based direct-then-replied image index. Defaults to 1.
-        Returns:
-            JSONType: Privacy-safe collection status without paths, tags, hashes, or database details.
+            image_ref: Exact current-generation authorized image reference.
         """
 
         if current_llm_chat_delivery() is None:
             raise MemeImportError("Image collection is unavailable outside an active llm_chat generation")
-        if type(image_index) is not int or image_index < 1:
-            raise MemeImportError("image_index must be a positive 1-based integer")
+        access = current_agent_access()
+        if access is not None and access.trigger_kind in {"autonomous", "reflection", "scheduled", "reminder"}:
+            raise MemeImportError("Autonomous work has no user collection write permission")
+        if not isinstance(image_ref, str) or not image_ref:
+            raise MemeImportError("image_ref must identify an authorized image in this generation")
 
         inputs = current_image_inputs()
         if inputs is None:
             raise MemeImportError("Image collection requires current original image inputs")
         try:
-            snapshot = await inputs.resolve(session, inputs.input_ref(image_index), purpose="collect")
+            snapshot = await inputs.resolve(session, image_ref, purpose="collect")
         except ImageInputError as exc:
             raise MemeImportError(str(exc)) from exc
 
@@ -189,6 +196,7 @@ def register_tag_image(
             return await runtime.import_snapshot(runtime.config, snapshot)
 
         started = time.monotonic()
+        record_tool_evidence({"external_effect_attempted": True, "external_effect_kind": "meme_collection"})
         import_task = Context().run(
             asyncio.create_task,
             run_import(),
@@ -199,7 +207,7 @@ def register_tag_image(
                 asyncio.shield(import_task),
                 timeout=runtime.timeout_seconds,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             access = current_agent_access()
             _continue_in_background(
                 import_task,
