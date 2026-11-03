@@ -4,13 +4,18 @@ from __future__ import annotations
 
 import re
 import json
+from typing import TYPE_CHECKING
 import hashlib
 from datetime import UTC, datetime
 from dataclasses import replace, dataclass
 from collections.abc import Iterable
 
 from satori.parser import Element as RawElement, parse
-from satori.element import Text
+from satori.element import Text, Quote
+
+if TYPE_CHECKING:
+    from satori import MessageObject
+    from arclet.entari import MessageChain
 
 _URL = re.compile(r"(?:[a-z][a-z0-9+.-]*://|data:|blob:|mailto:)[^\s<>\"']+", re.IGNORECASE)
 _CAPABILITY = re.compile(r"\b(?:image|media|resource|attachment)_[a-zA-Z0-9_-]{12,}\b")
@@ -38,6 +43,18 @@ class MessageProjection:
     no_save: bool
     fingerprint: str
     content_available: bool = True
+
+
+def incoming_message_elements(message: MessageObject) -> tuple[MessageChain, str]:
+    """Match native event construction without gather's mutable addressing edits."""
+    from arclet.entari import MessageChain
+
+    chain = MessageChain(message.message)
+    quote = chain.get_first(Quote) if chain.has(Quote) else None
+    return (
+        chain.exclude(Quote) if quote is not None else chain,
+        str(quote.id or "") if quote is not None else "",
+    )
 
 
 def _attribute(element: object, name: str) -> object:

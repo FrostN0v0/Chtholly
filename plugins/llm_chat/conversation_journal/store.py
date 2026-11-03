@@ -386,22 +386,11 @@ async def _project_rows(
         if reply_ids
         else {}
     )
-    image_sources = [
-        (message.message_ref, version.version)
-        for message, version in rows
-        if version.image_count and not version.deleted and not version.no_save
-    ]
-    availability: dict[str, dict[int, bool]] = {}
-    if image_sources:
-        from ..image_resources.store import available_message_images_batch
-
-        availability = await available_message_images_batch(scope.id, image_sources, session_factory=session_factory)
     output = []
     for message, version in rows:
         preview, content_chars = (
             previews[version.id] if previews is not None else (version.content, len(version.content))
         )
-        available = availability.get(message.message_ref, {})
         body: dict[str, object] = {
             "message_ref": message.message_ref,
             "direction": message.direction,
@@ -416,7 +405,17 @@ async def _project_rows(
             "deleted": version.deleted,
             "edited": version.edited,
             "images": [
-                {"index": index, "available": bool(available.get(index))} for index in range(version.image_count)
+                {
+                    "index": index,
+                    "loadable": bool(
+                        message.native_message_id
+                        and version.content_available
+                        and not version.deleted
+                        and not version.no_save
+                        and index < 32
+                    ),
+                }
+                for index in range(version.image_count)
             ],
             "reply_to_message_ref": replies.get(version.reply_to_native_id),
             "decisions": decisions[message.id],
@@ -433,7 +432,7 @@ async def _project_rows(
                     "deleted": item.deleted,
                     "edited": item.edited,
                     "observed_at": utc(item.observed_at),
-                    "images": [{"index": index, "available": False} for index in range(item.image_count)],
+                    "images": [{"index": index, "loadable": False} for index in range(item.image_count)],
                 }
                 for item in (
                     await db.scalars(
@@ -768,6 +767,8 @@ async def native_message_state(
                         JournalMessage.speaker_id,
                         JournalMessage.direction,
                         JournalMessageVersion.image_count,
+                        JournalMessageVersion.fingerprint,
+                        JournalMessageVersion.reply_to_native_id,
                     )
                     .select_from(JournalMessage)
                     .join(

@@ -10,9 +10,7 @@ from .store import (
     resources_for_task,
     resources_for_turn,
     bind_resources_to_task,
-    available_message_images,
     restore_required_resources,
-    available_message_images_batch,
     initialize_image_resource_store,
 )
 from .tools import register_image_resource_tools
@@ -28,7 +26,5 @@ __all__ = [
     "bind_resources_to_task",
     "initialize_image_resource_store",
     "register_image_resource_tools",
-    "available_message_images",
-    "available_message_images_batch",
     "restore_required_resources",
 ]

@@ -361,7 +361,6 @@ async def test_source_no_save_blocks_reacquisition_and_explicit_admin_pixels(res
             native, source="quoted", key="native", data=RED, source_message_id="input", source_index=1
         )
         durable = (await inputs.resolve(native, ref, purpose="inspect")).resource_ref
-    assert await store.available_message_images(1, "message_native", 1) == {0: True}
     assert await store.load_message_image(1, "message_native", 0) == (RED, "image/png")
     async with resources.factory() as db, db.begin():
         await db.execute(

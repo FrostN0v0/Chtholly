@@ -684,7 +684,7 @@ async def test_scope_details_allow_real_receive_session_and_deny_foreign_links(a
         service.question_detail(other.scope_ref, question.question_ref),
         service.require_scope_turn(other.scope_ref, turn.turn_ref),
         service.require_scope_event(other.scope_ref, legacy.event_ref),
-        service.read_message_image(other.scope_ref, before.message_ref, 0),
+        service.read_message_image(other.scope_ref, before.message_ref, 0, 1),
     ):
         with pytest.raises(AgentAdminError) as denied:
             await action
@@ -717,7 +717,7 @@ async def test_scoped_routes_preserve_auth_private_headers_and_native_inspection
     paths = [
         f"{root}/activity",
         f"{root}/messages/{native.message_ref}",
-        f"{root}/messages/{native.message_ref}/images/0",
+        f"{root}/messages/{native.message_ref}/images/0?revision=1",
         f"{root}/questions/question_missing",
         f"{root}/turns/{turn.turn_ref}/bundle",
         f"{root}/events/{record.event_ref}/payload",

@@ -185,6 +185,13 @@ function page() {
   window.parent = window;
   window.scrollTo = () => {};
   class Observer { observe() {} unobserve() {} disconnect() {} }
+  const intersections = new Set();
+  class IntersectionObserver extends Observer {
+    constructor(callback) { super(); this.callback = callback; this.targets = new Set(); intersections.add(this); }
+    observe(target) { this.targets.add(target); }
+    unobserve(target) { this.targets.delete(target); }
+    disconnect() { this.targets.clear(); }
+  }
   let notifyResize = () => {};
   class ResizeObserver extends Observer { constructor(callback) { super(); notifyResize = callback; } }
   let animationId = 0;
@@ -192,7 +199,7 @@ function page() {
   let apiFetch = () => new Promise(() => {});
   const sandbox = createContext({
     window, document, URL, URLSearchParams, AbortController, AbortSignal, DOMException, Blob,
-    IntersectionObserver: Observer, MutationObserver: Observer, ResizeObserver,
+    IntersectionObserver, MutationObserver: Observer, ResizeObserver,
     requestAnimationFrame(callback) { const id = ++animationId; animationFrames.add(id); queueMicrotask(() => { if (animationFrames.delete(id)) callback(); }); return id; },
     cancelAnimationFrame(id) { animationFrames.delete(id); },
     setTimeout() { return 1; }, clearTimeout() {},
@@ -235,6 +242,9 @@ function page() {
   return { panel: sandbox.panel, document, Element, activity: window.SessionActivity, navigation: window.SessionNavigation, companion: window.SessionCompanion,
     configureFetch(fn) { apiFetch = fn; },
     resize(element) { notifyResize([{ target: element }]); },
+    visibility(target, isIntersecting) {
+      for (const observer of intersections) if (observer.targets.has(target)) observer.callback([{ target, isIntersecting }]);
+    },
     cards: () => document.getElementById("io-view").querySelectorAll(".input-record") };
 }
 
@@ -992,20 +1002,32 @@ test("payload digest changes reject mixed-version chunks without losing loaded c
   assert.equal(ui.panel.payload.get().chunks[0], "safe");
 });
 
-test("journal images use the authenticated saved-image route only after an explicit click", async () => {
+test("visible journal images load exact revisions without an explicit click and reuse bytes for preview", async () => {
   const ui = page();
   const downloads = [];
   ui.panel.configureRequest(async (path, options) => {
     assert.equal(options.responseType, "blob"); downloads.push(path);
     return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])], { type: "image/png" });
   });
-  const feed = activityPage(ui, { items: [journalMessage("private-image", null, { images: [{ index: 0, available: true }] })] });
+  const feed = activityPage(ui, { items: [journalMessage("private-image", null, { source_revision: 3, images: [{ index: 0, loadable: true }] })] });
   await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  assert.equal(downloads.length, 0);
+  assert.deepEqual(downloads, []);
   const image = feed.target.querySelector(".journal-images button");
-  assert.ok(image);
+  ui.visibility(image, true); await flush();
+  assert.deepEqual(downloads, ["/scopes/scope/messages/private-image/images/0?revision=3"]);
   await click(image);
-  assert.deepEqual(downloads, ["/scopes/scope/messages/private-image/images/0"]);
+  assert.equal(downloads.length, 1);
+  assert.equal(ui.document.getElementById("image-dialog").open, true);
+});
+
+test("revoked journal images never create a download or borrow a native audit attachment", async () => {
+  const ui = page();
+  const downloads = [];
+  ui.panel.configureRequest(async (path) => { downloads.push(path); throw new Error("Unexpected image read"); });
+  const feed = activityPage(ui, { items: [journalMessage("revoked-image", null, { source_revision: 4, images: [{ index: 0, loadable: false }] })] });
+  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  assert.equal(feed.target.querySelector(".journal-images button"), null);
+  assert.deepEqual(downloads, []);
 });
 
 test("indexed native audit images keep their event attachment rather than becoming unavailable journal images", async () => {

@@ -17,7 +17,7 @@ from arclet.entari.event.base import MessageCreatedEvent, MessageDeletedEvent, M
 from .store import journal_ready, existing_scope, observe_message
 from .models import JournalMessage, JournalTurnSource, JournalMessageVersion, JournalReceiptBinding
 from ..models import AgentTurn, ContextSession
-from .projection import project, safe_text, utc_naive, receipt_projection
+from .projection import project, safe_text, utc_naive, receipt_projection, incoming_message_elements
 from ..agent_context import current_agent_access, current_agent_access_is_live
 from ..activity_changes import record_turn_change, record_activity_change
 from ..companion.persistence import session as database_session, transaction
@@ -30,8 +30,8 @@ def _native(event: Any) -> str:
 
 
 def _event_projection(event: Any) -> Any:
-    quote = getattr(event, "quote", None)
-    return project(getattr(event, "content", ()) or (), reply_to=str(getattr(quote, "id", "") or ""))
+    elements, reply_to = incoming_message_elements(event.message)
+    return project(elements, reply_to=reply_to)
 
 
 def _event_kind(event: Any) -> str:

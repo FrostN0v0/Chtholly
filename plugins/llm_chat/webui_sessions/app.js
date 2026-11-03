@@ -910,7 +910,7 @@ const attachmentVisibility = new IntersectionObserver((entries) => {
     const consumer = attachmentConsumers.get(target);
     if (!consumer) continue;
     consumer.visible = isIntersecting && Boolean(target.getClientRects().length);
-    if (consumer.visible && !consumer.explicit) attachThumbnail(target);
+    if (consumer.visible) attachThumbnail(target);
     else if (!consumer.visible) detachThumbnail(target);
   }
   pumpAttachments();
@@ -918,7 +918,15 @@ const attachmentVisibility = new IntersectionObserver((entries) => {
 const attachmentRemoval = new MutationObserver(() => {
   for (const thumb of attachmentThumbs) {
     if (thumb.isConnected) continue;
+    const entry = attachmentConsumers.get(thumb)?.entry;
     detachThumbnail(thumb); attachmentVisibility.unobserve(thumb); attachmentThumbs.delete(thumb);
+    if (entry && !entry.consumers.size && attachmentCache.get(entry.path) === entry) {
+      if (entry.url && $("image-preview").getAttribute("src") === entry.url) {
+        if ($("image-dialog").open) $("image-dialog").close();
+        $("image-preview").removeAttribute("src");
+      }
+      releaseAttachment(entry);
+    }
   }
   trimAttachments();
 });
@@ -1021,15 +1029,15 @@ function refreshVisibleAttachments() {
     if (thumb.isConnected && !document.hidden) attachmentVisibility.observe(thumb);
   }
 }
-function attachmentThumbnail(path, title, description = "", explicit = false) {
+function attachmentThumbnail(path, title, description = "") {
   const thumb = button("", () => {
     const consumer = attachmentConsumers.get(thumb);
     consumer.wantPreview = true; attachThumbnail(thumb); showAttachment(thumb);
   }, "image-button");
   const img = node("img"); img.alt = title; img.loading = "lazy";
-  const caption = node("span", "muted", explicit ? "点击读取保存图片" : short(title, 40));
+  const caption = node("span", "muted", short(title, 40));
   thumb.append(img, caption); thumb.title = title; thumb.dataset.focusKey = `image:${path}`;
-  attachmentConsumers.set(thumb, { path, title, description, img, caption, entry: null, visible: false, explicit, wantPreview: false });
+  attachmentConsumers.set(thumb, { path, title, description, img, caption, entry: null, visible: false, wantPreview: false });
   attachmentThumbs.add(thumb); attachmentVisibility.observe(thumb);
   img.addEventListener("error", () => { img.removeAttribute("src"); caption.textContent = "图片不可用"; thumb.disabled = true; });
   return thumb;
@@ -1061,17 +1069,19 @@ function appendJournalImages(target, record, scopeRef, messageRef) {
   const grid = node("div", "images journal-images");
   for (const image of record.images) {
     if (!Number.isInteger(image.index) || image.index < 0) continue;
-    if (image.available !== true) { grid.append(node("span", "image-button muted", "\u4fdd\u5b58\u56fe\u7247\u4e0d\u53ef\u7528")); continue; }
-    const path = `/scopes/${encodeURIComponent(scopeRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}`;
-    grid.append(attachmentThumbnail(path, `保存图片 ${image.index + 1}`, "原消息的私有归档附件；仅在显式点击时读取。", true));
+    if (image.loadable !== true || !Number.isSafeInteger(record.source_revision) || record.source_revision < 1) {
+      grid.append(node("span", "image-button muted", "\u56fe\u7247\u4e0d\u53ef\u7528")); continue;
+    }
+    const path = `/scopes/${encodeURIComponent(scopeRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}?revision=${record.source_revision}`;
+    grid.append(attachmentThumbnail(path, `\u56fe\u7247 ${image.index + 1}`));
   }
   target.append(grid);
 }
 function appendActivityImages(target, record, scopeRef, messageRef) {
   const saved = [], native = [];
   for (const image of record?.images || []) {
-    // Native audit images also carry an original index, but no journal availability flag.
-    (Number.isInteger(image.index) && typeof image.available === "boolean" ? saved : native).push(image);
+    // Journal images bind the request to a recorded native message version.
+    (Number.isInteger(image.index) && typeof image.loadable === "boolean" ? saved : native).push(image);
   }
   if (saved.length) appendJournalImages(target, { ...record, images: saved }, scopeRef, record.message_ref || messageRef);
   if (native.length) appendMessageImages(target, { ...record, images: native }, record.event_ref);

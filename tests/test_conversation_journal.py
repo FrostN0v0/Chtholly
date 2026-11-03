@@ -182,7 +182,7 @@ async def test_safe_versions_retain_edits_and_native_tombstones(journal_db):
     )
     assert "private-pixels" not in persisted
     assert "secret.invalid" not in persisted
-    assert body["images"] == [{"index": 0, "available": False}]
+    assert body["images"] == [{"index": 0, "loadable": False}]
     changes = await native_rows(journal_db, ActivityChange)
     assert [change.kind for change in changes] == ["message", "message", "message"]
     assert not changes[-1].deleted  # Tombstone remains a visible saved archive item.
@@ -517,37 +517,6 @@ async def test_blank_receipt_is_an_explicit_gap_not_requested_aggregate(journal_
 
 
 @pytest.mark.asyncio
-async def test_image_availability_is_batched_for_the_whole_page(journal_db, monkeypatch):
-    from plugins.llm_chat.image_resources import store as resources
-
-    native_scope = await scope(journal_db)
-    source = await chat_session(journal_db, native_scope)
-    async with journal_db.factory() as db, db.begin():
-        for index in range(3):
-            await store.observe_message(
-                db,
-                scope=native_scope,
-                native_message_id=f"image-{index}",
-                direction="incoming",
-                speaker_id="alice",
-                speaker_name="Alice",
-                projection=project([Image(src=f"https://public.invalid/{index}.png")]),
-                observed_at=AT,
-            )
-    calls = []
-
-    async def batch(scope_id, sources, *, session_factory):
-        calls.append((scope_id, sources))
-        return {message_ref: {0: False} for message_ref, _ in sources}
-
-    monkeypatch.setattr(resources, "available_message_images_batch", batch)
-    items = (await store.message_page(source, session_factory=journal_db.factory))["items"]
-    assert len(calls) == 1
-    assert len(calls[0][1]) == 3
-    assert all(item["message"]["images"] == [{"index": 0, "available": False}] for item in items)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("events_first", [False, True])
 async def test_native_receipt_event_binding_survives_both_write_orders(journal_db, native_transport, events_first):
     native_scope = await scope(journal_db)
@@ -790,3 +759,26 @@ async def test_genuine_image_update_advances_authority_even_when_url_is_unchange
     versions = await native_rows(journal_db, JournalMessageVersion)
     assert versions[0].fingerprint == versions[1].fingerprint
     assert versions[1].edited is True
+
+
+@pytest.mark.asyncio
+async def test_image_source_snapshot_uses_native_body_not_mutated_event_content(journal_db, native_transport):
+    native_scope = await scope(journal_db)
+    source = await chat_session(journal_db, native_scope)
+    incoming = native_transport.session(
+        message="immutable-image-source",
+        content='<at id="companion-bot" name="Bot"/> Original <img src="https://image.example/source.png"/>',
+    )
+    expected = project(incoming.event.content)
+    incoming.event.content = MessageChain("Addressing or another handler changed this view")
+    await runtime.observe_native_event(incoming.event, session_factory=journal_db.factory)
+    body = (await store.message_page(source, session_factory=journal_db.factory))["items"][0]["message"]
+    assert body["content"] == expected.content
+    assert body["images"] == [{"index": 0, "loadable": True}]
+    state = await store.native_message_state(
+        native_scope.id, "immutable-image-source", session_factory=journal_db.factory
+    )
+    assert state["fingerprint"] == expected.fingerprint
+    assert (await runtime.capture_source(incoming, session_factory=journal_db.factory))["message_ref"] == body[
+        "message_ref"
+    ]

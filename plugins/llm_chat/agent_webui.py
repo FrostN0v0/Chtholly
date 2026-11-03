@@ -35,6 +35,7 @@ def _remove_registered_routes(app: FastAPI, routes: tuple[BaseRoute, ...]) -> No
 if plug is not None:
     config = plugin_config(LLMChatConfig)
     service = AgentAdminService(config, registered_tool_schemas)
+    plugin.collect_disposes(service.aclose)
     router = create_agent_sessions_router(
         service,
         asset_dir=_ASSET_DIR,

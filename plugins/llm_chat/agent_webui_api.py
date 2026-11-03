@@ -228,11 +228,13 @@ def create_agent_sessions_router(
             return _error_response(exc)
 
     @router.get("/scopes/{scope_ref}/messages/{message_ref}/images/{index}", response_model=None)
-    async def message_image(scope_ref: str, message_ref: str, index: int) -> Response:
+    async def message_image(
+        scope_ref: str, message_ref: str, index: int, revision: Annotated[int, Query(ge=1)]
+    ) -> Response:
         try:
             if not 0 <= index < 32:
                 raise AgentAdminError("Message image unavailable", code="attachment_not_found", status=404)
-            data, mime = await service.read_message_image(scope_ref, message_ref, index)
+            data, mime = await service.read_message_image(scope_ref, message_ref, index, revision)
         except AgentAdminError as exc:
             return _error_response(exc)
         return Response(

@@ -68,6 +68,7 @@ from .session_inspection import (
     session_context_summary,
 )
 from .conversation_journal import store as journal_store
+from .message_images.runtime import MessageImageReader
 from .relationships.identity import resolve_relationship_owner
 from .companion_admin_queries import companion_reviews, companion_review_detail
 from .companion_admin_overview import companion_overview
@@ -94,7 +95,9 @@ class AgentAdminService:
     config: LLMChatConfig
     tool_schemas: list[dict[str, str]]
     attachment_root: Path | None = None
+    message_images: MessageImageReader | None = None
     _payload_cache: OrderedDict = field(default_factory=OrderedDict, init=False, repr=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     @staticmethod
     def _nav_cursor(kind: str, owner: str, position: list[object]) -> str:
@@ -428,14 +431,23 @@ class AgentAdminService:
             raise AgentAdminError("Question not found", code="question_not_found", status=404)
         return {**item, "scope_ref": scope.scope_ref}
 
-    async def read_message_image(self, scope_ref: str, message_ref: str, index: int) -> tuple[bytes, str]:
-        from .image_resources import load_message_image
-
+    async def read_message_image(
+        self, scope_ref: str, message_ref: str, index: int, revision: int
+    ) -> tuple[bytes, str]:
         scope = await self._scope(scope_ref)
-        result = await load_message_image(scope.id, message_ref, index, session_factory=get_session)
+        if self._closed:
+            raise AgentAdminError("Message image unavailable", code="attachment_not_found", status=404)
+        if self.message_images is None:
+            self.message_images = MessageImageReader(session_factory=get_session)
+        result = await self.message_images.read(scope.id, message_ref, index, revision)
         if result is None:
             raise AgentAdminError("Message image unavailable", code="attachment_not_found", status=404)
         return result
+
+    async def aclose(self) -> None:
+        self._closed = True
+        if self.message_images is not None:
+            await self.message_images.aclose()
 
     async def require_scope_turn(self, scope_ref: str, turn_ref: str) -> None:
         scope = await self._scope(scope_ref)
