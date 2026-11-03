@@ -207,6 +207,8 @@ async def project_legacy(db: Any, scope: Any, refs: list[str]) -> list[dict[str,
         (AgentEvent.event_type == "user_input", _nested_user_content_expr(payload, preview_chars=None)),
         else_=_value(payload, "$.message.content", "$.content"),
     )
+    # Keep eligibility out of WHERE: SQLite can otherwise choose global event-type
+    # OR scans instead of the exact references, parsing unrelated historical JSON.
     rows = (
         await db.execute(
             select(
@@ -225,13 +227,13 @@ async def project_legacy(db: Any, scope: Any, refs: list[str]) -> list[dict[str,
                 func.substr(content, 1, 800),
                 func.length(content),
                 turn_revision(scope.scope_id),
+                legacy_condition(scope.scope_id).label("eligible"),
             )
             .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
             .join(ContextSession, ContextSession.id == AgentTurn.session_id)
             .where(
                 ContextSession.scope_id == scope.scope_id,
                 AgentEvent.event_ref.in_(refs),
-                legacy_condition(scope.scope_id),
             )
         )
     ).all()
@@ -239,7 +241,8 @@ async def project_legacy(db: Any, scope: Any, refs: list[str]) -> list[dict[str,
         _legacy_row(
             scope, event_ref, created_at, event_type, turn_ref, name, session_ref, content or "", chars or 0, revision
         )
-        for event_ref, created_at, event_type, turn_ref, name, session_ref, content, chars, revision in rows
+        for event_ref, created_at, event_type, turn_ref, name, session_ref, content, chars, revision, eligible in rows
+        if eligible
     ]
 
 
