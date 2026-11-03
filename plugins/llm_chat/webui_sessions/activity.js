@@ -7,15 +7,15 @@
   const MAX_DETAILS = 12;
   const MAX_OPEN = 12;
   const CONCURRENCY = 3;
-  const KINDS = new Set(["message", "turn", "review", "reminder", "reminder_occurrence", "question"]);
+  const KINDS = new Set(["message", "invocation"]);
   const SCORE_STATUS = {
     scored: "\u5df2\u8bc4\u5206", low_score: "\u4f4e\u4e8e\u9608\u503c", ineligible: "\u4e0d\u53c2\u4e0e\u8bc4\u5206",
     unavailable: "\u8bc4\u5206\u4e0d\u53ef\u7528", refused: "\u8bc4\u5206\u670d\u52a1\u62d2\u7b54",
   };
 
   function create(hooks) {
-    const { node, button, disclosure, badge, date, request, fetchTurn, renderNative, renderReview, messageCoverage, inspect, changed, showError } = hooks;
-    let session = null;
+    const { node, button, disclosure, badge, date, request, fetchTurn, renderInvocation, showError } = hooks;
+    let scope = null;
     let target = null;
     let list = null;
     let controls = null;
@@ -34,12 +34,14 @@
     let active = 0;
     let frame = 0;
     let anchor = null;
+    let anchorScrollTop = 0;
     let selectedRef = "";
+    let selectedKey = "";
     const externalPins = new Set();
     const queue = [];
     const records = new Map();
     const details = new Map();
-    const instant = (value) => Date.parse(value) || 0;
+    const instant = (value) => Date.parse(typeof value === "string" && !/(?:Z|[+-]\d\d:\d\d)$/i.test(value) ? `${value}Z` : value) || 0;
     const cancelled = () => new DOMException("读取已停止", "AbortError");
     const usable = () => enabled && !document.hidden && target?.isConnected && Boolean(target.getClientRects().length);
     const ordered = () => [...records.values()].sort((a, b) => instant(a.item.created_at) - instant(b.item.created_at) || a.item.key.localeCompare(b.item.key));
@@ -53,6 +55,7 @@
     }
     function captureAnchor() {
       if (!scroller || !list || !usable()) return;
+      anchorScrollTop = scroller.scrollTop;
       const top = scroller.getBoundingClientRect().top;
       const row = ordered().find((record) => record.root.getBoundingClientRect().bottom > top + 2);
       if (!row) { anchor = null; return; }
@@ -60,6 +63,9 @@
       candidates.sort((a, b) => Math.abs(a.getBoundingClientRect().top - top) - Math.abs(b.getBoundingClientRect().top - top));
       const element = candidates[0] || row.root;
       anchor = { key: row.item.key, part: element === row.root ? null : keyOf(element, row.root), offset: element.getBoundingClientRect().top - top };
+    }
+    function refreshAnchor() {
+      if (scroller && (!anchor || !records.has(anchor.key) || scroller.scrollTop !== anchorScrollTop)) captureAnchor();
     }
     function restoreAnchor(value = anchor) {
       const row = value && records.get(value.key)?.root;
@@ -69,6 +75,7 @@
       const delta = element.getBoundingClientRect().top - scroller.getBoundingClientRect().top - value.offset;
       if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
       anchor = value;
+      anchorScrollTop = scroller.scrollTop;
     }
     function snapshot(root) {
       const focus = root.contains(document.activeElement) ? document.activeElement : null;
@@ -80,7 +87,7 @@
       };
     }
     function preserve(root, update) {
-      captureAnchor();
+      refreshAnchor();
       const savedAnchor = anchor;
       const owner = records.get(root.closest(".activity-item")?.dataset.activityKey);
       const current = snapshot(root);
@@ -108,7 +115,7 @@
     }
     function pinned(record) {
       return record.root.contains(document.activeElement) || Boolean(record.root.querySelector("details[open]"))
-        || (record.item.turn?.turn_ref && record.item.turn.turn_ref === selectedRef);
+        || record.item.key === selectedKey;
     }
     function cachePinned(key) {
       const entry = details.get(key);
@@ -122,7 +129,7 @@
       entry.controller.abort(); details.delete(key);
       for (const record of records.values()) {
         if (record.detailKey === key && !pinned(record)) {
-          record.bundle = null; record.review = null; record.message = null;
+          record.message = null;
           record.detailRevision = null;
           if (record.mounted) renderBody(record);
         }
@@ -190,9 +197,9 @@
       }, signal, fresh);
     }
     function messageDetail(messageRef, signal, fresh = false) {
-      const source = session.session_ref;
+      const source = scope.scope_ref;
       return detail(`message:${source}:${messageRef}`, async (signal) => {
-        const result = await request(`/sessions/${encodeURIComponent(source)}/messages/${encodeURIComponent(messageRef)}`, { signal });
+        const result = await request(`/scopes/${encodeURIComponent(source)}/messages/${encodeURIComponent(messageRef)}`, { signal });
         return result.item?.message || result.item;
       }, signal, fresh);
     }
@@ -208,21 +215,6 @@
       enabled = value;
       if (!value) cancel();
       else resume();
-    }
-    function destination(item) {
-      const value = item.destination || item.reminder?.destination;
-      if (!value || value.is_source_scope !== false) return "";
-      return value.type === "dm" ? `发往私聊 ${value.platform_user_id || ""}，非本频道送达` : `发往其他频道 ${value.channel_id || ""}，非本频道送达`;
-    }
-    function metadata(item) {
-      if (item.kind === "message") return item.message?.speaker?.name || "发言人未记录";
-      if (item.kind === "question") return `等待用户确认 · ${item.question?.text || "问题未记录"}`;
-      if (item.kind === "review") return "复盘";
-      if (item.kind === "reminder") return `提醒计划 · ${item.reminder?.goal || ""}`;
-      if (item.kind === "reminder_occurrence") return `提醒执行 #${item.occurrence?.sequence ?? "?"}`;
-      if (item.relation === "reminder") return `提醒执行 · ${item.reminder?.goal || ""}`;
-      if (item.relation === "contact") return "主动联系";
-      return `模型轮次 #${item.turn?.sequence ?? "?"}`;
     }
     function renderControls() {
       if (!controls) return;
@@ -263,15 +255,6 @@
       if (!coverage.hidden) controls.append(coverage);
       if (focused) summary.focus({ preventScroll: true });
     }
-    function renderReminder(item) {
-      const body = node("div", "activity-reminder-state");
-      const reminder = item.reminder || {};
-      body.append(node("p", "", reminder.goal || "提醒目标未记录"), node("p", "activity-reminder-meta", `${date(reminder.due_at)} · ${reminder.delivery === "dm" ? "私聊" : reminder.delivery === "channel" ? "频道" : "目的地未记录"}`));
-      if (destination(item)) body.append(node("p", "partial-notice", destination(item)));
-      if (reminder.paused_reason) body.append(node("p", "partial-notice", reminder.paused_reason));
-      if (reminder.source_turn_ref) body.append(button("查看创建轮次", () => hooks.evidence({ turn_ref: reminder.source_turn_ref, session_ref: item.session_ref })));
-      return body;
-    }
     function scoreBadge(decision) {
       const known = typeof decision.score === "number" && Number.isFinite(decision.score);
       const item = node("span", `message-score${known && decision.admitted ? " is-admitted" : ""}`, known ? `${decision.score}\u5206` : "\u2014");
@@ -284,7 +267,7 @@
     }
     function renderMessageContent(message, record) {
       const speaker = typeof message.speaker === "object" ? message.speaker?.name : message.speaker;
-      const role = message.speaker?.role || message.role || (message.direction === "outgoing" ? "assistant" : "participant");
+      const role = SessionContent.messageRole(message, message.direction === "outgoing" ? "assistant" : "participant");
       const row = node("div", `message-row journal-message ${SessionContent.messageClass(role)}`);
       const column = node("div", "message-column");
       const heading = node("header", "message-header");
@@ -294,44 +277,33 @@
       for (const decision of message.decisions || []) heading.append(scoreBadge(decision));
       const bubble = node("div", "message-bubble");
       bubble.append(SessionContent.message({ ...message, content: message.content_available === false ? "" : message.content, speaker: null, truncated: message.content_truncated }, {
-        renderImages(body, saved) { hooks.appendJournalImages?.(body, saved, session.session_ref, message.message_ref); },
+        renderImages(body, saved) { hooks.appendMessageImages?.(body, saved, scope.scope_ref, message.message_ref); },
       }));
       if (message.content_available === false) bubble.append(node("p", "muted message-content-unavailable", "\u6b63\u6587\u672a\u7559\u5b58"));
       if (message.reply_to_message_ref && !message.reply_to) {
         const reply = disclosure("查看被回复消息", "", "message-reply-preview journal-reply");
         reply.item.dataset.detailKey = `reply:${message.reply_to_message_ref}`;
         let pending = false;
+        let replyController = null;
         reply.item.addEventListener("toggle", async () => {
-          if (!reply.item.open || pending || reply.content.childNodes.length) return;
+          if (!reply.item.open) { replyController?.abort(); pending = false; return; }
+          if (pending || reply.content.childNodes.length) return;
+          const current = new AbortController(); replyController = current;
+          const signal = AbortSignal.any([current.signal, record.controller.signal]);
           pending = true;
           try {
-            const value = await messageDetail(message.reply_to_message_ref, record.controller?.signal);
-            if (reply.item.isConnected && reply.item.open) reply.content.append(SessionContent.message({ ...value, speaker: typeof value.speaker === "object" ? value.speaker?.name : value.speaker }));
+            const value = await messageDetail(message.reply_to_message_ref, signal);
+            if (!signal.aborted && reply.item.isConnected && reply.item.open) reply.content.append(SessionContent.message({ ...value, speaker: typeof value.speaker === "object" ? value.speaker?.name : value.speaker }, {
+              renderImages(body, saved) { hooks.appendMessageImages?.(body, saved, scope.scope_ref, value.message_ref || message.reply_to_message_ref); },
+            }));
           } catch (error) { if (error?.name !== "AbortError") reply.content.append(node("p", "error", error.message)); }
-          finally { pending = false; }
+          finally { if (replyController === current) pending = false; }
         });
         bubble.prepend(reply.item);
       }
       column.append(heading, bubble);
       row.append(SessionContent.avatar(speaker, role), column);
       return row;
-    }
-    function renderQuestion(item) {
-      const question = item.question || {};
-      const body = node("div", "activity-question-state");
-      body.append(SessionContent.markdown(question.text || "问题未记录"));
-      if (question.options?.length) {
-        const options = node("ul", "question-options");
-        for (const option of question.options) options.append(node("li", "", typeof option === "string" ? option : option.label || option.text || option.value || "选项"));
-        body.append(options);
-      }
-      body.append(node("p", "muted", `状态：${question.status || "未记录"} · 到期 ${date(question.expires_at)}`));
-      if (question.answer_preview) body.append(node("h4", "", "真实用户回答"), SessionContent.markdown(question.answer_preview));
-      if (question.answered_at) body.append(node("p", "muted", `回答时间 ${date(question.answered_at)}`));
-      for (const [ref, title] of [[question.source_turn_ref, "查看提问轮次"], [question.resume_turn_ref, "查看续接轮次"]]) {
-        if (ref) body.append(button(title, () => hooks.evidence({ turn_ref: ref, session_ref: item.session_ref })));
-      }
-      return body;
     }
     function renderBody(record) {
       if (!record.mounted || !record.body) return;
@@ -340,42 +312,29 @@
         record.body.replaceChildren();
         if (item.kind === "message") {
           record.body.append(renderMessageContent(item.message || {}, record));
-          if (item.message?.message_ref && item.message.content_truncated) {
-            const full = disclosure("\u5c55\u5f00", "", "journal-full-message");
+          if (item.message?.message_ref && (item.message.content_truncated || item.message.detail_available)) {
+            const full = disclosure(item.message.content_truncated ? "\u5c55\u5f00" : "\u539f\u59cb\u8bb0\u5f55", "", "journal-full-message");
             full.item.dataset.detailKey = "full-message";
-            if (record.message) full.content.append(renderMessageContent({ ...record.message, content_truncated: false }, record));
+            if (record.message) full.content.append(renderMessageContent(record.message, record));
             else full.content.append(node("p", "muted", "\u8bfb\u53d6\u4e2d\u2026"));
-            full.item.addEventListener("toggle", () => { if (full.item.open) ensure(record).catch(showError); });
+            full.item.addEventListener("toggle", () => {
+              if (full.item.open) ensure(record).catch(showError);
+              else { record.controller?.abort(); record.pending = false; record.job = null; record.root.setAttribute("aria-busy", "false"); }
+            });
             record.body.append(full.item);
           }
-        } else if (item.kind === "question") record.body.append(renderQuestion(item));
-        else if (item.kind === "reminder") record.body.append(renderReminder(item));
-        else if (item.kind === "reminder_occurrence") {
-          record.body.append(node("p", "partial-notice", item.recording_status === "invalid" ? "原生执行记录关联无效" : "本次执行未留存原生轮次记录"), badge(item.occurrence?.state), renderReminder(item));
-        } else if (record.bundle || record.review) {
-          if (item.kind === "review" && record.review) record.body.append(renderReview(record.review, null, record.bundle));
-          else if (record.bundle) {
-            record.body.append(renderNative(record.bundle, { background: item.relation === "reminder" || item.relation === "contact", includeReview: false, destination: destination(item) }));
-            const choose = button("检查本轮上下文与关系", () => { select(item.turn?.turn_ref); inspect(record.bundle); });
-            choose.dataset.focusKey = `${item.key}:inspect`; record.body.append(choose);
-          }
-        } else if (record.fold?.item.open && !record.error) record.body.append(node("p", "activity-loading", record.pending ? "正在读取原生记录…" : "展开后读取原生记录"));
-        if (item.kind === "turn") {
-          const coverage = messageCoverage(item.turn);
-          const missing = [!coverage.incoming ? "输入" : "", !coverage.outgoing ? "送达" : ""].filter(Boolean).join("与");
-          if (missing) record.body.prepend(node("p", "partial-notice", `${missing}归档不完整：未被消息卡覆盖的原生或旧记录仍在本轮展示，不代表完整聊天归档。`));
-        }
+        } else if (record.fold?.item.open) record.body.append(renderInvocation(item.invocation || {}, item));
         if (record.error) record.body.append(node("p", "error", record.error), button("重试读取", () => ensure(record, true)));
       });
-      if (record.bundle || record.message || record.review) record.restoreState = null;
+      if (record.message) record.restoreState = null;
     }
     async function ensure(record, fresh = false) {
       if (!usable() || !record.mounted) return;
       if (record.pending) return record.job;
       const item = record.item;
-      if (!["message", "turn", "review"].includes(item.kind)) return;
+      if (item.kind !== "message" || !item.message?.message_ref) return;
       fresh ||= Boolean(record.needsFresh);
-      if (!fresh && record.detailRevision === item.revision && (record.bundle || record.message || record.review)) return;
+      if (!fresh && record.detailRevision === item.revision && record.message) return;
       record.pending = true; record.error = "";
       record.root.setAttribute("aria-busy", "true");
       record.controller?.abort(); record.controller = new AbortController();
@@ -383,25 +342,10 @@
       const version = generation;
       const revision = item.revision;
       record.job = (async () => {
-        if (item.kind === "message") {
-          record.detailKey = `message:${session.session_ref}:${item.message.message_ref}`;
-          const value = await messageDetail(item.message.message_ref, signal, fresh);
-          if (version !== generation || signal.aborted || record.item.revision !== revision) return;
-          record.message = value;
-        } else {
-          if (item.kind === "review") {
-            const value = await review(item.scope_ref, item.review.review_ref, signal, fresh);
-            if (version !== generation || signal.aborted || record.item.revision !== revision) return;
-            record.review = value;
-          }
-          const turnRef = item.turn?.turn_ref || record.review?.native_turn?.turn_ref;
-          if (turnRef) {
-            record.detailKey = `turn:${turnRef}`;
-            const value = await bundle(turnRef, signal, fresh);
-            if (version !== generation || signal.aborted) return;
-            record.bundle = { ...value, activity: record.item }; changed?.(record.bundle);
-          }
-        }
+        record.detailKey = `message:${scope.scope_ref}:${item.message.message_ref}`;
+        const value = await messageDetail(item.message.message_ref, signal, fresh);
+        if (version !== generation || signal.aborted || record.item.revision !== revision) return;
+        record.message = value;
         if (version === generation && !signal.aborted && record.item.revision === revision) { record.detailRevision = revision; record.needsFresh = false; }
       })().catch((error) => { if (version === generation && error?.name !== "AbortError") record.error = error.message; })
         .finally(() => {
@@ -421,19 +365,18 @@
       if (item.kind === "message") {
         record.body = node("div", "activity-message-body"); record.root.append(record.body);
       } else {
-        const fold = disclosure(metadata(item), "", `record-card activity-disclosure ${item.kind === "turn" ? "activity-turn-summary" : ""}`);
-        fold.item.dataset.detailKey = "activity-record";
+        const invocation = item.invocation || {};
+        const fold = disclosure(invocation.name || (invocation.type === "model" ? "\u6a21\u578b\u672a\u8bb0\u5f55" : "\u5de5\u5177\u672a\u8bb0\u5f55"), "", `record-card activity-disclosure ${invocation.type === "model" ? "model-record" : "tool-record"}`);
+        fold.item.dataset.detailKey = "invocation";
         fold.summary.dataset.focusKey = `${item.key}:expand`;
-        fold.summary.append(badge(item.question?.status || item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status), node("span", "activity-record-time", date(item.review?.started_at || item.created_at)));
-        if (item.kind === "turn") {
-          const turn = item.turn || {};
-          fold.summary.append(node("span", "muted activity-turn-counts", `${turn.model_call_count ?? "?"} 次模型 · ${turn.tool_call_count ?? "?"} 次工具`));
-        }
+        if (hooks.traceIcon) fold.summary.prepend(hooks.traceIcon(invocation.type));
+        fold.summary.append(badge(invocation.status), node("span", "activity-record-duration", hooks.duration?.(invocation.duration_ms) || ""), node("time", "activity-record-time", date(item.created_at)));
         record.fold = fold; record.body = fold.content; record.root.append(fold.item);
+        fold.item._sessionExpand = () => { if (fold.item.open) renderBody(record); };
         fold.item.addEventListener("toggle", () => {
-          if (fold.item.open) ensure(record).catch(showError);
-          else { record.controller?.abort(); record.pending = false; record.job = null; record.root.setAttribute("aria-busy", "false"); trimDetails(); }
-          captureAnchor(); scheduleWindow();
+          if (fold.item.open) fold.item._sessionExpand();
+          else { record.body.replaceChildren(); trimDetails(); }
+          refreshAnchor(); scheduleWindow();
         });
       }
       record.root.addEventListener("toggle", record.onToggle, true);
@@ -449,25 +392,28 @@
       record.root.replaceChildren(); record.root.classList.add("activity-placeholder");
       record.root.style.minHeight = `${record.height}px`;
       record.mounted = false; record.body = null; record.fold = null;
-      record.bundle = null; record.review = null; record.message = null; record.detailRevision = null;
+      record.message = null; record.detailRevision = null;
     }
     function makeRecord(item) {
       const root = node("article", `activity-item activity-${item.kind} activity-placeholder`);
       root.dataset.recordKey = item.key; root.dataset.activityKey = item.key; root.style.minHeight = item.kind === "message" ? "150px" : "58px";
-      const record = { item, root, body: null, fold: null, mounted: false, height: item.kind === "message" ? 150 : 58, bundle: null, review: null, message: null, pending: false, error: "", job: null, detailRevision: null, detailKey: "", controller: null, onToggle: null };
+      root.tabIndex = -1;
+      const record = { item, root, body: null, fold: null, mounted: false, height: item.kind === "message" ? 150 : 58, message: null, pending: false, error: "", job: null, detailRevision: null, detailKey: "", controller: null, onToggle: null };
       record.onToggle = (event) => {
         if (event.target.open && [...records.values()].filter((entry) => entry !== record && pinned(entry)).length >= MAX_OPEN) {
           event.target.open = false; notice = "已固定 12 条展开/选中记录；请先折叠一条再展开其他记录。"; renderControls(); return;
         }
         if (event.target.open && event.target.classList.contains("journal-full-message")) ensure(record).catch(showError);
         if (!event.target.open) record.restoreState = null;
-        captureAnchor(); scheduleWindow();
+        refreshAnchor(); scheduleWindow();
       };
       return record;
     }
     function windowRows() {
       frame = 0;
       if (!usable() || !scroller || !list) return;
+      // Keep the read anchor across placeholder resizes; only actual scrolling selects another row.
+      refreshAnchor();
       const viewport = scroller.getBoundingClientRect();
       const rows = ordered();
       const near = rows.filter((record) => {
@@ -476,14 +422,15 @@
       });
       const center = (viewport.top + viewport.bottom) / 2;
       near.sort((a, b) => Math.abs(a.root.getBoundingClientRect().top - center) - Math.abs(b.root.getBoundingClientRect().top - center));
-      const visible = new Set(near.slice(0, MAX_MOUNTED).map((record) => record.item.key));
+      const fixed = new Set(rows.filter(pinned).map((record) => record.item.key));
+      const visible = new Set(near.filter((record) => !fixed.has(record.item.key)).slice(0, Math.max(0, MAX_MOUNTED - fixed.size)).map((record) => record.item.key));
       const saved = anchor;
       for (const record of rows) {
         if (record.dirty && enabled && (visible.has(record.item.key) || pinned(record))) {
           preserve(record.root, () => {
             record.controller?.abort(); sizes.unobserve(record.root); record.root.removeEventListener("toggle", record.onToggle, true);
             record.root.replaceChildren(); record.mounted = false; record.dirty = false;
-            record.bundle = null; record.review = null; record.message = null; record.detailRevision = null; record.pending = false;
+            record.message = null; record.detailRevision = null; record.pending = false;
             mount(record);
           });
           if (record.root.querySelector("details[open]")) ensure(record, true).catch(showError);
@@ -501,9 +448,10 @@
       }
       restoreAnchor(); scheduleWindow();
     });
-    function onScroll() { captureAnchor(); scheduleWindow(); }
+    function onScroll() { refreshAnchor(); scheduleWindow(); }
     function trimRecords(mode) {
       const rows = ordered();
+      const previousSize = records.size;
       if (mode === "older") rows.reverse();
       for (const record of rows) {
         if (records.size <= MAX_RECORDS) break;
@@ -519,6 +467,7 @@
         record.controller?.abort(); sizes.unobserve(record.root); record.root.remove(); records.delete(record.item.key);
         if (mode === "older") latest = false;
       }
+      if (mode === "changes" && records.size < previousSize) { latest = false; nextCursor = null; }
       if (records.size >= MAX_RECORDS) notice = "为保持性能，仅保留附近 240 条摘要；展开与选中记录固定保留。可返回最新记录。";
     }
     function merge(result, mode) {
@@ -533,37 +482,24 @@
           if (!item || typeof item.key !== "string" || !KINDS.has(item.kind)) continue;
           let record = records.get(item.key);
           if (!record) {
-            if (mode === "changes" && (!latest || (oldest && instant(item.created_at) < instant(oldest.created_at)))) {
+            if (mode === "changes" && (!latest || (nextCursor && oldest && instant(item.created_at) < instant(oldest.created_at)))) {
               if (!latest) notice = "有新记录。返回最新记录可查看；当前历史阅读位置未变。";
               continue;
             }
             record = makeRecord(item); records.set(item.key, record);
           } else if (record.item.revision !== item.revision) {
-            const wasOpen = Boolean(record.root.querySelector("details[open]"));
             record.restoreState = snapshot(record.root);
-            record.item = item;
-            record.needsFresh = true;
+            record.item = item; record.needsFresh = true;
             record.controller?.abort(); record.pending = false; record.job = null;
             record.root.setAttribute("aria-busy", "false");
             if (record.mounted && enabled) {
-              if (record.fold) {
-                record.fold.summary.querySelector(".disclosure-title").textContent = metadata(item);
-                record.fold.summary.querySelector(".badge")?.replaceWith(badge(item.question?.status || item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status));
-                record.fold.summary.querySelector(".activity-record-time").textContent = date(item.review?.started_at || item.created_at);
-                const counts = record.fold.summary.querySelector(".activity-turn-counts");
-                if (counts) counts.textContent = `${item.turn?.model_call_count ?? "?"} 次模型 · ${item.turn?.tool_call_count ?? "?"} 次工具`;
-              }
-              if (item.kind === "message" || !wasOpen) {
-                if (!wasOpen) { record.bundle = null; record.review = null; record.message = null; record.detailRevision = null; }
-                renderBody(record);
-              }
+              preserve(record.root, () => {
+                sizes.unobserve(record.root); record.root.removeEventListener("toggle", record.onToggle, true);
+                record.root.replaceChildren(); record.mounted = false; record.message = null; record.detailRevision = null;
+                mount(record);
+              });
+              if (record.root.querySelector(".journal-full-message[open]")) ensure(record, true).catch(showError);
             } else record.dirty = true;
-            if (enabled && (wasOpen || item.turn?.turn_ref === selectedRef)) ensure(record, true).catch(showError);
-            else if (!enabled && item.turn?.turn_ref === selectedRef) bundle(selectedRef, undefined, true).then((value) => {
-              if (record.item.revision !== item.revision) return;
-              record.bundle = { ...value, activity: item }; record.detailRevision = item.revision; record.needsFresh = false;
-              changed?.(record.bundle);
-            }).catch(showError);
           }
         }
         let previous = null;
@@ -580,18 +516,18 @@
       scheduleWindow();
     }
     async function loadPage(mode = "initial") {
-      if (!session || document.hidden || !target?.isConnected) return;
+      if (!scope || document.hidden || !target?.isConnected) return;
       if (pageJob) return pageJob;
       if (mode === "older" && !nextCursor && loaded) return;
       const version = generation;
-      const source = session.session_ref;
+      const source = scope.scope_ref;
       const cursor = mode === "older" ? nextCursor : null;
       pageError = "";
       pageJob = (async () => {
         try {
-          const query = new URLSearchParams({ view: "activity", limit: String(PAGE_SIZE), ...(cursor ? { cursor } : {}), ...(mode === "changes" && changeCursor ? { after: changeCursor } : {}) });
-          const result = await request(`/sessions/${encodeURIComponent(source)}/turns?${query}`, { signal: controller.signal });
-          if (version !== generation || source !== session?.session_ref) return;
+          const query = new URLSearchParams({ limit: String(PAGE_SIZE), ...(cursor ? { cursor } : {}), ...(mode === "changes" && changeCursor ? { after: changeCursor } : {}) });
+          const result = await schedule((signal) => request(`/scopes/${encodeURIComponent(source)}/activity?${query}`, { signal }), controller.signal);
+          if (version !== generation || source !== scope?.scope_ref) return;
           if (result.reset_required) {
             notice = "同步游标已过期；请重新载入最新记录以补齐变更。";
             latest = false; changeCursor = ""; return;
@@ -605,6 +541,10 @@
           if (mode !== "changes" || result.items?.length || result.removed_keys?.length) merge(result, mode);
           if (mode !== "changes") nextCursor = next;
           if (mode !== "older" && result.change_cursor) changeCursor = result.change_cursor;
+          if ((mode === "initial" || mode === "reset") && scroller) {
+            scroller.scrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+            captureAnchor();
+          }
           return Boolean(result.has_more_changes);
         } catch (error) { if (version === generation && error?.name !== "AbortError") pageError = error.message; }
         finally { if (version === generation) { pageJob = null; renderControls(); } }
@@ -621,27 +561,26 @@
     async function open(element, selected) {
       cancel(); scroller?.removeEventListener("scroll", onScroll);
       for (const record of records.values()) sizes.unobserve(record.root);
-      records.clear(); details.clear(); externalPins.clear(); selectedRef = "";
-      session = selected; target = element; enabled = true; anchor = null;
+      records.clear(); details.clear(); externalPins.clear(); selectedRef = ""; selectedKey = "";
+      scope = selected; target = element; enabled = true; anchor = null;
       nextCursor = null; changeCursor = ""; loaded = false; latest = true; notice = ""; pageError = "";
       controls = node("div", "actions activity-controls"); coverage = node("details", "activity-coverage"); coverage.hidden = true;
       list = node("div", "activity-feed"); list.dataset.windowLimit = String(MAX_RECORDS);
       target.replaceChildren(controls, list);
       scroller = target.closest(".inspector"); scroller?.addEventListener("scroll", onScroll, { passive: true });
-      if (!session) { list.append(node("p", "empty", "请选择一个普通会话")); return; }
+      if (!scope) { list.append(node("p", "empty", "\u8bf7\u9009\u62e9\u9891\u9053")); return; }
       await loadPage(); captureAnchor(); windowRows();
     }
     async function reveal(turnRef) {
-      const record = [...records.values()].find((entry) => entry.item.turn?.turn_ref === turnRef || entry.item.review?.native_turn?.turn_ref === turnRef || entry.review?.native_turn?.turn_ref === turnRef);
+      const record = [...records.values()].find((entry) => entry.item.invocation?.turn_ref === turnRef || entry.item.message?.turn_refs?.includes(turnRef));
       if (!record) return false;
-      select(turnRef); mount(record);
+      selectedKey = record.item.key; select(turnRef); windowRows(); mount(record);
       if (record.fold) record.fold.item.open = true;
-      await ensure(record); record.root.scrollIntoView({ block: "center" });
-      record.fold?.summary.focus({ preventScroll: true });
-      if (record.bundle) inspect(record.bundle);
+      record.root.scrollIntoView({ block: "center" });
+      (record.fold?.summary || record.root).focus({ preventScroll: true });
       captureAnchor(); return true;
     }
-    function select(turnRef) { selectedRef = turnRef || ""; trimDetails(); scheduleWindow(); }
+    function select(turnRef) { selectedRef = turnRef || ""; if (!turnRef) selectedKey = ""; trimDetails(); scheduleWindow(); }
     function pin(turnRef, value) { if (value) externalPins.add(`turn:${turnRef}`); else externalPins.delete(`turn:${turnRef}`); trimDetails(); }
     function resume() {
       enabled = true; scheduleWindow();

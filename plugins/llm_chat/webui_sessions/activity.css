@@ -1,22 +1,19 @@
 .activity-controls { padding: 0 0 12px; margin-bottom: 6px; border-bottom: 1px solid var(--border); }
-.activity-controls button, .activity-turn-body > button, .activity-disclosure > .disclosure-content > button { min-height: 28px; padding: 3px 8px; font-size: 12px; }
+.activity-controls button, .invocation-actions button { min-height: 28px; padding: 3px 8px; font-size: 12px; }
 .activity-controls > .error, .activity-controls > p { flex-basis: 100%; }
 .activity-feed { display: grid; gap: 14px; min-width: 0; overflow-anchor: none; }
 .activity-item { min-width: 0; }
-.activity-turn-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; margin-bottom: 6px; padding-top: 6px; border-top: 1px solid var(--border); font-size: 11px; }
-.activity-turn-heading > button { margin-left: auto; }
-.activity-turn-body, .activity-reminder-state { min-width: 0; }
-.activity-turn-body > * + *, .activity-reminder-state > * + * { margin-top: 10px; }
-.activity-feed > .activity-item:first-child .activity-turn-heading { border-top: 0; }
 .activity-disclosure > .disclosure-summary { width: 100%; min-height: 30px; padding: 3px 0; }
 .activity-disclosure > .disclosure-summary > .disclosure-heading { flex: 1 1 auto; }
-.activity-disclosure > .disclosure-summary > .activity-record-time { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; }
+.activity-disclosure > .disclosure-summary > .activity-record-time, .activity-record-duration { color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11px; }
 .activity-disclosure > .disclosure-summary .disclosure-title { font-size: 13px; }
 .activity-disclosure > .disclosure-content { margin-bottom: 12px; }
+.activity-invocation { margin-left: 43px; }
+.activity-invocation .disclosure-title { font-size: 12px; }
+.activity-invocation .badge { padding: 0 4px; font-size: 10px; }
+.atomic-invocation-detail { display: grid; gap: 12px; }
+.atomic-invocation-detail > .call-panel { padding: 8px; border: 1px solid var(--border); border-radius: 6px; background: var(--soft); }
 .activity-feed .conversation-flow { gap: 11px; }
-.activity-feed .conversation-flow > .record-card { margin: 0 0 0 43px; }
-.activity-feed .activity-preparation .input-record { padding-left: 0; }
-.activity-reminder-meta, .activity-loading { font-size: 12px; }
 .companion-inspection .companion-decision-summary { padding: 7px 10px; font-size: 14px; line-height: 1.6; }
 .companion-proposed-contact, .companion-actual-contact { display: grid; gap: 6px; min-width: 0; font-size: 13px; }
 .companion-proposed-contact > strong, .companion-actual-contact > h4 { font-size: 12px; font-weight: 600; }
@@ -35,10 +32,9 @@
 @media (max-width: 520px) {
   .context-bar > .context-picker { grid-column: 1 / -1; }
   .activity-feed { gap: 12px; }
-  .activity-feed .conversation-flow > .record-card { margin-left: 35px; }
+  .activity-invocation { margin-left: 35px; }
+  .activity-disclosure > .disclosure-summary > .activity-record-time { flex-basis: auto; }
   .activity-disclosure > .disclosure-summary { flex-wrap: wrap; gap: 4px 8px; }
-  .activity-disclosure > .disclosure-summary > .activity-record-time { flex-basis: 100%; }
-  .activity-turn-heading > .muted { max-width: calc(100% - 80px); }
   .activity-disclosure > .disclosure-content { padding-left: 8px; margin-left: 3px; }
 }
 .activity-placeholder { contain: strict; overflow: hidden; }
@@ -49,10 +45,6 @@
 .activity-coverage-popover p { margin: 0; }
 .activity-coverage-popover p + p { margin-top: 5px; }
 .activity-item[aria-busy="true"] { cursor: progress; }
-.activity-turn-summary > .disclosure-summary { flex-wrap: wrap; padding: 8px; border: 1px solid var(--border); border-radius: 8px; background: var(--soft); }
-.activity-turn-summary > .disclosure-summary > .disclosure-heading { flex: 0 0 auto; }
-.activity-turn-summary > .disclosure-summary > .activity-record-time { white-space: nowrap; }
-.activity-turn-counts { flex: 1 1 160px; padding-left: 0; font-variant-numeric: tabular-nums; }
 .activity-message-body > .journal-full-message { margin: 3px 0 0 43px; padding: 0; border: 0; background: transparent; }
 .journal-full-message > .disclosure-summary { width: fit-content; min-height: 20px; padding: 0; gap: 4px; color: var(--muted); background: transparent; border: 0; }
 .journal-full-message > .disclosure-summary .disclosure-title { font-size: 11px; font-weight: 400; color: inherit; }
@@ -63,13 +55,10 @@
 .message-score { display: inline-block; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); background: var(--soft); font-size: 10px; line-height: 1.5; white-space: nowrap; }
 .message-score.is-admitted { color: var(--success); border-color: color-mix(in srgb, var(--success) 30%, transparent); background: var(--success-soft); }
 .message-score, .message-time { font-variant-numeric: tabular-nums; }
-.activity-question-state { display: grid; gap: 10px; min-width: 0; }
-.question-options { margin: 0; padding-left: 22px; overflow-wrap: anywhere; }
 .scope-page-controls { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }
 .scope-page-controls button { min-height: 28px; padding: 2px 7px; }
 .context-picker > select { min-width: 0; }
-.session-page-controls { padding: 10px 16px; border-top: 1px solid var(--border); justify-content: center; }
-.session-page-controls button, .forward-page-controls button, .payload-page-controls button { font-size: 12px; padding: 4px 8px; }
+.forward-page-controls button, .payload-page-controls button { font-size: 12px; padding: 4px 8px; }
 .forward-page { display: grid; gap: 10px; }
 .forward-page-controls { margin-bottom: 10px; }
 .payload-chunk { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: 12px/1.75 ui-monospace, monospace; }
@@ -77,6 +66,5 @@
 .payload-page-controls { padding-top: 8px; }
 .journal-images .image-button { min-height: 54px; }
 @media (max-width: 520px) {
-  .context-picker .scope-page-controls { justify-self: end; }
   .activity-message-body > .journal-full-message { margin-left: 35px; }
 }

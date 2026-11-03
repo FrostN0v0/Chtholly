@@ -8,11 +8,20 @@ from typing import Any
 from secrets import token_hex
 import binascii
 from datetime import datetime
+from dataclasses import dataclass
 
 from sqlalchemy import Text, Index, String, or_, and_, func, select, update
 from entari_plugin_database import Base, Mapped, get_session, mapped_column
 
 from .models import AgentTurn, ContextSession
+
+
+@dataclass(frozen=True, slots=True)
+class ActivityScope:
+    scope_id: int
+    scope_ref: str
+    session_ref: None = None
+    id: None = None
 
 
 def _admin_error(message: str, **kwargs: Any) -> ValueError:
@@ -103,7 +112,14 @@ def _cursor(source: Any, position: int, epoch: str) -> str:
     return (
         base64.urlsafe_b64encode(
             json.dumps(
-                {"v": 1, "scope": source.scope_id, "session": source.session_ref, "after": position, "epoch": epoch},
+                {
+                    "v": 1,
+                    "scope": source.scope_id,
+                    "scope_ref": getattr(source, "scope_ref", None),
+                    "session": source.session_ref,
+                    "after": position,
+                    "epoch": epoch,
+                },
                 separators=(",", ":"),
             ).encode()
         )
@@ -120,6 +136,7 @@ def _decode(after: str, source: Any) -> tuple[int, str]:
         if (
             not isinstance(value, dict)
             or (value.get("v"), value.get("scope"), value.get("session")) != (1, source.scope_id, source.session_ref)
+            or value.get("scope_ref") != getattr(source, "scope_ref", None)
             or type(value.get("after")) is not int
             or not 0 <= value["after"] <= 2**63 - 1
             or not isinstance(value.get("epoch"), str)
@@ -130,19 +147,22 @@ def _decode(after: str, source: Any) -> tuple[int, str]:
         raise _admin_error("Invalid activity change cursor", code="invalid_cursor") from None
 
 
-def decode_change_cursor(after: str, source: Any) -> int:
-    return _decode(after, source)[0]
-
-
 async def activity_changes(
     source: Any, *, after: str, limit: int = 100, session_factory: Any = get_session
 ) -> dict[str, object]:
     if type(limit) is not int or not 1 <= limit <= 500:
         raise _admin_error("Change limit must be between 1 and 500")
     async with session_factory() as db:
-        native = await db.get(ContextSession, source.id)
-        if native is None or (native.scope_id, native.session_ref) != (source.scope_id, source.session_ref):
-            raise _admin_error("Unknown activity session", code="session_not_found", status=404)
+        if isinstance(source, ActivityScope):
+            from .models import ChatScope
+
+            native = await db.get(ChatScope, source.scope_id)
+            if native is None or native.scope_ref != source.scope_ref:
+                raise _admin_error("Unknown activity scope", code="scope_not_found", status=404)
+        else:
+            native = await db.get(ContextSession, source.id)
+            if native is None or (native.scope_id, native.session_ref) != (source.scope_id, source.session_ref):
+                raise _admin_error("Unknown activity session", code="session_not_found", status=404)
         state = await db.get(ActivityChangeState, 1)
         if state is None:
             raise _admin_error("Activity journal is not ready", code="journal_not_ready", status=503)

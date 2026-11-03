@@ -38,8 +38,8 @@ def _preview(value: object, limit: int = 400) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def _nested_user_content_expr(payload: ColumnElement[object]) -> ColumnElement[str]:
-    """Extract nested serialized user content before applying the SQL preview bound."""
+def _nested_user_content_expr(payload: ColumnElement[object], *, preview_chars: int | None = 401) -> ColumnElement[str]:
+    """Extract nested serialized content with an optional SQL preview bound."""
     current = func.json_extract(payload, "$.content")
     for depth in range(4):
         safe = case((func.json_valid(current) == 1, current), else_=literal("{}"))
@@ -53,7 +53,7 @@ def _nested_user_content_expr(payload: ColumnElement[object]) -> ColumnElement[s
             (func.json_type(safe, "$.content") == "text", extracted),
             else_=current,
         )
-    return func.substr(current, 1, 401)
+    return current if preview_chars is None else func.substr(current, 1, preview_chars)
 
 
 _DISPLAY_TEXT_CHARS = 1200
@@ -515,16 +515,10 @@ def project_tool_calls(events: Sequence[AgentEvent], *, turn_status: str = "runn
         result_payload = load_event_payload(result) if result is not None else {}
         audit_arguments = call_payload.get("audit_arguments")
         audit_result = result_payload.get("audit_result")
-        arguments = (
-            audit_arguments.get("data")
-            if isinstance(audit_arguments, Mapping)
-            else call_payload.get("arguments", call_payload)
-        )
-        result_value = (
-            audit_result.get("data")
-            if isinstance(audit_result, Mapping)
-            else result_payload.get("result", result_payload)
-        )
+        has_audit_arguments = isinstance(audit_arguments, Mapping) and "data" in audit_arguments
+        has_audit_result = isinstance(audit_result, Mapping) and "data" in audit_result
+        arguments = audit_arguments.get("data") if has_audit_arguments else call_payload.get("arguments", call_payload)
+        result_value = audit_result.get("data") if has_audit_result else result_payload.get("result", result_payload)
         calls.append(
             {
                 "execution_ref": event.execution_ref or None,
@@ -546,12 +540,12 @@ def project_tool_calls(events: Sequence[AgentEvent], *, turn_status: str = "runn
                 else _structured_display(None),
                 "result_preview": _preview(result_value) if result is not None else "",
                 "arguments_path": "audit_arguments.data"
-                if isinstance(audit_arguments, Mapping)
+                if has_audit_arguments
                 else "arguments"
                 if "arguments" in call_payload
                 else "",
                 "result_path": "audit_result.data"
-                if isinstance(audit_result, Mapping)
+                if has_audit_result
                 else "result"
                 if "result" in result_payload
                 else "",

@@ -7,7 +7,7 @@ from typing import Any
 from datetime import datetime, timedelta
 from contextlib import asynccontextmanager
 
-from sqlalchemy import or_, and_, func, text, select
+from sqlalchemy import or_, and_, case, func, text, select
 from sqlalchemy.orm import defer, aliased
 from entari_plugin_database import Base, get_session
 
@@ -537,6 +537,10 @@ async def expire_questions(*, scope_id: int | None = None, now: datetime | None 
 
 
 def _membership(source):
+    from ..activity_changes import ActivityScope
+
+    if isinstance(source, ActivityScope):
+        return (PendingQuestion.scope_id == source.scope_id,)
     return PendingQuestion.scope_id == source.scope_id, PendingQuestion.session_id == source.id
 
 
@@ -566,17 +570,20 @@ def _project(row, session_ref, source_turn_ref, resume_turn_ref, answer_preview)
 async def question_candidates(source, *, before=None, limit=101, refs=None, max_id=None, session_factory=None):
     async with (session_factory or get_session)() as db:
         origin, resumed = aliased(AgentTurn), aliased(AgentTurn)
+        origin_scope, resumed_scope = aliased(ContextSession), aliased(ContextSession)
         query = (
             select(
                 PendingQuestion,
                 ContextSession.session_ref,
-                origin.turn_ref,
-                resumed.turn_ref,
+                case((origin_scope.scope_id == source.scope_id, origin.turn_ref)),
+                case((resumed_scope.scope_id == source.scope_id, resumed.turn_ref)),
                 func.substr(PendingQuestion.answer_text, 1, 500),
             )
             .join(ContextSession, ContextSession.id == PendingQuestion.session_id)
             .outerjoin(origin, origin.id == PendingQuestion.source_turn_id)
             .outerjoin(resumed, resumed.id == PendingQuestion.resume_turn_id)
+            .outerjoin(origin_scope, origin_scope.id == origin.session_id)
+            .outerjoin(resumed_scope, resumed_scope.id == resumed.session_id)
             .options(defer(PendingQuestion.answer_text), defer(PendingQuestion.receipts_json))
             .where(*_membership(source), ContextSession.scope_id == source.scope_id)
         )

@@ -673,8 +673,12 @@
     return root;
   }
 
+  function speakerName(value) {
+    return typeof value === "string" ? value : typeof value?.name === "string" ? value.name : "";
+  }
+
   function messageRole(record, fallback = "unknown") {
-    const role = record?.role || record?.speaker_role;
+    const role = record?.speaker?.role || record?.role || record?.speaker_role;
     return typeof role === "string" && role !== "unknown" ? role : fallback;
   }
 
@@ -699,7 +703,7 @@
     const preview = create("details", "message-reply-preview");
     preview.dataset.recordKey = "reply-target";
     preview.dataset.detailKey = "reply-target";
-    const speaker = typeof record?.speaker === "string" && record.speaker ? record.speaker : "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55";
+    const speaker = speakerName(record?.speaker) || "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55";
     const summary = create("summary", "message-reply-summary");
     summary.append(create("span", "message-reply-speaker", `${legacy ? "\u5f15\u7528" : "\u56de\u590d"} ${speaker}`));
     const excerpt = record?.content || (record?.image_count || record?.images?.length ? "[\u56fe\u7247]" : record?.forwarded_messages?.length ? "[\u804a\u5929\u8bb0\u5f55]" : "\u5185\u5bb9\u672a\u8bb0\u5f55");
@@ -721,7 +725,8 @@
     summary.append(create("strong", "message-forward-title", "\u804a\u5929\u8bb0\u5f55"), create("span", "message-forward-count", `${records.length} \u6761`));
     const preview = create("span", "message-forward-preview");
     for (const record of records.slice(0, 3)) {
-      const speaker = typeof record?.speaker === "string" && record.speaker ? `${record.speaker}\uff1a` : "";
+      const name = speakerName(record?.speaker);
+      const speaker = name ? `${name}\uff1a` : "";
       const text = record?.content || (record?.image_count || record?.images?.length ? "[\u56fe\u7247]" : record?.forwarded_messages?.length ? "[\u804a\u5929\u8bb0\u5f55]" : "\u5185\u5bb9\u672a\u8bb0\u5f55");
       preview.append(create("span", "", `${speaker}${shortText(text, 90)}`));
     }
@@ -741,7 +746,7 @@
         listing.replaceChildren();
         for (const [index, record] of records.slice(offset, offset + 30).entries()) {
           const role = messageRole(record);
-          const speaker = typeof record?.speaker === "string" && record.speaker ? record.speaker : "发言人未记录";
+          const speaker = speakerName(record?.speaker) || "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55";
           const row = create("article", `message-row forwarded-message ${messageClass(role)}`);
           row.dataset.recordKey = `forward:${offset + index}`;
           const column = create("div", "message-column");
@@ -765,7 +770,7 @@
   function message(record, options = {}, depth = 0) {
     const root = create("article", "content-message");
     const header = create("header", "content-message-head");
-    if (record && record.speaker !== null && record.speaker !== undefined && record.speaker !== "") header.append(create("span", "content-message-speaker", displayScalar(record.speaker)));
+    if (record && record.speaker !== null && record.speaker !== undefined && record.speaker !== "") header.append(create("span", "content-message-speaker", speakerName(record.speaker) || "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55"));
     if (record?.truncated) header.append(create("span", "content-truncated-badge", "\u5185\u5bb9\u5df2\u622a\u65ad"));
     if (header.childNodes.length) root.append(header);
     if (isPlainObject(record?.reply_to)) root.append(replyPreview(record.reply_to, false, options, depth));

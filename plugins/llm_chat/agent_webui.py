@@ -60,10 +60,10 @@ if plug is not None:
         _COMPONENT_URL,
         permission="llm_chat.sessions.manage",
     )
-    extension.add_i18n("zh-CN", "llm_chat.sessions.name", "LLM 会话")
-    extension.add_i18n("en-US", "llm_chat.sessions.name", "LLM Sessions")
-    extension.add_i18n("zh-CN", "llm_chat.sessions.permission.manage", "管理 LLM 会话")
-    extension.add_i18n("en-US", "llm_chat.sessions.permission.manage", "Manage LLM sessions")
+    extension.add_i18n("zh-CN", "llm_chat.sessions.name", "\u804a\u5929\u8bb0\u5f55")
+    extension.add_i18n("en-US", "llm_chat.sessions.name", "Chat Records")
+    extension.add_i18n("zh-CN", "llm_chat.sessions.permission.manage", "\u7ba1\u7406\u804a\u5929\u8bb0\u5f55")
+    extension.add_i18n("en-US", "llm_chat.sessions.permission.manage", "Manage chat records")
     extension.add_permission("llm_chat.sessions.manage", "llm_chat.sessions.permission.manage")
     registered_menus = tuple(menu for menu in extension.menus if menu.path == _MENU_PATH)
     registered_pages = tuple(page for page in extension.pages if page.key == _PAGE_KEY)

@@ -35,13 +35,12 @@ const labels = {
 };
 const $ = (id) => document.getElementById(id);
 const state = {
-  scopes: [], scope: null, sessions: [], session: null, detail: null, turn: null,
+  scopes: [], scope: null, session: null, detail: null, turn: null,
   inspection: null, inspectedActivity: null, events: [], navigation: 0, scopeLoad: 0, sessionLoad: 0,
   pollTimer: null, pollBusy: false, payload: null, action: null, actionBusy: false,
-  newestFirst: true, sessionLoading: false, tabScroll: {},
+  sessionLoading: false, tabScroll: {},
   channel: null, channelLoad: 0, channelLoading: false, channelError: "",
-  scopeCursor: "", scopeNext: null, scopePrevious: [],
-  sessionCursor: "", sessionNext: null, sessionPrevious: [], inspectionRevision: null,
+  scopeCursor: "", scopeNext: null, scopePrevious: [], inspectionRevision: null,
 };
 
 function node(tag, className = "", text = "") {
@@ -228,6 +227,7 @@ function beginNavigation() {
   reviewArchive.cancel();
   evidenceController?.abort();
   if ($("native-dialog").open) $("native-dialog").close();
+  if ($("inspection-dialog").open) $("inspection-dialog").close();
   disposePayload();
   if ($("payload-dialog").open) $("payload-dialog").close();
   disposeAttachments();
@@ -324,7 +324,7 @@ function affectIndicators(view, turnStatus) {
 }
 async function selectEvidenceTurn(evidence) {
   if (!evidence?.turn_ref) return;
-  selectTab($("tab-io"));
+  for (const id of ["session-dialog", "inspection-dialog", "native-dialog"]) if ($(id).open) $(id).close();
   if (await activity.reveal(evidence.turn_ref)) return;
   await openNativeEvidence(evidence.turn_ref);
 }
@@ -445,30 +445,25 @@ async function loadScopes(cursor = state.scopeCursor, direction = "refresh") {
   else if (direction === "previous") state.scopePrevious.pop();
   state.scopeCursor = cursor || ""; state.scopeNext = result.next_cursor || null;
   const oldScope = state.scope?.scope_ref;
-  const previousView = $("sessions-workspace").dataset.view;
   state.scopes = result.items || [];
   $("scope-select").replaceChildren();
   for (const scope of state.scopes) {
     const option = node("option", "", scope.channel_name || scope.display_name || scope.channel_id || "未命名频道");
     option.value = scope.scope_ref; $("scope-select").append(option);
   }
-  state.scope = state.scopes.find((scope) => scope.scope_ref === oldScope) || state.scopes[0] || null;
-  if (oldScope !== state.scope?.scope_ref) {
-    state.sessions = []; state.session = null; state.channel = null;
-    state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
+  const selected = state.scopes.find((scope) => scope.scope_ref === oldScope) || state.scopes[0] || null;
+  $("scope-select").value = selected?.scope_ref || "";
+  renderNavigationControls();
+  if (selected?.scope_ref !== oldScope || !state.scope) await selectScope(selected);
+  else {
+    state.scope = selected; renderScope(); renderWorkspace();
+    await activity.refresh();
   }
-  $("scope-select").value = state.scope?.scope_ref || "";
-  renderScope(); renderNavigationControls();
-  if (!await loadSessions(state.session?.session_ref) || generation !== state.scopeLoad) return;
-  if (oldScope === state.scope?.scope_ref && previousView === "list") $("sessions-workspace").dataset.view = "list";
-  if (generation === state.scopeLoad) status(state.scopes.length ? "已同步" : "暂无聊天范围");
+  if (generation === state.scopeLoad) status(state.scopes.length ? "\u5df2\u540c\u6b65" : "\u6682\u65e0\u804a\u5929\u8303\u56f4");
 }
 function renderNavigationControls() {
   $("scope-previous").disabled = !state.scopePrevious.length;
   $("scope-next").disabled = !state.scopeNext;
-  $("session-previous").disabled = !state.sessionPrevious.length || state.sessionLoading;
-  $("session-next").disabled = !state.sessionNext || state.sessionLoading;
-  $("session-page").textContent = `第 ${state.sessionPrevious.length + 1} 页`;
 }
 function renderScope() {
   const scope = state.scope;
@@ -478,6 +473,7 @@ function renderScope() {
     $("scope-meta").append(node("p", "", `${scope.platform || ""}${scope.persona ? ` · 当前 ${personaName(scope.persona)}` : ""}`));
     $("scope-meta").append(rawDetails("范围标识", { channel_id: scope.channel_id, scope_ref: scope.scope_ref }));
   }
+  $("session-details-button").disabled = !scope;
   const active = Boolean(scope) && state.session?.status === "active" && (state.session?.purpose || "chat") === "chat";
   $("new-session-button").disabled = !active || state.actionBusy;
   $("rollover-button").disabled = !active || state.actionBusy;
@@ -534,7 +530,7 @@ async function openNativeEvidence(turnRef) {
     if (controller.signal.aborted) return;
     $("native-body").replaceChildren(renderNativeFlow(bundle, { includeReview: false }));
     const choose = button("\u68c0\u67e5\u4e0a\u4e0b\u6587\u4e0e\u5173\u7cfb", () => {
-      inspectBundle(bundle); $("native-dialog").close(); selectTab($("tab-context"));
+      inspectBundle(bundle); $("native-dialog").close(); $("inspection-dialog").showModal(); selectTab($("tab-context"));
     });
     $("native-body").prepend(choose, node("p", "muted", bundle.inspection.turn.turn_ref));
   } catch (error) {
@@ -542,61 +538,36 @@ async function openNativeEvidence(turnRef) {
   }
 }
 
-async function loadSessions(preferredRef = "", cursor = state.sessionCursor, direction = "refresh") {
+async function selectScope(scope) {
   stopPolling();
-  const generation = ++state.sessionLoad;
-  const scope = state.scope;
-  const query = new URLSearchParams({ limit: "40", purpose: "chat", ...(cursor ? { cursor } : {}) });
-  const result = scope ? await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`) : { items: [] };
-  if (generation !== state.sessionLoad || scope !== state.scope) return false;
-  if (direction === "next") state.sessionPrevious.push(state.sessionCursor);
-  else if (direction === "previous") state.sessionPrevious.pop();
-  else if (direction === "reset") state.sessionPrevious = [];
-  state.sessionCursor = cursor || ""; state.sessionNext = result.next_cursor || null;
-  state.sessions = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
-  const selected = state.sessions.find((item) => item.session_ref === preferredRef)
-    || state.sessions.find((item) => item.status === "active") || state.sessions[0] || null;
-  renderNavigationControls();
-  if (selected && selected.session_ref === state.session?.session_ref) {
-    state.session = selected;
-    const navigation = state.navigation;
-    const [detail] = await Promise.all([request(`/sessions/${encodeURIComponent(selected.session_ref)}`), activity.refresh()]);
-    if (navigation !== state.navigation || scope !== state.scope) return false;
-    state.detail = detail.item;
-    refreshPanels(); startPolling(); return true;
-  }
-  return selectSession(selected);
-}
-function renderSessions() { $("session-count").textContent = `(${state.sessions.length})`; }
-async function selectSession(session) {
-  if (session && session.session_ref === state.session?.session_ref && state.detail) {
-    $("sessions-workspace").dataset.view = "detail";
-    activity.setActive($("tab-io").getAttribute("aria-selected") === "true"); startPolling();
-    return true;
-  }
-  stopPolling();
-  ++state.sessionLoad;
   const generation = beginNavigation();
-  state.session = session;
-  state.detail = null; state.turn = null; state.inspection = null; state.inspectedActivity = null; state.events = [];
-  state.inspectionRevision = null;
+  ++state.sessionLoad; ++state.channelLoad;
+  state.scope = scope;
+  state.session = null; state.detail = null; state.channel = null; state.channelError = "";
+  state.sessionLoading = false; state.channelLoading = false;
+  state.turn = null; state.inspection = null; state.inspectedActivity = null; state.events = [];
+  state.inspectionRevision = null; state.tabScroll = {};
   for (const id of ["timeline-view", "context-view", "relationship-view", "turn-overview"]) { $(id).replaceChildren(); delete $(id).dataset.revision; }
-  state.sessionLoading = Boolean(session);
-  state.tabScroll = {};
-  delete document.querySelector(".inspector").dataset.activeTab;
-  $("sessions-workspace").dataset.view = session ? "detail" : "list";
-  selectTab($("tab-io"));
-  renderSessions(); renderScope(); renderSession(); renderTurns(); renderWorkspace();
-  const feed = activity.open($("io-view"), session);
-  if (!session) { await feed; return true; }
+  if ($("session-dialog").open) $("session-dialog").close();
+  renderScope(); renderWorkspace();
+  document.querySelector(".group-stream").scrollTop = 0;
+  await activity.open($("io-view"), scope);
+  if (generation === state.navigation) startPolling();
+}
+async function loadSessionMetadata() {
+  const scope = state.scope;
+  const generation = ++state.sessionLoad;
+  state.sessionLoading = Boolean(scope); renderSession();
+  if (!scope) return;
   try {
-    const [detail] = await Promise.all([request(`/sessions/${encodeURIComponent(session.session_ref)}`), feed]);
-    if (generation !== state.navigation) return false;
-    state.detail = detail.item;
-    renderSession(); renderWorkspace();
-    return true;
+    const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?limit=40&purpose=chat`);
+    if (generation !== state.sessionLoad || scope !== state.scope) return;
+    state.session = (result.items || []).find((item) => item.status === "active" && (item.purpose || "chat") === "chat" && !item.reminder_task_ref) || null;
+    const detail = state.session ? await request(`/sessions/${encodeURIComponent(state.session.session_ref)}`) : null;
+    if (generation !== state.sessionLoad || scope !== state.scope) return;
+    state.detail = detail?.item || null;
   } finally {
-    if (generation === state.navigation) { state.sessionLoading = false; renderTurns(); startPolling(); }
+    if (generation === state.sessionLoad) { state.sessionLoading = false; renderScope(); renderSession(); }
   }
 }
 function renderSession() {
@@ -605,11 +576,11 @@ function renderSession() {
   $("session-details-button").disabled = !state.scope;
   if (!$("session-dialog").open) return;
   if (!state.detail) {
-    if (state.sessionLoading) empty(container, "\u6b63\u5728\u8bfb\u53d6\u4f1a\u8bdd\u2026");
+    empty(container, state.sessionLoading ? "\u6b63\u5728\u8bfb\u53d6\u4e0a\u4e0b\u6587\u4f1a\u8bdd\u2026" : "\u5f53\u524d\u65e0\u6d3b\u52a8\u4e0a\u4e0b\u6587\u4f1a\u8bdd");
     return;
   }
   const detail = state.detail;
-  container.append(node("h3", "", `\u9009\u4e2d\u4f1a\u8bdd #${detail.sequence} \xb7 ${purposeLabel(detail.purpose || "chat")} \xb7 ${personaName(detail.persona)}`));
+  container.append(node("h3", "", `\u5185\u90e8\u4e0a\u4e0b\u6587 #${detail.sequence} \xb7 ${purposeLabel(detail.purpose || "chat")} \xb7 ${personaName(detail.persona)}`));
   const overview = node("div", "session-summary");
   overview.append(metric("\u72b6\u6001", label(detail.status)), metric("\u8f6e\u6b21", number(detail.turn_count)), metric("\u521b\u5efa\u65f6\u95f4", date(detail.created_at)));
   container.append(overview);
@@ -642,11 +613,24 @@ function inspectBundle(bundle) {
   activity.select(state.turn.turn_ref);
   if (!same) refreshPanels();
 }
-function renderTurns() {
-  $("turn-order-button").textContent = state.newestFirst ? "\u6700\u65b0\u5728\u4e0a" : "\u6700\u65e9\u5728\u4e0a";
-  $("turn-order-button").setAttribute("aria-pressed", String(state.newestFirst));
-  sessionTree.render($("turn-list"), { scope: state.scope, sessions: state.sessions, session: state.session, newestFirst: state.newestFirst });
-  renderNavigationControls();
+async function openInspection(turnRef, tab = "context") {
+  if (!turnRef) return;
+  evidenceController?.abort();
+  const controller = new AbortController(); evidenceController = controller;
+  $("inspection-title").textContent = "\u539f\u751f\u8f6e\u6b21\u68c0\u67e5";
+  $("inspection-dialog").showModal();
+  activity.select(turnRef);
+  const target = $(`${tab}-view`);
+  selectTab($(`tab-${tab}`));
+  target.replaceChildren(node("p", "muted", "\u6b63\u5728\u8bfb\u53d6\u2026"));
+  delete target.dataset.revision;
+  try {
+    const bundle = await activity.bundle(turnRef, controller.signal);
+    if (controller.signal.aborted) return;
+    inspectBundle(bundle); renderWorkspace();
+  } catch (error) {
+    if (error?.name !== "AbortError") target.replaceChildren(node("p", "error", error.message), button("\u91cd\u8bd5", () => openInspection(turnRef, tab)));
+  }
 }
 function messageTimelineCoverage(turn) {
   const directions = turn?.message_directions_in_timeline;
@@ -659,7 +643,8 @@ function messageTimelineCoverage(turn) {
   };
 }
 async function fetchTurn(turnRef, options = {}) {
-  const result = await request(`/turns/${encodeURIComponent(turnRef)}/bundle`, options);
+  const scope = state.scope?.scope_ref;
+  const result = await request(`${scope ? `/scopes/${encodeURIComponent(scope)}` : ""}/turns/${encodeURIComponent(turnRef)}/bundle`, options);
   return { inspection: result.inspection, events: result.events || [], revision: result.revision };
 }
 function renderOverview(inspection) {
@@ -714,15 +699,12 @@ function renderOverview(inspection) {
 }
 function renderWorkspace() {
   const header = $("turn-header");
-  header.replaceChildren(node("h2", "", state.session ? `会话 #${state.session.sequence}` : "对话记录"));
-  $("tab-io").textContent = "对话记录";
-  $("collapse-details-button").disabled = !state.session;
+  header.replaceChildren(node("h2", "", state.scope?.channel_name || state.scope?.display_name || "\u804a\u5929\u8bb0\u5f55"));
+  $("collapse-details-button").disabled = !state.scope;
   $("overview-toggle").disabled = !state.inspection;
-  const selectedTab = tabs.find((tab) => tab.getAttribute("aria-selected") === "true") || $("tab-io");
-  $("inspection-label").textContent = selectedTab.textContent;
-  if (state.inspection) header.append(node("p", "turn-identifier", `检查轮次 ${state.turn.turn_ref}`));
-  renderActivePanel();
-  if (document.querySelector(".inspector").dataset.overviewOpen === "true") renderActiveOverview();
+  $("inspection-title").textContent = state.turn ? `\u539f\u751f\u8f6e\u6b21\u68c0\u67e5 \xb7 ${state.turn.turn_ref}` : "\u539f\u751f\u8f6e\u6b21\u68c0\u67e5";
+  if ($("inspection-dialog").open) renderActivePanel();
+  if (document.querySelector(".inspection-body").dataset.overviewOpen === "true") renderActiveOverview();
 }
 function renderActiveOverview() {
   const target = $("turn-overview");
@@ -732,8 +714,7 @@ function renderActiveOverview() {
   target.dataset.revision = revision;
 }
 function renderActivePanel() {
-  const tab = tabs.find((item) => item.getAttribute("aria-selected") === "true") || $("tab-io");
-  if (tab.dataset.tab === "io") return;
+  const tab = tabs.find((item) => item.getAttribute("aria-selected") === "true") || $("tab-context");
   const target = $(`${tab.dataset.tab}-view`);
   const revision = `${state.turn?.turn_ref || ""}:${state.inspectionRevision ?? ""}`;
   if (target.dataset.revision === revision) return;
@@ -825,6 +806,24 @@ function toolCard(call, index, includeDeliveries = true, bundle = selectedBundle
   content.append(rawDetails("\u6267\u884c\u8bb0\u5f55", { effect: call.effect, evidence: call.evidence, execution_ref: call.execution_ref, call_event_ref: call.call_event_ref, result_event_ref: call.result_event_ref }));
   });
   return item;
+}
+function renderInvocation(invocation, item) {
+  const body = node("div", "atomic-invocation-detail");
+  const bundle = { scope_ref: item.scope_ref, inspection: { turn: { turn_ref: invocation.turn_ref, session_ref: invocation.native_session_ref } }, events: [] };
+  const model = invocation.type === "model";
+  body.append(
+    callPanel(model ? "\u6a21\u578b\u8f93\u51fa" : "\u7ed3\u679c", invocation.output_preview, invocation.result_event_ref, { path: invocation.result_path || "", mode: model ? "model" : "result", bundle }),
+    callPanel(model ? "\u8bf7\u6c42\u6d88\u606f" : "\u53c2\u6570", invocation.input_preview, invocation.call_event_ref, { path: invocation.input_path || "", mode: model ? "model" : "arguments", folded: model, bundle }),
+  );
+  const actions = node("div", "actions invocation-actions");
+  if (invocation.turn_ref) actions.append(button("\u4e0a\u4e0b\u6587\u4e0e\u5173\u7cfb", () => openInspection(invocation.turn_ref)));
+  body.append(actions, rawDetails("\u539f\u751f\u8c03\u7528\u6807\u8bc6", {
+    turn_ref: invocation.turn_ref, session_ref: invocation.native_session_ref, purpose: invocation.purpose,
+    execution_ref: invocation.execution_ref, request_id: invocation.request_id, attempt: invocation.attempt,
+    call_event_ref: invocation.call_event_ref, result_event_ref: invocation.result_event_ref,
+    input_chars: invocation.input_chars, output_chars: invocation.output_chars,
+  }));
+  return body;
 }
 function timelineCalls(includeDeliveries = true, bundle = selectedBundle()) {
   return [
@@ -1046,25 +1045,36 @@ function appendImages(target, event) {
     try {
       if (typeof image.url !== "string") continue;
       source = new URL(image.url, document.URL);
-      const prefix = `${apiBase}/events/${encodeURIComponent(event.event_ref)}/attachments/`;
+      const prefixes = [`${apiBase}/events/${encodeURIComponent(event.event_ref)}/attachments/`];
+      if (state.scope?.scope_ref) prefixes.push(`${apiBase}/scopes/${encodeURIComponent(state.scope.scope_ref)}/events/${encodeURIComponent(event.event_ref)}/attachments/`);
+      const prefix = prefixes.find((value) => source.pathname.startsWith(value));
       if (source.origin !== bridgeOrigin || source.username || source.password || source.search || source.hash
-        || !source.pathname.startsWith(prefix) || !/^(?:input|reference|output)_[0-9a-f]{32}$/.test(source.pathname.slice(prefix.length))) continue;
+        || !prefix || !/^(?:input|reference|output)_[0-9a-f]{32}$/.test(source.pathname.slice(prefix.length))) continue;
       if (image.bytes > maxImageBytes || (image.mime && !imageTypes.has(image.mime))) continue;
     } catch { continue; }
     grid.append(attachmentThumbnail(source.pathname.slice(apiBase.length), image.name || image.label || image.meaning || "事件关联图片", image.text || image.meaning || ""));
   }
   target.append(grid);
 }
-function appendJournalImages(target, record, sessionRef, messageRef) {
-  if (!record?.images?.length || typeof messageRef !== "string") return;
+function appendJournalImages(target, record, scopeRef, messageRef) {
+  if (!record?.images?.length || typeof messageRef !== "string" || typeof scopeRef !== "string") return;
   const grid = node("div", "images journal-images");
   for (const image of record.images) {
     if (!Number.isInteger(image.index) || image.index < 0) continue;
-    if (image.available !== true) { grid.append(node("span", "image-button muted", "保存图片不可用")); continue; }
-    const path = `/sessions/${encodeURIComponent(sessionRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}`;
+    if (image.available !== true) { grid.append(node("span", "image-button muted", "\u4fdd\u5b58\u56fe\u7247\u4e0d\u53ef\u7528")); continue; }
+    const path = `/scopes/${encodeURIComponent(scopeRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}`;
     grid.append(attachmentThumbnail(path, `保存图片 ${image.index + 1}`, "原消息的私有归档附件；仅在显式点击时读取。", true));
   }
   target.append(grid);
+}
+function appendActivityImages(target, record, scopeRef, messageRef) {
+  const saved = [], native = [];
+  for (const image of record?.images || []) {
+    // Native audit images also carry an original index, but no journal availability flag.
+    (Number.isInteger(image.index) && typeof image.available === "boolean" ? saved : native).push(image);
+  }
+  if (saved.length) appendJournalImages(target, { ...record, images: saved }, scopeRef, record.message_ref || messageRef);
+  if (native.length) appendMessageImages(target, { ...record, images: native }, record.event_ref);
 }
 function appendMessageImages(target, record, fallbackRef) {
   const groups = new Map();
@@ -1217,26 +1227,26 @@ function refreshPanels() {
       item.dataset.detailKey || (item.classList.contains("usage-details") ? "usage" : item.querySelector("summary")?.textContent),
     ].join("|");
   };
-  const opened = new Set([...document.querySelectorAll(".workspace details[open], #session-detail details[open]")].map(detailKey));
+  const opened = new Set([...document.querySelectorAll(".workspace details[open], #inspection-dialog details[open], #session-detail details[open]")].map(detailKey));
   const focused = document.activeElement;
   const focusKey = focused?.dataset.focusKey ? `${detailKey(focused)}|${focused.dataset.focusKey}` : null;
   const focusedDetail = focused?.tagName === "SUMMARY" ? detailKey(focused.parentElement) : null;
-  const scrollPositions = [...document.querySelectorAll(".workspace .scroll, .inspector, .context-popover, #session-dialog .modal-body")].map((item) => [item, item.scrollTop, item.scrollLeft]);
-  const contentScrollers = () => [...document.querySelectorAll(".workspace .invocation-content")].flatMap((root) =>
+  const scrollPositions = [...document.querySelectorAll(".workspace .scroll, .inspector, .inspection-body, .context-popover, #session-dialog .modal-body")].map((item) => [item, item.scrollTop, item.scrollLeft]);
+  const contentScrollers = () => [...document.querySelectorAll(".workspace .invocation-content, #inspection-dialog .invocation-content")].flatMap((root) =>
     [...root.querySelectorAll(".content-code, .invocation-message > .invocation-body")].map((item, index) => [`${detailKey(root)}|${index}`, item]));
   const contentScroll = new Map(contentScrollers().map(([key, item]) => [key, { top: item.scrollTop, left: item.scrollLeft }]));
   const pageScroll = { top: window.scrollY, left: window.scrollX, behavior: "instant" };
-  renderTurns(); if ($("session-dialog").open) renderSession(); renderWorkspace();
+  if ($("session-dialog").open) renderSession(); renderWorkspace();
   for (let depth = 0; depth < 10; ++depth) {
     let expanded = false;
-    for (const item of document.querySelectorAll(".workspace details, #session-detail details")) {
+    for (const item of document.querySelectorAll(".workspace details, #inspection-dialog details, #session-detail details")) {
       if (opened.has(detailKey(item)) && !item.open) { item.open = true; item._sessionExpand?.(); expanded = true; }
       if (focusedDetail === detailKey(item)) item.querySelector("summary")?.focus({ preventScroll: true });
     }
     if (!expanded) break;
   }
   if (focusKey) {
-    [...document.querySelectorAll(".workspace [data-focus-key], #session-detail [data-focus-key]")]
+    [...document.querySelectorAll(".workspace [data-focus-key], #inspection-dialog [data-focus-key], #session-detail [data-focus-key]")]
       .find((item) => `${detailKey(item)}|${item.dataset.focusKey}` === focusKey)?.focus({ preventScroll: true });
   }
   for (const [key, item] of contentScrollers()) {
@@ -1265,19 +1275,9 @@ async function pollActivity() {
   if (state.pollBusy) { startPolling(); return; }
   if (!state.scope || document.hidden || !pageActive) return stopPolling();
   const generation = state.navigation;
-  const scope = state.scope;
   state.pollBusy = true;
-  try {
-    if ($("sessions-workspace").dataset.view === "detail" && state.session) await activity.refresh();
-    else {
-      const query = new URLSearchParams({ limit: "40", purpose: "chat", ...(state.sessionCursor ? { cursor: state.sessionCursor } : {}) });
-      const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`);
-      if (generation !== state.navigation || scope !== state.scope) return;
-      state.sessions = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
-      state.sessionNext = result.next_cursor || null; renderNavigationControls();
-      renderSessions(); renderTurns();
-    }
-  } catch (error) { showError(error); }
+  try { await activity.refresh(); }
+  catch (error) { showError(error); }
   finally { state.pollBusy = false; if (generation === state.navigation) startPolling(); }
 }
 
@@ -1368,7 +1368,9 @@ async function loadPayloadPage() {
   try {
     const offset = payload.next;
     const query = new URLSearchParams({ path: payload.path, offset: String(offset), limit: "16000", ...(payload.digest ? { digest: payload.digest } : {}) });
-    const result = await request(`/events/${encodeURIComponent(payload.ref)}/payload?${query}`, { signal: payload.controller.signal });
+    const scopeRef = payload.bundle?.scope_ref || state.scope?.scope_ref;
+    const prefix = scopeRef ? `/scopes/${encodeURIComponent(scopeRef)}` : "";
+    const result = await request(`${prefix}/events/${encodeURIComponent(payload.ref)}/payload?${query}`, { signal: payload.controller.signal });
     if (payload !== state.payload) return;
     const item = result.item;
     if (!["json", "text"].includes(item.format) || item.stored === true) throw new Error("服务器未提供可分页的负载，请升级后端；已加载内容保留。");
@@ -1436,8 +1438,8 @@ function confirmRollover(carry) {
     title: carry ? "续接会话" : "创建新会话",
     message: carry ? "生成交接并关闭当前会话，创建继续会话。" : "关闭当前话题，不携带会话交接。关系、画像、长期记忆和审计记录保留。",
     action: async () => {
-      const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions/${encodeURIComponent(session.session_ref)}/rollover`, { method: "POST", body: JSON.stringify({ carry_handoff: carry }) });
-      if (state.scope === scope) await loadSessions(result.item.session_ref, "", "reset");
+      await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions/${encodeURIComponent(session.session_ref)}/rollover`, { method: "POST", body: JSON.stringify({ carry_handoff: carry }) });
+      if (state.scope === scope) { await loadSessionMetadata(); await activity.refresh(); }
     },
   });
 }
@@ -1446,23 +1448,19 @@ function confirmUnpin(anchor) {
   if (!scope) return;
   confirmAction({ title: "取消固定", message: "此事件将不再作为固定锚点注入后续上下文，审计记录保留。", action: async () => {
     await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/events/${encodeURIComponent(anchor.event_ref)}/pin`, { method: "DELETE" });
-    if (state.scope === scope) await loadSessions(state.session?.session_ref);
+    if (state.scope === scope) await loadSessionMetadata();
   } });
 }
 
 const companionRenderer = SessionCompanion.create({ node, button, disclosure, date, number, eventButton, selectEvidenceTurn, openNative: openNativeEvidence });
-const sessionTree = SessionTree.create({ node, button, date, label, personaName, selectSession });
 const activity = SessionActivity.create({
-  node, button, disclosure, badge, date, request, fetchTurn, showError,
-  renderNative: renderNativeFlow, renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
-  appendJournalImages,
-  messageCoverage: messageTimelineCoverage,
-  inspect: inspectBundle, evidence: selectEvidenceTurn,
-  changed(bundle) { if (state.turn?.turn_ref === bundle.inspection.turn.turn_ref) inspectBundle(bundle); },
+  node, button, disclosure, badge, date, duration, traceIcon, request, fetchTurn, showError,
+  renderInvocation,
+  appendMessageImages: appendActivityImages,
 });
-const reviewArchive = SessionTree.createReviewArchive({
+const reviewArchive = SessionNavigation.createReviewArchive({
   node, button, disclosure, badge, date, request, showError,
-  loadReview: activity.review, loadBundle: activity.bundle,
+  loadReview: activity.review,
   renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
 });
 
@@ -1475,21 +1473,17 @@ function selectTab(selected) {
     tab.classList.toggle("is-active", active);
     $(`${tab.dataset.tab}-view`).hidden = !active;
   }
-  const scroller = document.querySelector(".inspector");
+  const scroller = document.querySelector(".inspection-body");
   const oldView = scroller.dataset.activeTab;
   if (oldView) state.tabScroll[oldView] = scroller.scrollTop;
   scroller.dataset.activeTab = selected.dataset.tab;
   scroller.scrollTop = state.tabScroll[selected.dataset.tab] || 0;
-  $("inspection-label").textContent = selected.textContent;
-  activity.setActive(selected.dataset.tab === "io");
   renderActivePanel();
   refreshVisibleAttachments();
 }
 for (const tab of tabs) {
   tab.addEventListener("click", () => {
     selectTab(tab);
-    $("inspection-menu").open = false;
-    $("inspection-label").focus({ preventScroll: true });
   });
   tab.addEventListener("keydown", (event) => {
     const visibleTabs = tabs.filter((item) => !item.hidden);
@@ -1500,7 +1494,7 @@ for (const tab of tabs) {
   });
 }
 $("overview-toggle").addEventListener("click", () => {
-  const inspector = document.querySelector(".inspector");
+  const inspector = document.querySelector(".inspection-body");
   const open = inspector.dataset.overviewOpen !== "true";
   inspector.dataset.overviewOpen = String(open);
   $("overview-toggle").setAttribute("aria-expanded", String(open));
@@ -1509,45 +1503,30 @@ $("overview-toggle").addEventListener("click", () => {
 });
 $('scope-select').addEventListener("change", () => {
   ++state.scopeLoad;
-  beginNavigation();
-  state.scope = state.scopes.find((scope) => scope.scope_ref === $("scope-select").value) || null;
-  state.session = null;
-  state.sessions = [];
-  renderScope();
-  state.channel = null;
-  state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
-  loadSessions().catch(showError);
+  const scope = state.scopes.find((item) => item.scope_ref === $("scope-select").value) || null;
+  selectScope(scope).catch(showError);
 });
 $("scope-previous").addEventListener("click", () => loadScopes(state.scopePrevious.at(-1), "previous").catch(showError));
 $("scope-next").addEventListener("click", () => loadScopes(state.scopeNext, "next").catch(showError));
-$("session-previous").addEventListener("click", () => loadSessions("", state.sessionPrevious.at(-1), "previous").catch(showError));
-$("session-next").addEventListener("click", () => loadSessions("", state.sessionNext, "next").catch(showError));
-$("turn-order-button").addEventListener("click", () => {
-  state.newestFirst = !state.newestFirst;
-  renderTurns();
-  $("turn-list").scrollTop = 0;
-});
-$("back-to-turns").addEventListener("click", () => {
-  $("sessions-workspace").dataset.view = "list";
-  navigationController.abort(); navigationController = new AbortController(); activity.setActive(false); refreshVisibleAttachments();
-  $("turn-list").querySelector("[aria-current=true]")?.focus({ preventScroll: true });
-  startPolling();
-});
 document.addEventListener("click", (event) => {
-  for (const menu of document.querySelectorAll(".context-bar > details[open], .message-details[open], .inspection-menu[open]")) {
+  for (const menu of document.querySelectorAll(".admin-menu[open], .message-details[open]")) {
     if (!menu.contains(event.target)) menu.open = false;
   }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  for (const menu of document.querySelectorAll(".context-bar > details[open], .message-details[open], .inspection-menu[open]")) {
+  for (const menu of document.querySelectorAll(".admin-menu[open], .message-details[open]")) {
     if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
     menu.open = false;
   }
 });
+document.querySelector(".admin-menu").addEventListener("toggle", (event) => {
+  if (event.target.open) loadSessionMetadata().catch(showError);
+});
 $("session-details-button").addEventListener("click", () => {
   $("session-dialog").showModal();
   renderSession();
+  loadSessionMetadata().catch(showError);
   if (state.scope) reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
   loadChannelOverview().catch(showError);
 });
@@ -1567,8 +1546,8 @@ $("hard-reset-button").addEventListener("click", () => {
   const scope = state.scope;
   if (!scope) return;
   confirmAction({ title: "硬重置会话", message: "所有旧会话将封存并从模型访问路径移除。审计事件不会删除。", dangerous: true, requireToken: true, action: async () => {
-    const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/hard-reset`, { method: "POST", body: JSON.stringify({ confirmation: "CONFIRM" }) });
-    if (state.scope === scope) await loadSessions(result.item.session_ref, "", "reset");
+    await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/hard-reset`, { method: "POST", body: JSON.stringify({ confirmation: "CONFIRM" }) });
+    if (state.scope === scope) { await loadSessionMetadata(); await activity.refresh(); }
   } });
 });
 $("confirm-action-button").addEventListener("click", () => runAction().catch(showError));
@@ -1599,13 +1578,16 @@ $("native-dialog").addEventListener("close", () => {
   if (ref) activity.pin(ref, false);
   delete $("native-dialog").dataset.turnRef; $("native-body").replaceChildren();
 });
+$("inspection-dialog").addEventListener("close", () => {
+  evidenceController?.abort(); activity.select("");
+});
 $("pin-event-button").addEventListener("click", () => {
   const scope = state.scope, payload = state.payload;
   if (!scope || !payload) return;
   confirmAction({ title: "固定事件", message: "此事件将作为固定锚点进入后续上下文。", action: async () => {
     await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/events/${encodeURIComponent(payload.ref)}/pin`, { method: "POST", body: JSON.stringify({ label: payload.title.slice(0, 200) }) });
     if (state.payload === payload) { $("pin-event-button").disabled = true; $("pin-event-button").textContent = "已固定"; }
-    if (state.scope === scope) await loadSessions(state.session?.session_ref);
+    if (state.scope === scope) await loadSessionMetadata();
   } });
 });
 document.addEventListener("visibilitychange", () => {
@@ -1618,8 +1600,9 @@ document.addEventListener("visibilitychange", () => {
     disposePayload();
     if ($("payload-dialog").open) $("payload-dialog").close();
     if ($("native-dialog").open) $("native-dialog").close();
+    if ($("inspection-dialog").open) $("inspection-dialog").close();
   } else {
-    if ($("sessions-workspace").dataset.view === "detail") activity.setActive($("tab-io").getAttribute("aria-selected") === "true");
+    activity.setActive(true);
     if ($("session-dialog").open && state.scope) reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
     refreshVisibleAttachments(); startPolling();
   }

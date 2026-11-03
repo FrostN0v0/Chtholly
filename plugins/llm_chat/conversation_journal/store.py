@@ -25,7 +25,7 @@ from .models import (
 )
 from ..models import AgentTurn, ChatScope, AgentEvent, ContextSession
 from .projection import MessageProjection, utc_naive
-from ..activity_changes import record_turn_change, record_activity_change, initialize_activity_changes
+from ..activity_changes import ActivityScope, record_turn_change, record_activity_change, initialize_activity_changes
 from ..companion.persistence import transaction
 from ..companion_admin_projection import CompanionAdminError, utc
 
@@ -210,6 +210,8 @@ async def existing_scope(db: Any, *, platform: str, account_id: str, channel_id:
 
 
 def _membership(source: Any) -> Any:
+    if isinstance(source, ActivityScope):
+        return JournalMessage.scope_id == source.scope_id
     return or_(
         JournalMessage.receive_session_id == source.id,
         select(JournalTurnSource.id)
@@ -223,6 +225,11 @@ def _membership(source: Any) -> Any:
 
 
 async def _validate_source(db: Any, source: Any) -> ChatScope:
+    if isinstance(source, ActivityScope):
+        scope = await db.get(ChatScope, source.scope_id)
+        if scope is None or scope.scope_ref != source.scope_ref:
+            raise CompanionAdminError("Unknown journal scope", code="scope_not_found", status=404)
+        return scope
     native = (
         await db.execute(
             select(ContextSession.scope_id, ContextSession.session_ref).where(ContextSession.id == source.id)
@@ -251,6 +258,20 @@ async def _project_rows(
     if not rows:
         return []
     ids = [message.id for message, _ in rows]
+    receive_ids = {message.receive_session_id for message, _ in rows if message.receive_session_id is not None}
+    receive_refs = (
+        dict(
+            (
+                await db.execute(
+                    select(ContextSession.id, ContextSession.session_ref).where(
+                        ContextSession.scope_id == scope.id, ContextSession.id.in_(receive_ids)
+                    )
+                )
+            ).all()
+        )
+        if receive_ids
+        else {}
+    )
     decisions: dict[int, list[dict[str, object]]] = {key: [] for key in ids}
     decision_rows = (
         await db.execute(
@@ -271,25 +292,39 @@ async def _project_rows(
                     JournalAdmissionSource.decision_id,
                     JournalAdmissionSource.position,
                     JournalAdmissionSource.captured_version,
-                    JournalAdmissionSource.receive_session_id,
+                    ContextSession.session_ref,
                     JournalAdmissionSource.gap,
                     JournalMessage.message_ref,
                     and_(JournalMessage.scope_id == source.scope_id, _membership(source)).label("visible"),
                 )
                 .select_from(JournalAdmissionSource)
                 .outerjoin(JournalMessage, JournalMessage.id == JournalAdmissionSource.message_id)
+                .outerjoin(
+                    ContextSession,
+                    and_(
+                        ContextSession.id == JournalAdmissionSource.receive_session_id,
+                        ContextSession.scope_id == scope.id,
+                    ),
+                )
                 .where(JournalAdmissionSource.decision_id.in_({decision.id for _, decision in decision_rows}))
                 .order_by(JournalAdmissionSource.decision_id, JournalAdmissionSource.position)
             )
         ).all()
-        for decision_id, position, revision, received_session_id, gap, message_ref, visible in batch_rows:
+        for decision_id, position, revision, received_session_ref, gap, message_ref, visible in batch_rows:
             batch_sources.setdefault(decision_id, []).append(
                 {
                     "position": position,
                     "message_ref": message_ref if visible else None,
                     "source_revision": revision,
-                    "receive_session_ref": source.session_ref if received_session_id == source.id else None,
-                    "gap": gap or ("" if visible else "outside_this_session"),
+                    "receive_session_ref": received_session_ref,
+                    "gap": gap
+                    or (
+                        ""
+                        if visible
+                        else "outside_this_scope"
+                        if isinstance(source, ActivityScope)
+                        else "outside_this_session"
+                    ),
                 }
             )
     for link, decision in decision_rows:
@@ -411,7 +446,7 @@ async def _project_rows(
                 "kind": "message",
                 "key": "message:" + message.message_ref,
                 "scope_ref": scope.scope_ref,
-                "session_ref": source.session_ref,
+                "session_ref": receive_refs.get(message.receive_session_id),
                 "created_at": utc(message.created_at),
                 "revision": message.revision,
                 "message": body,

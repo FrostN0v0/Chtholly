@@ -43,10 +43,10 @@ from .session_manager import (
     load_scope_anchors,
     seal_scope_sessions,
 )
-from .activity_changes import activity_revisions
+from .activity_changes import ActivityScope, activity_revisions
 from .agent_event_view import serialize_event_view, project_relationship_views
 from .core.personality import ResolvedPersona, resolve_persona
-from .session_activity import conversation_activity
+from .session_activity import scope_activity
 from .agent_attachments import (
     is_agent_attachment,
     resolve_agent_attachment,
@@ -73,6 +73,7 @@ from .companion_admin_queries import companion_reviews, companion_review_detail
 from .companion_admin_overview import companion_overview
 from .companion_admin_projection import CompanionAdminError, project_companion
 from .session_activity_companion import review_activity_sources_many
+from .session_activity_projection import legacy_detail
 
 
 class AgentAdminError(ValueError):
@@ -327,52 +328,19 @@ class AgentAdminService:
         ]
 
     async def list_activity(
-        self, session_ref: str, *, limit: int = 50, cursor: str = "", after: str = ""
+        self, scope_ref: str, *, limit: int = 50, cursor: str = "", after: str = ""
     ) -> dict[str, object]:
-        context_session = await self._session(session_ref)
+        scope = await self._scope(scope_ref)
         try:
-            page = await conversation_activity(
-                context_session, limit=limit, cursor=cursor, after=after, session_factory=get_session
+            return await scope_activity(
+                ActivityScope(scope.id, scope.scope_ref),
+                limit=limit,
+                cursor=cursor,
+                after=after,
+                session_factory=get_session,
             )
         except CompanionAdminError as exc:
             raise AgentAdminError(str(exc), code=exc.code, status=exc.status) from exc
-        natives = page.pop("_turns")
-        turns = [turn for turn, _ in natives.values()]
-        summaries = await turn_list_summaries(turns)
-        affect = await self._turn_relationship_summaries(turns)
-        message_refs = await journal_store.messages_for_turns(
-            context_session, [turn.turn_ref for turn in turns], session_factory=get_session
-        )
-        message_coverage = await journal_store.message_directions_for_turns(
-            context_session, [turn.turn_ref for turn in turns], session_factory=get_session
-        )
-        for item in page["items"]:
-            turn_id = item.pop("_turn_id", None)
-            if turn_id is not None:
-                turn, session = natives[turn_id]
-                coverage = message_coverage.get(turn.turn_ref, {})
-                directions = {
-                    "incoming": coverage.get("incoming") is True,
-                    "outgoing": coverage.get("outgoing") is True,
-                }
-                item["turn"] = {
-                    **self._serialize_turn(turn),
-                    "purpose": session.purpose,
-                    **summaries[turn.id],
-                    **affect[turn.id],
-                    "message_directions_in_timeline": directions,
-                    "message_event_refs": {
-                        "incoming": coverage.get("incoming_event_refs", []),
-                        "outgoing": coverage.get("outgoing_event_refs", []),
-                    },
-                    "message_refs": message_refs.get(turn.turn_ref, []),
-                    "recording_status": "native_messages"
-                    if all(directions.values())
-                    else "partial_native_messages"
-                    if message_refs.get(turn.turn_ref)
-                    else "legacy_turn_only",
-                }
-        return page
 
     async def list_events(self, turn_ref: str) -> list[dict[str, object]]:
         return (await self.turn_bundle(turn_ref))["events"]
@@ -438,36 +406,59 @@ class AgentAdminService:
             "evidence_turns": await self._relationship_evidence_turns(turn, relationship, events=events),
         }
 
-    async def message_detail(self, session_ref: str, message_ref: str) -> dict[str, object]:
-        source = await self._session(session_ref)
+    async def message_detail(self, scope_ref: str, message_ref: str) -> dict[str, object]:
+        scope = await self._scope(scope_ref)
+        source = ActivityScope(scope.id, scope.scope_ref)
         try:
-            item = await journal_store.message_detail(source, message_ref, session_factory=get_session)
+            if message_ref.startswith("legacy_"):
+                return await legacy_detail(source, message_ref, session_factory=get_session)
+            return await journal_store.message_detail(source, message_ref, session_factory=get_session)
         except CompanionAdminError as exc:
             raise AgentAdminError(str(exc), code=exc.code, status=exc.status) from exc
-        if item is None:
-            raise AgentAdminError("Message not found", code="message_not_found", status=404)
-        return item
 
-    async def question_detail(self, session_ref: str, question_ref: str) -> dict[str, object]:
-        source = await self._session(session_ref)
+    async def question_detail(self, scope_ref: str, question_ref: str) -> dict[str, object]:
+        scope = await self._scope(scope_ref)
+        source = ActivityScope(scope.id, scope.scope_ref)
         try:
-            await question_store.expire_questions(scope_id=source.scope_id, session_factory=get_session)
+            await question_store.expire_questions(scope_id=scope.id, session_factory=get_session)
             item = await question_store.question_detail(source, question_ref, session_factory=get_session)
         except CompanionAdminError as exc:
             raise AgentAdminError(str(exc), code=exc.code, status=exc.status) from exc
         if item is None:
             raise AgentAdminError("Question not found", code="question_not_found", status=404)
-        return item
+        return {**item, "scope_ref": scope.scope_ref}
 
-    async def read_message_image(self, session_ref: str, message_ref: str, index: int) -> tuple[bytes, str]:
+    async def read_message_image(self, scope_ref: str, message_ref: str, index: int) -> tuple[bytes, str]:
         from .image_resources import load_message_image
 
-        source = await self._session(session_ref)
-        await self.message_detail(session_ref, message_ref)
-        result = await load_message_image(source.scope_id, message_ref, index, session_factory=get_session)
+        scope = await self._scope(scope_ref)
+        result = await load_message_image(scope.id, message_ref, index, session_factory=get_session)
         if result is None:
             raise AgentAdminError("Message image unavailable", code="attachment_not_found", status=404)
         return result
+
+    async def require_scope_turn(self, scope_ref: str, turn_ref: str) -> None:
+        scope = await self._scope(scope_ref)
+        async with get_session() as db:
+            owned = await db.scalar(
+                select(AgentTurn.id)
+                .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+                .where(ContextSession.scope_id == scope.id, AgentTurn.turn_ref == turn_ref)
+            )
+        if owned is None:
+            raise AgentAdminError("Unknown turn_ref", code="turn_not_found", status=404)
+
+    async def require_scope_event(self, scope_ref: str, event_ref: str) -> None:
+        scope = await self._scope(scope_ref)
+        async with get_session() as db:
+            owned = await db.scalar(
+                select(AgentEvent.id)
+                .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+                .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+                .where(ContextSession.scope_id == scope.id, AgentEvent.event_ref == event_ref)
+            )
+        if owned is None:
+            raise AgentAdminError("Unknown event_ref", code="event_not_found", status=404)
 
     async def _turn_companion_review(
         self,

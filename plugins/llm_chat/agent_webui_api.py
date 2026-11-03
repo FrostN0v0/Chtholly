@@ -137,6 +137,18 @@ def create_agent_sessions_router(
         except AgentAdminError as exc:
             return _error_response(exc)
 
+    @router.get("/scopes/{scope_ref}/activity", response_model=None)
+    async def activity(
+        scope_ref: str,
+        limit: Annotated[int, Query(ge=1, le=100)] = 50,
+        cursor: Annotated[str, Query(max_length=1500)] = "",
+        after: Annotated[str, Query(max_length=1500)] = "",
+    ) -> dict[str, object] | JSONResponse:
+        try:
+            return {"success": True, **await service.list_activity(scope_ref, limit=limit, cursor=cursor, after=after)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
+
     @router.get("/scopes/{scope_ref}/sessions", response_model=None)
     async def sessions(
         scope_ref: str,
@@ -200,12 +212,7 @@ def create_agent_sessions_router(
     ) -> dict[str, object] | JSONResponse:
         try:
             if view == "activity":
-                return {
-                    "success": True,
-                    **await service.list_activity(
-                        session_ref, limit=50 if limit is None else limit, cursor=cursor, after=after
-                    ),
-                }
+                raise AgentAdminError("Activity is scope-owned", code="invalid_view")
             if view or cursor or after:
                 raise AgentAdminError("Unknown turns view", code="invalid_view")
             items = await service.list_turns(session_ref, 50 if limit is None else limit)
@@ -213,29 +220,83 @@ def create_agent_sessions_router(
             return _error_response(exc)
         return {"success": True, "items": items}
 
-    @router.get("/sessions/{session_ref}/messages/{message_ref}", response_model=None)
-    async def message_detail(session_ref: str, message_ref: str) -> dict[str, object] | JSONResponse:
+    @router.get("/scopes/{scope_ref}/messages/{message_ref}", response_model=None)
+    async def message_detail(scope_ref: str, message_ref: str) -> dict[str, object] | JSONResponse:
         try:
-            return {"success": True, "item": await service.message_detail(session_ref, message_ref)}
+            return {"success": True, "item": await service.message_detail(scope_ref, message_ref)}
         except AgentAdminError as exc:
             return _error_response(exc)
 
-    @router.get("/sessions/{session_ref}/messages/{message_ref}/images/{index}", response_model=None)
-    async def message_image(session_ref: str, message_ref: str, index: int) -> Response:
+    @router.get("/scopes/{scope_ref}/messages/{message_ref}/images/{index}", response_model=None)
+    async def message_image(scope_ref: str, message_ref: str, index: int) -> Response:
         try:
             if not 0 <= index < 32:
                 raise AgentAdminError("Message image unavailable", code="attachment_not_found", status=404)
-            data, mime = await service.read_message_image(session_ref, message_ref, index)
+            data, mime = await service.read_message_image(scope_ref, message_ref, index)
         except AgentAdminError as exc:
             return _error_response(exc)
         return Response(
             data, media_type=mime, headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
         )
 
-    @router.get("/sessions/{session_ref}/questions/{question_ref}", response_model=None)
-    async def question_detail(session_ref: str, question_ref: str) -> dict[str, object] | JSONResponse:
+    @router.get("/scopes/{scope_ref}/questions/{question_ref}", response_model=None)
+    async def question_detail(scope_ref: str, question_ref: str) -> dict[str, object] | JSONResponse:
         try:
-            return {"success": True, "item": await service.question_detail(session_ref, question_ref)}
+            return {"success": True, "item": await service.question_detail(scope_ref, question_ref)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
+
+    @router.get("/scopes/{scope_ref}/turns/{turn_ref}/bundle", response_model=None)
+    async def scope_turn_bundle(scope_ref: str, turn_ref: str) -> dict[str, object] | JSONResponse:
+        try:
+            await service.require_scope_turn(scope_ref, turn_ref)
+            return {"success": True, **await service.turn_bundle(turn_ref)}
+        except AgentAdminError as exc:
+            return _error_response(exc)
+
+    @router.get("/scopes/{scope_ref}/events/{event_ref}/payload", response_model=None)
+    async def scope_event_payload(
+        scope_ref: str,
+        event_ref: str,
+        path: Annotated[str, Query(max_length=300)] = "",
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int, Query(ge=256, le=100000)] = 16000,
+        digest: Annotated[str, Query(max_length=64)] = "",
+    ) -> dict[str, object] | JSONResponse:
+        try:
+            await service.require_scope_event(scope_ref, event_ref)
+            if offset and not digest:
+                raise AgentAdminError(
+                    "Payload continuation requires its digest", code="payload_digest_required", status=409
+                )
+            return {
+                "success": True,
+                "item": await service.read_event_payload(
+                    event_ref, path=path, offset=offset, limit=limit, digest=digest
+                ),
+            }
+        except AgentAdminError as exc:
+            return _error_response(exc)
+
+    @router.get(
+        "/scopes/{scope_ref}/events/{event_ref}/attachments/{attachment_ref}",
+        include_in_schema=False,
+        response_model=None,
+    )
+    async def scope_event_attachment(
+        scope_ref: str, event_ref: str, attachment_ref: str
+    ) -> FileResponse | JSONResponse:
+        try:
+            await service.require_scope_event(scope_ref, event_ref)
+            attachment = await service.read_event_attachment(event_ref, attachment_ref)
+            return FileResponse(
+                attachment.path,
+                media_type=attachment.mime,
+                headers={
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         except AgentAdminError as exc:
             return _error_response(exc)
 
