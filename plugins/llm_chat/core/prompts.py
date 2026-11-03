@@ -233,9 +233,16 @@ SYSTEM_SCAFFOLD = "\n".join(
             "Call it again only when another separate message is warranted. Supply segments "
             "in the intended order and own all spaces, punctuation and line breaks; the runtime does not "
             "prepend mentions or reorder media. "
-            "Segment types are text{text}, mention{target}, link{url,text}, emoji{id}, media{media_ref}, "
-            "break{}, and style{style,text}; each includes its type discriminator. Supported styles are bold, "
-            "italic, underline, strike, spoiler and code. Prepare every media resource before referencing it. "
+            'Every segment object MUST include an explicit "type" field, including text; {"text":"Hello"} '
+            'is invalid. A complete plain-text call is {"segments":[{"type":"text","text":"Hello"}]}. '
+            'Other complete shapes are {"type":"mention","target":"current_user"}, '
+            '{"type":"link","url":"https://example.org/","text":"Source"}, '
+            '{"type":"emoji","id":"14"}, {"type":"break"}, and '
+            '{"type":"style","style":"bold","text":"Important"}. '
+            'A media segment has exactly "type":"media" and "media_ref": the exact current string returned '
+            "by preparation. Never omit a tag, nest the whole call in an arguments field, copy a placeholder, "
+            "or regenerate prepared media to correct a rejected call. Supported styles are bold, italic, "
+            "underline, strike, spoiler and code. Prepare every media resource before referencing it. "
             "Use break segments or actual decoded newlines for deliberate structured layout within one beat, "
             "not to pack conversational paragraphs. Separate bubbles require separate send_msg calls. "
             "Literal backslash-n sequences in prose are also invalid and must be corrected before sending. "

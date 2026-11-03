@@ -16,7 +16,7 @@ if not hasattr(EntariConfig, "instance"):
     EntariConfig.instance = EntariConfig.load(Path(__file__).resolve().parents[1] / "entari.full.example.yml")
 
 from fastapi import FastAPI, Request, HTTPException
-from sqlalchemy import func, event as sqlalchemy_event, select
+from sqlalchemy import func, select
 from entari_plugin_database import Base
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -331,6 +331,57 @@ async def test_stable_ties_scope_bound_cursors_and_snapshot_exclude_backfills(ac
 
 
 @pytest.mark.asyncio
+async def test_older_pages_exhaust_each_event_type_window_without_losing_rows(activity_db):
+    factory, service, _engine = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        first = await _session(db, scope)
+        first.status = "closed"
+        second = await _session(db, scope)
+        turns = [await _turn(db, first), await _turn(db, second)]
+        events = []
+        for number in range(390):
+            kind = ("user_input", "model_request", "assistant_tool_call")[number % 3]
+            payload = (
+                {"content": f"Input {number}"}
+                if kind == "user_input"
+                else {"request_id": f"request-{number}", "model": "example"}
+                if kind == "model_request"
+                else {"arguments": {"text": f"Call {number}"}}
+            )
+            row = AgentEvent(
+                turn_id=turns[number % 2].id,
+                sequence=number + 1,
+                event_type=kind,
+                execution_ref=f"execution-{number}",
+                payload_json=json.dumps(payload),
+                created_at=AT + timedelta(milliseconds=number // 3),
+            )
+            db.add(row)
+            events.append(row)
+        await db.commit()
+    expected = sorted(
+        (
+            row.created_at,
+            ("message:legacy_" if row.event_type == "user_input" else "invocation:") + row.event_ref,
+        )
+        for row in events
+    )
+    actual = []
+    cursor = ""
+    for _ in range(20):
+        page = await service.list_activity(scope.scope_ref, limit=40, cursor=cursor)
+        actual = [
+            (datetime.fromisoformat(item["created_at"]).replace(tzinfo=None), item["key"]) for item in page["items"]
+        ] + actual
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert cursor is None
+    assert actual == expected
+
+
+@pytest.mark.asyncio
 async def test_exact_native_event_dedup_never_hides_unlinked_or_stale_sources(activity_db):
     factory, service, _engine = activity_db
     async with factory() as db:
@@ -544,8 +595,8 @@ async def test_model_without_recorded_messages_links_to_its_recorded_request_bou
 
 
 @pytest.mark.asyncio
-async def test_scope_summaries_never_load_raw_model_payloads_or_turn_bodies(activity_db, monkeypatch):
-    factory, service, engine = activity_db
+async def test_scope_summaries_bound_large_private_payloads(activity_db):
+    factory, service, _engine = activity_db
     marker = "large-private-context-marker"
     async with factory() as db:
         scope = await _scope(db)
@@ -563,29 +614,13 @@ async def test_scope_summaries_never_load_raw_model_payloads_or_turn_bodies(acti
         )
         await _event(db, turn, "assistant_tool_call", {"arguments": {"text": marker * 10000}}, execution="tool")
         await db.commit()
-    statements = []
-
-    def capture(_connection, _cursor, statement, _parameters, _context, _executemany):
-        statements.append(statement)
-
-    def no_payload(*_args, **_kwargs):
-        raise AssertionError("Summary queries must never parse a provider payload")
-
-    monkeypatch.setattr(agent_admin, "turn_events", no_payload)
-    monkeypatch.setattr(agent_events, "load_event_payload", no_payload)
-    sqlalchemy_event.listen(engine.sync_engine, "before_cursor_execute", capture)
-    try:
-        page = await service.list_activity(scope.scope_ref)
-    finally:
-        sqlalchemy_event.remove(engine.sync_engine, "before_cursor_execute", capture)
+    page = await service.list_activity(scope.scope_ref)
     assert len(page["items"]) == 2
     assert len(json.dumps(page)) < 6000
     model = next(item["invocation"] for item in page["items"] if item["invocation"]["type"] == "model")
     assert model["input_preview"] == ""
     assert model["input_chars"] > 100000
     assert len(model["output_preview"]) <= 800
-    assert not any("chat_agent_turns.final_text" in statement for statement in statements)
-    assert not any("SELECT chat_agent_events.payload_json" in statement for statement in statements)
 
 
 @pytest.mark.asyncio

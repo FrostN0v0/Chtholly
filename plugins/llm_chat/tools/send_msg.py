@@ -102,15 +102,49 @@ class SendMsgToolContext:
     max_mentions: int = 3
 
 
+def _segment_validation_error(error: ValidationError) -> str:
+    """Expose bounded schema paths, never Pydantic input, context, or unknown keys."""
+
+    fields = {"type", "text", "target", "url", "id", "media_ref", "style"}
+    tags = {"text", "mention", "link", "emoji", "media", "break", "style"}
+    reasons = {
+        "union_tag_not_found": "missing required type tag",
+        "union_tag_invalid": "unsupported type tag",
+        "missing": "required field is missing",
+        "extra_forbidden": "extra fields are not allowed",
+        "string_type": "must be a string",
+        "list_type": "must be a list",
+        "literal_error": "unsupported value",
+        "string_pattern_mismatch": "invalid reference or identifier format",
+        "model_type": "must be a tagged segment object",
+    }
+    diagnostics: list[str] = []
+    for item in error.errors(include_url=False, include_context=False, include_input=False)[:6]:
+        path = "segments"
+        location = item["loc"]
+        if location and type(location[0]) is int:
+            path += f"[{location[0]}]"
+            # A discriminated union adds the known tag before the model field.
+            tail = location[2:] if len(location) > 1 and location[1] in tags else location[1:]
+            if tail and tail[0] in fields:
+                path += f".{tail[0]}"
+        if item["type"] in {"union_tag_not_found", "union_tag_invalid"}:
+            path += ".type"
+        diagnostics.append(f"{path}: {reasons.get(item['type'], 'invalid field value')}")
+    return (
+        "Invalid send_msg segments: " + "; ".join(diagnostics) + ". "
+        'Every segment requires type, e.g. {"type":"text","text":"Hello"}, and only schema fields. '
+        "Nothing was sent by this call: correct it, reuse prepared media; never repeat confirmed/unknown sends."
+    )
+
+
 def _clean_segments(segments: object, platform: str) -> list[MessageSegment]:
     """Validate the entire input before any resolver, reservation, or send."""
 
     try:
         parsed = MESSAGE_SEGMENTS.validate_python(segments, strict=True)
-    except ValidationError:
-        raise DeliveryRejected(
-            "segments must be a list of valid tagged message segments with no extra fields"
-        ) from None
+    except ValidationError as exc:
+        raise DeliveryRejected(_segment_validation_error(exc)) from None
     if not parsed:
         raise DeliveryRejected("segments must contain at least one message segment")
     cleaned: list[MessageSegment] = []
@@ -311,6 +345,14 @@ def register_send_msg(
         reply_to_ref: str | None = None,
     ) -> JSONType:
         """Send exactly one message chain, in the exact segment order and with no inserted spacing.
+
+        Every segment object MUST include its explicit type tag, including text. For example:
+        {"segments":[{"type":"text","text":"Hello"}]}. A text object containing only text is invalid.
+        Other complete segment shapes are {"type":"mention","target":"current_user"},
+        {"type":"link","url":"https://example.org/","text":"Source"}, {"type":"emoji","id":"14"},
+        {"type":"break"}, and {"type":"style","style":"bold","text":"Important"}.
+        For media use {"type":"media","media_ref":<exact string returned by preparation>}; do not send
+        a placeholder, infer a reference or prepare the same resource again to correct a rejected call.
 
         Each call sends one conversational beat, not the whole turn. Call again for the next complete part when
         answer, reason, advice, or a follow-up reaction naturally belong in separate messages. Keep a short answer

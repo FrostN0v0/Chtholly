@@ -51,6 +51,10 @@ async def initialize_journal_store(*, session_factory: Any = get_session, now: d
             await initialize_activity_changes(db)
             connection = await db.connection()
             await connection.run_sync(lambda sync: Base.metadata.create_all(sync, tables=_TABLES))
+            for table in (AgentEvent.__table__, JournalMessage.__table__):
+                for index in table.indexes:
+                    if index.name in {"ix_chat_agent_event_activity", "ix_chat_journal_message_scope_time"}:
+                        await connection.run_sync(lambda sync, index=index: index.create(sync, checkfirst=True))
             state = await db.get(JournalCollectionState, 1)
             moment = utc_naive(now)
             if state is None:

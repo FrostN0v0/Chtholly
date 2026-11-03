@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+from datetime import datetime
 
 from sqlalchemy import String, or_, and_, case, cast, func, select, literal, union_all
 from sqlalchemy.orm import aliased
@@ -176,59 +177,67 @@ def legacy_condition(scope_id: int) -> Any:
     return and_(or_(incoming, confirmed, legacy_output), ~exact)
 
 
-def candidates(scope_id: int, maxima: tuple[int, int] | None = None) -> Any:
+def candidates(
+    scope_id: int,
+    maxima: tuple[int, int] | None = None,
+    *,
+    limit: int,
+    position: tuple[datetime, str] | None = None,
+    changed_turns: set[str] | None = None,
+    changed_messages: set[str] | None = None,
+) -> Any:
     event_max, message_max = maxima if maxima is not None else (None, None)
-    invocations = (
-        select(
-            literal("invocation").label("kind"),
-            cast(AgentEvent.id, String).label("ref"),
-            AgentEvent.created_at.label("at"),
-            (literal("invocation:") + AgentEvent.event_ref).label("key"),
-            AgentTurn.turn_ref.label("turn_ref"),
-        )
-        .select_from(AgentEvent)
-        .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
-        .join(ContextSession, ContextSession.id == AgentTurn.session_id)
-        .where(
-            ContextSession.scope_id == scope_id,
-            AgentEvent.event_type.in_(("assistant_tool_call", "tool_result", "model_request", "model_response")),
-        )
-    )
+
+    def window(statement: Any, stamp: Any, reference: Any, key: Any) -> Any:
+        if position is not None:
+            before, before_key = position
+            statement = statement.where(stamp <= before, or_(stamp < before, and_(stamp == before, key < before_key)))
+        return select(statement.order_by(stamp.desc(), reference.desc()).limit(limit).subquery())
+
+    # Each fixed event type can walk the covering chronological index. Filtering
+    # JSON or sorting the whole scope here would revisit old multi-megabyte bodies.
+    parts = []
+    for kind, event_types in (
+        ("invocation", ("assistant_tool_call", "tool_result", "model_request", "model_response")),
+        ("legacy", ("user_input", "message_delivery", "assistant_output", "tool_result")),
+    ):
+        key = literal("invocation:" if kind == "invocation" else "message:legacy_") + AgentEvent.event_ref
+        reference = cast(AgentEvent.id, String) if kind == "invocation" else AgentEvent.event_ref
+        for event_type in event_types:
+            statement = (
+                select(
+                    literal(kind).label("kind"),
+                    reference.label("ref"),
+                    AgentEvent.created_at.label("at"),
+                    key.label("key"),
+                    AgentTurn.turn_ref.label("turn_ref"),
+                )
+                .select_from(AgentEvent)
+                .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+                .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+                .where(ContextSession.scope_id == scope_id, AgentEvent.event_type == event_type)
+            )
+            if kind == "legacy" and event_type != "user_input":
+                statement = statement.where(AgentEvent.effect == "confirmed")
+                if event_type == "message_delivery":
+                    statement = statement.where(AgentEvent.status == "confirmed", AgentEvent.model_visible.is_(False))
+            if event_max is not None:
+                statement = statement.where(AgentEvent.id <= event_max)
+            if changed_turns is not None:
+                statement = statement.where(AgentTurn.turn_ref.in_(changed_turns))
+            parts.append(window(statement, AgentEvent.created_at, AgentEvent.event_ref, key))
+
+    message_key = literal("message:") + JournalMessage.message_ref
     messages = select(
-        literal("message"),
-        JournalMessage.message_ref,
-        JournalMessage.created_at,
-        literal("message:") + JournalMessage.message_ref,
-        literal(None, String),
+        literal("message").label("kind"),
+        JournalMessage.message_ref.label("ref"),
+        JournalMessage.created_at.label("at"),
+        message_key.label("key"),
+        literal(None, String).label("turn_ref"),
     ).where(JournalMessage.scope_id == scope_id)
-    legacy = (
-        select(
-            literal("legacy"),
-            AgentEvent.event_ref,
-            AgentEvent.created_at,
-            literal("message:legacy_") + AgentEvent.event_ref,
-            AgentTurn.turn_ref,
-        )
-        .select_from(AgentEvent)
-        .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
-        .join(ContextSession, ContextSession.id == AgentTurn.session_id)
-        .where(
-            ContextSession.scope_id == scope_id,
-            or_(
-                real_user_input(),
-                and_(
-                    AgentEvent.event_type == "message_delivery",
-                    AgentEvent.status == "confirmed",
-                    AgentEvent.effect == "confirmed",
-                    AgentEvent.model_visible.is_(False),
-                ),
-                and_(AgentEvent.event_type.in_(("assistant_output", "tool_result")), AgentEvent.effect == "confirmed"),
-            ),
-        )
-    )
-    if event_max is not None:
-        legacy = legacy.where(AgentEvent.id <= event_max)
-        invocations = invocations.where(AgentEvent.id <= event_max)
     if message_max is not None:
         messages = messages.where(JournalMessage.id <= message_max)
-    return union_all(invocations, messages, legacy).subquery()
+    if changed_messages is not None:
+        messages = messages.where(JournalMessage.message_ref.in_(changed_messages))
+    parts.append(window(messages, JournalMessage.created_at, JournalMessage.message_ref, message_key))
+    return union_all(*parts).subquery()

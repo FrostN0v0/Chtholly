@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Protocol, cast
+import asyncio
 from collections.abc import Mapping
 
 import litellm
@@ -61,9 +62,20 @@ async def request_reflection(
         "n",
     }
     extra = {key: value for key, value in model.extra.items() if key not in excluded}
+    # A short host-owned reflection must not inherit a chat model's deep
+    # reasoning mode. Keep already-cheaper modes and provider defaults intact.
+    if extra.get("reasoning_effort") not in (None, "none", "minimal", "low"):
+        extra["reasoning_effort"] = "low"
+
+    async def bounded_completion(**kwargs):
+        # SDK timeouts can be per-read/idle limits. Keep the request deadline
+        # independent of that behavior, and drain terminal audit outside it.
+        async with asyncio.timeout(limits.request_timeout):
+            return await litellm.acompletion(**kwargs)
+
     with model_audit_scope(recorder):
         response = await capture_completion(
-            litellm.acompletion,
+            bounded_completion,
             model=model.name,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             base_url=model.base_url,

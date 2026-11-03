@@ -28,6 +28,7 @@ class JournalMessage(Base):
         UniqueConstraint("scope_id", "native_message_id", name="uq_chat_journal_native_message"),
         Index("ix_chat_journal_message_session_time", "receive_session_id", "created_at", "id"),
         Index("ix_chat_journal_message_scope_receive", "scope_id", "receive_session_id"),
+        Index("ix_chat_journal_message_scope_time", "scope_id", "created_at", "message_ref"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     message_ref: Mapped[str] = mapped_column(unique=True, default=lambda: _ref("message"))

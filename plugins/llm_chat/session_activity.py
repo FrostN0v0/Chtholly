@@ -8,7 +8,7 @@ from typing import Any
 import binascii
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, and_, func, select
+from sqlalchemy import func, select
 
 from .models import AgentTurn, AgentEvent, ContextSession
 from .activity_changes import ActivityScope, activity_changes
@@ -115,19 +115,16 @@ async def scope_activity(
                 int(await db.scalar(select(func.max(AgentEvent.id))) or 0),
                 int(await db.scalar(select(func.max(JournalMessage.id))) or 0),
             )
-        union = candidates(source.scope_id, maxima)
-        statement = select(union)
-        if position is not None:
-            stamp, key = position
-            statement = statement.where(or_(union.c.at < stamp, and_(union.c.at == stamp, union.c.key < key)))
-        if after:
-            statement = statement.where(
-                or_(
-                    union.c.turn_ref.in_(changed_turns),
-                    and_(union.c.kind == "message", union.c.ref.in_(changed_messages)),
-                )
-            )
         maximum = _SCAN_LIMIT
+        union = candidates(
+            source.scope_id,
+            maxima,
+            limit=maximum + 1,
+            position=position,
+            changed_turns=changed_turns if after else None,
+            changed_messages=changed_messages if after else None,
+        )
+        statement = select(union)
         rows = (await db.execute(statement.order_by(union.c.at.desc(), union.c.key.desc()).limit(maximum + 1))).all()
         if after and len(rows) > maximum:
             result["reset_required"] = True

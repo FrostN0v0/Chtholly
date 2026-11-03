@@ -146,6 +146,16 @@ class AgentEvent(Base):
         UniqueConstraint("turn_id", "sequence", name="uq_chat_agent_event_sequence"),
         Index("ix_chat_agent_event_turn_type", "turn_id", "event_type"),
         Index("ix_chat_agent_event_tool", "tool_name", "created_at"),
+        Index(
+            "ix_chat_agent_event_activity",
+            "event_type",
+            "created_at",
+            "event_ref",
+            "turn_id",
+            "status",
+            "effect",
+            "model_visible",
+        ),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     event_ref: Mapped[str] = mapped_column(default=_event_ref, unique=True)
