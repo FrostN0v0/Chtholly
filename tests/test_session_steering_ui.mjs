@@ -20,8 +20,9 @@ function page() {
       if (part === "[data-focus-key]") return Boolean(item.dataset.focusKey);
       if (part === "[data-record-key]") return Boolean(item.dataset.recordKey);
       if (part === "[role=tab]") return item.attributes.role === "tab";
-      if (part.startsWith("#")) return item.id === part.slice(1);
+      if (part === "[aria-current=true]") return item.attributes["aria-current"] === "true";
       if (part.endsWith("[open]")) return item.open && own(item, part.slice(0, -6));
+      if (part.startsWith("#")) return item.id === part.slice(1);
       if (part.startsWith(".")) return item.classList.contains(part.slice(1));
       return item.tagName === part.toUpperCase();
     };
@@ -70,6 +71,8 @@ function page() {
     get lastElementChild() { return this.children.at(-1) || null; }
     get nextElementSibling() { return this.parentElement?.children[this.parentElement.children.indexOf(this) + 1] || null; }
     get isConnected() { return this === document.body || Boolean(this.parentElement?.isConnected); }
+    get src() { return this.attributes.src || ""; }
+    set src(value) { this.attributes.src = String(value); }
     get textContent() { return (this.ownText || "") + this.children.map((child) => child.textContent).join(""); }
     set textContent(value) { this.ownText = String(value); this.replaceChildren(); }
     append(...children) {
@@ -127,7 +130,15 @@ function page() {
       if (row) return row.getBoundingClientRect();
       return { top: 0, bottom: 100, height: 100 };
     }
-    getClientRects() { return this.isConnected ? [this.getBoundingClientRect()] : []; }
+    getClientRects() {
+      if (!this.isConnected) return [];
+      for (let item = this; item; item = item.parentElement) {
+        if (item.hidden) return [];
+        if (item.tagName === "DETAILS" && !item.open && item !== this && !item.querySelector("summary")?.contains(this)) return [];
+        if (item.classList.contains("inspector") && workspace.dataset.view === "list") return [];
+      }
+      return [this.getBoundingClientRect()];
+    }
     showModal() { this.open = true; }
     close() { this.open = false; this.dispatchEvent(new Event("close")); }
     scrollIntoView() { this.scrolledIntoView = true; }
@@ -155,8 +166,10 @@ function page() {
   };
   const workspace = new Element("div");
   workspace.className = "workspace";
+  workspace.id = "sessions-workspace";
+  workspace.dataset.view = "detail";
   document.body.append(workspace);
-  const elements = new Map();
+  const elements = new Map([["sessions-workspace", workspace]]);
   document.getElementById = (id) => {
     if (!elements.has(id)) {
       const element = new Element("div");
@@ -167,39 +180,47 @@ function page() {
     }
     return elements.get(id);
   };
-  const group = new Element("section");
-  group.className = "inspector group-stream";
-  group.append(document.getElementById("io-view")); workspace.append(group);
-  const inspectionBody = new Element("div"); inspectionBody.className = "inspection-body";
-  workspace.append(inspectionBody);
-  for (const name of ["timeline", "context", "relationship"]) {
+  const inspector = new Element("section"); inspector.className = "inspector";
+  inspector.append(document.getElementById("io-view")); workspace.append(inspector);
+  for (const name of ["io", "timeline", "context", "relationship"]) {
     const tab = document.getElementById(`tab-${name}`);
     tab.setAttribute("role", "tab"); tab.dataset.tab = name;
-    tab.setAttribute("aria-selected", String(name === "timeline"));
-    inspectionBody.append(tab, document.getElementById(`${name}-view`));
+    tab.setAttribute("aria-selected", String(name === "io"));
+    const view = document.getElementById(`${name}-view`); view.hidden = name !== "io";
+    inspector.append(tab, view);
   }
-  const admin = new Element("details"); admin.className = "admin-menu"; workspace.append(admin);
   document.querySelectorAll = (selector) => document.body.querySelectorAll(selector);
   document.querySelector = (selector) => document.body.querySelector(selector);
   const window = new EventTarget();
   window.parent = window;
   window.scrollTo = () => {};
   class Observer { observe() {} unobserve() {} disconnect() {} }
-  const intersections = new Set();
+  const intersections = new Set(), mutations = new Set();
   class IntersectionObserver extends Observer {
     constructor(callback) { super(); this.callback = callback; this.targets = new Set(); intersections.add(this); }
     observe(target) { this.targets.add(target); }
     unobserve(target) { this.targets.delete(target); }
     disconnect() { this.targets.clear(); }
   }
+  class MutationObserver extends Observer {
+    constructor(callback) { super(); this.callback = callback; mutations.add(this); }
+    observe() { this.active = true; }
+    disconnect() { this.active = false; }
+  }
   let notifyResize = () => {};
   class ResizeObserver extends Observer { constructor(callback) { super(); notifyResize = callback; } }
+  let objectSequence = 0;
+  const objectURLs = new Set(), revokedURLs = [];
+  class BrowserURL extends URL {
+    static createObjectURL() { const value = `blob:fixture-${++objectSequence}`; objectURLs.add(value); return value; }
+    static revokeObjectURL(value) { objectURLs.delete(value); revokedURLs.push(value); }
+  }
+  let apiFetch = () => new Promise(() => {});
   let animationId = 0;
   const animationFrames = new Set();
-  let apiFetch = () => new Promise(() => {});
   const sandbox = createContext({
-    window, document, URL, URLSearchParams, AbortController, AbortSignal, DOMException, Blob,
-    IntersectionObserver, MutationObserver: Observer, ResizeObserver,
+    window, document, URL: BrowserURL, URLSearchParams, AbortController, AbortSignal, DOMException, Blob,
+    IntersectionObserver, MutationObserver, ResizeObserver,
     requestAnimationFrame(callback) { const id = ++animationId; animationFrames.add(id); queueMicrotask(() => { if (animationFrames.delete(id)) callback(); }); return id; },
     cancelAnimationFrame(id) { animationFrames.delete(id); },
     setTimeout() { return 1; }, clearTimeout() {},
@@ -210,11 +231,13 @@ function page() {
   runInContext(companion, sandbox);
   sandbox.SessionCompanion = window.SessionCompanion;
   runInContext(navigation, sandbox);
-  sandbox.SessionNavigation = window.SessionNavigation;
+  sandbox.SessionTree = window.SessionTree;
   runInContext(activity, sandbox);
   sandbox.SessionActivity = window.SessionActivity;
   runInContext(app + `
-    const renderGroupWorkspace = renderWorkspace;
+    const renderSessionWorkspace = renderWorkspace;
+    const renderSessionList = renderTurns;
+    renderTurns = () => {};
     renderSession = () => {};
     const renderInputPanel = () => $("io-view").replaceChildren(renderNativeFlow(selectedBundle()));
     renderWorkspace = renderInputPanel;
@@ -228,23 +251,25 @@ function page() {
       review: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
       calls: (bundle) => timelineCalls(true, bundle).map((entry) => entry.card()),
       selected() { return state.inspection; },
-      hooks: { node, button, disclosure, badge, date, duration, traceIcon, showError, appendMessageImages: appendActivityImages, messageCoverage: messageTimelineCoverage },
-      invocation: renderInvocation,
-      async selectGroup(scope) { renderWorkspace = renderGroupWorkspace; await selectScope(scope); },
-      group: () => ({ scope: state.scope, session: state.session }),
+      hooks: { node, button, disclosure, badge, date, showError, appendMessageImages: appendActivityImages, messageCoverage: messageTimelineCoverage },
       payload: { open: openPayload, load: loadPayloadPage, rich: renderRichPayload, get: () => state.payload },
       configureRequest(fn) { request = fn; },
       inspect: inspectBundle,
       observeWorkspaceRender(callback) { renderWorkspace = callback; },
       inspectionRevision() { return state.inspectionRevision; },
+      showWorkspace() { renderWorkspace = renderSessionWorkspace; renderTurns = renderSessionList; },
+      loadScopes,
+      selectSession,
+      selection: () => ({ scope: state.scope, session: state.session, turn: state.turn, detail: state.detail }),
+      refreshImages: refreshVisibleAttachments,
     };
   `, sandbox);
-  return { panel: sandbox.panel, document, Element, activity: window.SessionActivity, navigation: window.SessionNavigation, companion: window.SessionCompanion,
+  return { panel: sandbox.panel, document, Element, activity: window.SessionActivity, navigation: window.SessionTree, companion: window.SessionCompanion,
     configureFetch(fn) { apiFetch = fn; },
-    resize(element) { notifyResize([{ target: element }]); },
-    visibility(target, isIntersecting) {
-      for (const observer of intersections) if (observer.targets.has(target)) observer.callback([{ target, isIntersecting }]);
-    },
+    visibility(target, visible) { for (const observer of intersections) if (observer.targets.has(target)) observer.callback([{ target, isIntersecting: visible }]); },
+    mutations() { for (const observer of mutations) if (observer.active) observer.callback([]); },
+    resize(target) { notifyResize([{ target }]); },
+    objectURLs, revokedURLs,
     cards: () => document.getElementById("io-view").querySelectorAll(".input-record") };
 }
 
@@ -327,10 +352,9 @@ function nativeBundle(ref, purpose = "chat") {
     ],
   };
 }
-function activityInvocation(ref, timestamp = "2026-10-28T00:00:00Z", type = "model") {
-  return { kind: "invocation", key: `invocation:${ref}`, revision: 1, created_at: timestamp, scope_ref: "scope", session_ref: "ordinary",
-    invocation: { type, turn_ref: ref, native_session_ref: "ordinary", request_id: type === "model" ? ref : null, execution_ref: type === "tool" ? ref : null,
-      name: `${type}-${ref}`, status: "succeeded", duration_ms: 15, call_event_ref: `${ref}-request`, result_event_ref: `${ref}-response`, input_preview: "context", output_preview: "generated" } };
+function activityTurn(ref, timestamp = "2026-10-28T00:00:00Z", relation = "direct") {
+  return { kind: "turn", key: `turn:${ref}`, revision: 1, created_at: timestamp, scope_ref: "scope", session_ref: "ordinary", relation,
+    turn: { turn_ref: ref, sequence: 1, purpose: relation === "reminder" ? "reminder" : "chat", status: "completed" } };
 }
 function activityPage(ui, options = {}) {
   const target = ui.document.getElementById("activity-test");
@@ -342,11 +366,13 @@ function activityPage(ui, options = {}) {
     request: async (path, requestOptions) => {
       calls.push(path);
       const result = options.request ? await options.request(path, requestOptions) : { items: options.items || [], next_cursor: null };
-      if (!path.includes("/activity?")) return result;
+      if (!path.includes("/turns?")) return result;
       return { change_cursor: "test:1", removed_keys: [], ...result, items: (result.items || []).map((item) => ({ revision: 1, ...item })) };
     },
     fetchTurn(ref, requestOptions) { nativeCalls.push(ref); return options.fetchTurn ? options.fetchTurn(ref, requestOptions) : nativeBundle(ref); },
-    renderInvocation: ui.panel.invocation,
+    renderNative: ui.panel.native,
+    renderReview: (review) => ui.panel.hooks.node("div", "review-detail", `review detail ${review.review_ref}`),
+    inspect: options.inspect || (() => {}), evidence: options.evidence || (() => {}),
   });
   return { target, controller, calls, nativeCalls };
 }
@@ -365,45 +391,39 @@ test("native bundle rendering keeps explicit persona, event order and global sel
   assert.equal(flow.querySelector(".tool-record").open, false);
 });
 
-test("group stream interleaves atomic cross-session messages and calls without eager native reads", async () => {
+test("ordinary session feed leaves every native body lazy until explicitly expanded", async () => {
   const ui = page();
-  const first = journalMessage("first");
-  const second = { ...journalMessage("second"), session_ref: "different", created_at: "2026-10-28T00:00:02Z" };
-  const call = activityInvocation("lookup", "2026-10-28T00:00:01Z", "tool");
-  const feed = activityPage(ui, { items: [second, call, first] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  assert.match(feed.calls[0], /^\/scopes\/scope\/activity\?/);
-  assert.deepEqual(feed.target.querySelectorAll(".activity-item").map((item) => item.dataset.recordKey), ["message:first", "invocation:lookup", "message:second"]);
-  assert.equal(feed.target.querySelectorAll(".journal-message").length, 2);
-  assert.equal(feed.target.querySelectorAll(".activity-turn").length, 0);
-  assert.equal(feed.target.querySelectorAll(".invocation-content").length, 0);
-  const fold = feed.target.querySelector(".activity-invocation details");
-  fold.open = true; await flush();
-  assert.equal(fold.querySelectorAll(".invocation-content").length, 2);
-  assert.equal(feed.nativeCalls.length, 0);
-  assert.equal(feed.calls.length, 1);
-  assert.match(fold.textContent, /generated/);
-});
-
-test("opening a group makes its latest chronological message visible", async () => {
-  const ui = page();
-  const items = Array.from({ length: 30 }, (_, index) => ({
-    ...journalMessage(`message-${index}`), created_at: new Date(Date.UTC(2026, 9, 28, 0, 0, index)).toISOString(),
-  }));
-  const feed = activityPage(ui, { items });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  const rows = feed.target.querySelectorAll(".activity-item");
-  const last = rows.at(-1).getBoundingClientRect();
-  assert.equal(rows.at(-1).dataset.recordKey, "message:message-29");
-  assert.ok(last.bottom > 0 && last.bottom <= feed.target.clientHeight);
-  assert.equal(feed.nativeCalls.length, 0);
+  const review = { kind: "review", key: "review:r", scope_ref: "scope", session_ref: "ordinary", created_at: "2026-10-28T00:00:01Z", review: { review_ref: "r", status: "completed" } };
+  const reminder = { ...activityTurn("scheduled", "2026-10-28T00:00:02Z", "reminder"), reminder: { goal: "remember", delivery: "dm", status: "active", destination: { type: "dm", platform_user_id: "user", is_source_scope: false } } };
+  const uiFeed = activityPage(ui, { request(path) {
+    if (path.includes("/companion/reviews/")) return { item: { review_ref: "r", native_turn: { turn_ref: "reflection" } } };
+    return { items: [activityTurn("first"), review, reminder], next_cursor: null };
+  }, fetchTurn: async (ref) => nativeBundle(ref, ref === "reflection" ? "companion_reflection" : ref === "scheduled" ? "reminder" : "chat") });
+  await uiFeed.controller.open(uiFeed.target, { session_ref: "ordinary" }); await flush();
+  assert.match(uiFeed.calls[0], /view=activity/);
+  assert.equal(uiFeed.target.querySelector(".activity-turn").firstElementChild.tagName, "DETAILS");
+  assert.equal(uiFeed.target.querySelectorAll(".delivery-record").length, 0);
+  assert.equal(uiFeed.nativeCalls.length, 0);
+  uiFeed.target.querySelector(".activity-turn details").open = true; await flush();
+  assert.equal(uiFeed.target.querySelectorAll(".delivery-record").length, 1);
+  assert.equal(uiFeed.calls.some((path) => path.includes("/companion/reviews/")), false);
+  const reviewDetails = uiFeed.target.querySelector(".activity-review details");
+  reviewDetails.open = true; reviewDetails.dispatchEvent(new Event("toggle")); await flush();
+  assert.match(reviewDetails.textContent, /review detail r/);
+  assert.equal(reviewDetails.querySelectorAll(".model-record").length, 0);
+  assert.equal(reviewDetails.querySelectorAll(".tool-record").length, 0);
+  const scheduled = uiFeed.target.querySelectorAll(".activity-turn")[1].querySelector("details");
+  scheduled.open = true; scheduled.dispatchEvent(new Event("toggle")); await flush();
+  assert.match(scheduled.textContent, /\u975e\u672c\u9891\u9053\u9001\u8fbe/);
+  assert.equal(scheduled.querySelector(".activity-preparation").open, false);
+  assert.match(scheduled.querySelector(".delivery-record").textContent, /confirmed scheduled/);
 });
 
 test("a conversation opened while hidden loads when it becomes visible", async () => {
   const ui = page();
   const feed = activityPage(ui, { items: [journalMessage("foreground", 75)] });
   ui.document.hidden = true;
-  await feed.controller.open(feed.target, { scope_ref: "scope" });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" });
   assert.equal(feed.calls.length, 0);
   ui.document.hidden = false;
   feed.controller.setActive(true);
@@ -412,24 +432,27 @@ test("a conversation opened while hidden loads when it becomes visible", async (
   assert.equal(feed.calls.length, 1);
 });
 
-test("older pagination traverses empty pages while preserving atomic call focus and reading anchor", async () => {
+test("older pagination traverses empty pages and preserves disclosures, focus and selected feed nodes", async () => {
   const ui = page();
+  let refreshCount = 0;
   const feed = activityPage(ui, { request(path) {
     const cursor = new URL(path, "https://example.test").searchParams.get("cursor");
     if (cursor === "older-1") return { items: [], next_cursor: "older-2" };
-    if (cursor === "older-2") return { items: [activityInvocation("old", "2026-10-27T00:00:00Z")], next_cursor: null };
-    return { items: [activityInvocation("current")], next_cursor: "older-1" };
+    if (cursor === "older-2") return { items: [activityTurn("old", "2026-10-27T00:00:00Z")], next_cursor: null };
+    return { items: [activityTurn("current")], next_cursor: ++refreshCount ? "older-1" : null };
   } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  const record = feed.target.querySelector(".activity-invocation");
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  const record = feed.target.querySelector(".activity-turn");
+  record.querySelector("details").open = true; await flush();
   const model = record.querySelector(".model-record");
-  model.open = true; model.querySelector("summary").focus(); feed.target.scrollTop = 37;
+  model.open = true; model.querySelector("summary").focus();
+  feed.target.scrollTop = 37;
   await click(feed.target.querySelector(".activity-controls button"));
   assert.equal(feed.target.querySelector(".activity-controls button").disabled, false);
   await click(feed.target.querySelector(".activity-controls button")); await flush();
-  assert.equal(feed.target.querySelectorAll(".activity-invocation").length, 2);
+  assert.equal(feed.target.querySelectorAll(".activity-turn").length, 2);
   await feed.controller.refresh(); await flush();
-  assert.equal(feed.target.querySelectorAll(".activity-invocation")[1], record);
+  assert.equal(feed.target.querySelectorAll(".activity-turn")[1], record);
   assert.equal(model.open, true);
   assert.equal(ui.document.activeElement, model.querySelector("summary"));
   assert.equal(record.getBoundingClientRect().top, -37);
@@ -437,48 +460,40 @@ test("older pagination traverses empty pages while preserving atomic call focus 
   assert.equal(record.scrolledIntoView, true);
 });
 
-test("prepending a partly visible placeholder keeps the original reading row when its height settles", async () => {
+test("native bundle loads are bounded and cancelled when leaving the feed", async () => {
   const ui = page();
-  ui.document.feedOffset = 81;
-  const items = Array.from({ length: 10 }, (_, index) => ({
-    ...journalMessage(`row-${index}`), created_at: new Date(Date.UTC(2026, 9, 28, 0, 0, index)).toISOString(),
-  }));
-  const older = { ...journalMessage("preceding"), created_at: "2026-10-27T00:00:00Z" };
-  const feed = activityPage(ui, { request(path) {
-    return new URL(path, "https://example.test").searchParams.has("cursor")
-      ? { items: [older], next_cursor: null } : { items, next_cursor: "older" };
-  } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  feed.target.scrollTop = 0; feed.target.dispatchEvent(new Event("scroll")); await flush();
-  const original = feed.target.querySelectorAll(".activity-item")[0];
-  const before = original.getBoundingClientRect().top;
-  await click(feed.target.querySelector(".activity-controls button"));
-  const preceding = feed.target.querySelectorAll(".activity-item")[0];
-  assert.equal(preceding.dataset.recordKey, "message:preceding");
-  preceding.dataset.fixtureHeight = "40";
-  ui.resize(preceding); await flush();
-  assert.equal(original.getBoundingClientRect().top, before);
+  let active = 0;
+  let peak = 0;
+  let aborted = 0;
+  const feed = activityPage(ui, {
+    items: Array.from({ length: 12 }, (_, index) => activityTurn(`turn-${index}`)),
+    fetchTurn(_ref, { signal }) {
+      ++active; peak = Math.max(peak, active);
+      return new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
+        --active; ++aborted; reject(new DOMException("aborted", "AbortError"));
+      }, { once: true }));
+    },
+  });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  assert.equal(peak, 0);
+  for (const fold of feed.target.querySelectorAll(".activity-disclosure")) fold.open = true;
+  await flush();
+  assert.equal(peak, 3);
+  feed.controller.cancel(); await flush();
+  assert.equal(aborted, 3);
+  assert.equal(active, 0);
+  assert.equal(feed.target.querySelectorAll(".delivery-record").length, 0);
 });
 
-test("on-demand native reads are bounded and cancelled when leaving the group", async () => {
+test("navigation contains only ordinary sessions and unassigned history stays inside channel info", async () => {
   const ui = page();
-  let active = 0, peak = 0, aborted = 0;
-  const feed = activityPage(ui, { fetchTurn(_ref, { signal }) {
-    ++active; peak = Math.max(peak, active);
-    return new Promise((_resolve, reject) => signal.addEventListener("abort", () => {
-      --active; ++aborted; reject(new DOMException("aborted", "AbortError"));
-    }, { once: true }));
-  } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" });
-  const pending = Array.from({ length: 12 }, (_, index) => feed.controller.bundle(`turn-${index}`));
-  await flush(); assert.equal(peak, 3);
-  feed.controller.cancel(); await Promise.allSettled(pending); await flush();
-  assert.equal(aborted, 3); assert.equal(active, 0);
-});
-
-test("session navigation is removed and unassigned history remains secondary channel info", async () => {
-  const ui = page();
-  assert.equal(ui.navigation.create, undefined);
+  const target = ui.document.getElementById("navigation-test");
+  ui.navigation.create({ ...ui.panel.hooks, label: String, personaName: () => "Persona", selectSession() {} }).render(target, {
+    scope: { scope_ref: "scope" }, newestFirst: true,
+    sessions: [{ session_ref: "chat", purpose: "chat", sequence: 1 }, { session_ref: "review", purpose: "companion_reflection", sequence: 2 }, { session_ref: "task", purpose: "chat", reminder_task_ref: "task", sequence: 3 }],
+  });
+  assert.equal(target.querySelectorAll("button").length, 1);
+  assert.equal(target.querySelectorAll("details").length, 0);
   const archiveTarget = ui.document.getElementById("archive-test");
   let pages = 0;
   const archive = ui.navigation.createReviewArchive({
@@ -486,7 +501,6 @@ test("session navigation is removed and unassigned history remains secondary cha
       ? { items: [{ review_ref: "assigned", activity_association: "assigned" }], next_cursor: "next" }
       : { items: [{ review_ref: "orphan", activity_association: "unassigned", native_turn: { turn_ref: "orphan-turn" } }], next_cursor: null }),
     loadReview: async () => ({ review_ref: "orphan", native_turn: { turn_ref: "orphan-turn" } }),
-    loadBundle: async (ref) => nativeBundle(ref, "companion_reflection"),
     renderReview: () => ui.panel.hooks.node("p", "", "orphan review"), renderNative: ui.panel.native,
   });
   archive.open(archiveTarget, "scope");
@@ -504,98 +518,68 @@ test("session navigation is removed and unassigned history remains secondary cha
   archive.cancel();
 });
 
-test("paired invocation revisions retain disclosure state, focus and stream position without fetching a turn", async () => {
+test("changed native bundle refresh preserves expanded requests, focus and scroll", async () => {
   const ui = page();
   let revision = 0;
-  const feed = activityPage(ui, { request() {
-    const item = activityInvocation("changing");
-    item.revision = ++revision; item.invocation.output_preview = `result revision ${revision}`;
-    return { items: [item], change_cursor: `change:${revision}`, next_cursor: null };
-  } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  const feed = activityPage(ui, {
+    request: async () => ({ items: [{ ...activityTurn("changing"), revision: ++revision }], change_cursor: `change:${revision}`, next_cursor: null }),
+    fetchTurn: async (ref) => {
+      const bundle = nativeBundle(ref);
+      bundle.inspection.outputs[0].content = `confirmed revision ${revision}`;
+      return bundle;
+    },
+  });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  feed.target.querySelector(".activity-turn details").open = true; await flush();
   const model = feed.target.querySelector(".model-record");
   model.open = true; model.querySelector("summary").focus(); feed.target.scrollTop = 63;
+  const request = model.querySelectorAll("details").find((item) => item.dataset.detailKey === "request-messages");
+  request.open = true;
+  request.querySelector(".invocation-content").scrollTop = 21;
   await feed.controller.refresh(); await flush();
   const refreshed = feed.target.querySelector(".model-record");
   assert.equal(refreshed.open, true);
   assert.equal(ui.document.activeElement, refreshed.querySelector("summary"));
   assert.equal(feed.target.scrollTop, 63);
-  assert.match(refreshed.textContent, /result revision 2/);
-  assert.equal(feed.nativeCalls.length, 0);
+  const refreshedRequest = refreshed.querySelectorAll("details").find((item) => item.dataset.detailKey === "request-messages");
+  assert.equal(refreshedRequest.open, true);
+  assert.equal(refreshedRequest.querySelector(".invocation-content").scrollTop, 21);
+  assert.match(feed.target.querySelector(".delivery-record").textContent, /confirmed revision 2/);
+});
+
+test("unrecorded reminder occurrence remains a collapsed safe state without fabricated messages", async () => {
+  const ui = page();
+  let nativeReads = 0;
+  const feed = activityPage(ui, {
+    items: [{ kind: "reminder_occurrence", key: "occurrence:task:1", scope_ref: "scope", session_ref: "ordinary", created_at: "2026-10-28T00:00:00Z", recording_status: "missing",
+      reminder: { task_ref: "task", goal: "remember", delivery: "channel", status: "active" }, occurrence: { sequence: 1, state: "pending" } }],
+    fetchTurn: async () => { ++nativeReads; return nativeBundle("never"); },
+  });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  const occurrence = feed.target.querySelector("details");
+  assert.equal(occurrence.open, false);
+  occurrence.open = true; occurrence.dispatchEvent(new Event("toggle")); await flush();
+  assert.match(occurrence.textContent, /\u672a\u7559\u5b58\u539f\u751f\u8f6e\u6b21\u8bb0\u5f55/);
+  assert.equal(feed.target.querySelectorAll(".delivery-record").length, 0);
+  assert.equal(nativeReads, 0);
 });
 
 test("durable change cursors traverse updates without latest-page gap heuristics", async () => {
   const ui = page();
   const feed = activityPage(ui, { request(path) {
     const after = new URL(path, "https://example.test").searchParams.get("after");
-    if (after === "c1") return { items: [activityInvocation("middle", "2026-10-28T12:00:00Z")], change_cursor: "c2", has_more_changes: true };
-    if (after === "c2") return { items: [activityInvocation("newest", "2026-10-29T00:00:00Z")], change_cursor: "c3", has_more_changes: false };
+    if (after === "c1") return { items: [activityTurn("middle", "2026-10-28T12:00:00Z")], change_cursor: "c2", has_more_changes: true };
+    if (after === "c2") return { items: [activityTurn("newest", "2026-10-29T00:00:00Z")], change_cursor: "c3", has_more_changes: false };
     if (after === "c3") return { items: [], change_cursor: "c3", has_more_changes: false };
-    return { items: [activityInvocation("original")], change_cursor: "c1", next_cursor: null };
+    return { items: [activityTurn("original")], change_cursor: "c1", next_cursor: null };
   } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   await feed.controller.refresh(); await flush();
-  const original = feed.target.querySelectorAll(".activity-invocation")[0];
+  const original = feed.target.querySelectorAll(".activity-turn")[0];
   await feed.controller.refresh(); await flush();
-  assert.equal(feed.target.querySelectorAll(".activity-invocation").length, 3);
-  assert.equal(feed.target.querySelectorAll(".activity-invocation")[0], original);
+  assert.equal(feed.target.querySelectorAll(".activity-turn").length, 3);
+  assert.equal(feed.target.querySelectorAll(".activity-turn")[0], original);
   assert.ok(feed.calls.some((path) => path.includes("after=c2")));
-  assert.equal(feed.nativeCalls.length, 0);
-});
-
-test("group selection opens sessionless chronology directly and inspection never replaces it", async () => {
-  const ui = page();
-  const calls = [];
-  ui.configureFetch(async (path) => {
-    calls.push(path);
-    if (path.includes("/bundle")) return { ok: true, json: async () => ({ success: true, ...nativeBundle("lookup") }) };
-    return { ok: true, json: async () => ({ success: true, items: [{ ...journalMessage("unassigned"), session_ref: null }, activityInvocation("lookup")], change_cursor: "group:1", next_cursor: null }) };
-  });
-  await ui.panel.selectGroup({ scope_ref: "scope", channel_name: "Group A" }); await flush();
-  const stream = ui.document.getElementById("io-view");
-  const message = stream.querySelector(".journal-message");
-  assert.ok(message); assert.equal(ui.panel.group().session, null);
-  assert.deepEqual(calls, ["/api/llm-chat/sessions/scopes/scope/activity?limit=40"]);
-  assert.equal(ui.document.getElementById("turn-header").textContent, "Group A");
-  const call = stream.querySelector(".model-record"); call.open = true; await flush();
-  const inspect = call.querySelector(".invocation-actions button");
-  await click(inspect);
-  assert.equal(ui.document.getElementById("inspection-dialog").open, true);
-  assert.equal(stream.querySelector(".journal-message"), message);
-  assert.equal(stream.querySelector(".model-record"), call);
-  assert.equal(ui.document.getElementById("io-view").hidden, undefined);
-  assert.equal(calls.filter((path) => path.includes("/bundle")).length, 1);
-  assert.ok(calls.every((path) => !path.includes("/sessions?")));
-});
-
-test("group switching aborts stale reads without borrowing the previous session", async () => {
-  const ui = page();
-  let resolveOld;
-  const feed = activityPage(ui, { request(path) {
-    if (path.includes("/old/")) return new Promise((resolve) => { resolveOld = resolve; });
-    return { items: [{ ...journalMessage("new"), scope_ref: "new", session_ref: null }], change_cursor: "new:1" };
-  } });
-  const old = feed.controller.open(feed.target, { scope_ref: "old" }); await flush();
-  await feed.controller.open(feed.target, { scope_ref: "new" }); await flush();
-  resolveOld({ items: [journalMessage("old")] }); await old; await flush();
-  assert.match(feed.target.textContent, /ordinary new/);
-  assert.doesNotMatch(feed.target.textContent, /ordinary old/);
-});
-
-test("native per-call payload buttons preserve event and field ownership without a bundle read", async () => {
-  const ui = page(); const requests = [];
-  ui.panel.configureRequest(async (path) => {
-    requests.push(path);
-    return { item: { format: "text", data: "exact result", offset: 0, next_offset: null, total_chars: 12, digest: "source", revision: 1 } };
-  });
-  const item = activityInvocation("native", undefined, "tool");
-  item.invocation.result_path = "audit_result.data";
-  const feed = activityPage(ui, { items: [item] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  const row = feed.target.querySelector(".tool-record"); row.open = true; await flush();
-  await click(row.querySelector(".call-panel button"));
-  assert.match(requests[0], /^\/scopes\/scope\/events\/native-response\/payload\?/);
-  assert.equal(new URL(requests[0], "https://example.test").searchParams.get("path"), "audit_result.data");
   assert.equal(feed.nativeCalls.length, 0);
 });
 
@@ -784,18 +768,19 @@ test("conversation suppresses only successful send calls matched to displayed co
   assert.equal(ui.panel.calls(bundle).filter((item) => item.classList.contains("tool-record")).length, 4);
 });
 
-test("activity sorts exact UTC instants across internal sessions and timestamps each call once", async () => {
+test("activity sorts numeric UTC instants and displays a review timestamp once", async () => {
   const ui = page();
-  const time = "2026-10-29T04:02:40+00:00";
+  const reviewAt = "2026-10-29T04:02:40+00:00";
   const feed = activityPage(ui, { items: [
-    activityInvocation("latest", time),
-    { ...journalMessage("fractional"), session_ref: null, created_at: "2026-10-29T04:02:39.400000+00:00" },
-    activityInvocation("earliest", "2026-10-29T04:02:39+00:00"),
+    { kind: "reminder", key: "reminder:a", session_ref: "ordinary", created_at: "2026-10-29T04:02:39.400000+00:00", reminder: { goal: "Later than its source" } },
+    activityTurn("z-source", "2026-10-29T04:02:39+00:00"),
+    { kind: "review", key: "review:r", scope_ref: "scope", session_ref: "ordinary", created_at: reviewAt, review: { review_ref: "r", started_at: reviewAt, status: "completed" } },
   ] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  assert.deepEqual(feed.target.querySelectorAll(".activity-item").map((item) => item.dataset.recordKey), ["invocation:earliest", "message:fractional", "invocation:latest"]);
-  const heading = feed.target.querySelectorAll(".activity-invocation summary").at(-1);
-  assert.equal(heading.textContent.split(ui.panel.formatDate(time)).length - 1, 1);
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  assert.deepEqual(feed.target.querySelectorAll(".activity-item").map((item) => item.dataset.recordKey), ["turn:z-source", "reminder:a", "review:r"]);
+  const heading = feed.target.querySelector(".activity-review summary");
+  const timestamp = ui.panel.formatDate(reviewAt);
+  assert.equal(heading.textContent.split(timestamp).length - 1, 1);
 });
 
 test("confirmed output uses recorded speaker and keeps source-owned reply images inside its bubble", () => {
@@ -854,7 +839,7 @@ function journalMessage(ref, score = null, extra = {}) {
 test("ordinary low-score messages remain visible and null scores never become zero", async () => {
   const ui = page();
   const feed = activityPage(ui, { items: [journalMessage("zero", 0), journalMessage("missing", null)] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   const cards = feed.target.querySelectorAll(".message-score");
   assert.equal(cards.length, 2);
   const zero = cards.find((item) => item.dataset.decisionRef === "batch:zero");
@@ -873,7 +858,7 @@ test("full saved messages load only on expansion and unchanged revisions retain 
     if (path.includes("/messages/long")) return { item: { ...preview.message, content: "Full saved original text", content_truncated: false } };
     return { items: [preview], change_cursor: "m:1", next_cursor: null };
   } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   assert.equal(feed.calls.length, 1);
   feed.target.querySelector(".journal-full-message").open = true; await flush();
   const full = feed.target.querySelector(".journal-full-message");
@@ -882,20 +867,6 @@ test("full saved messages load only on expansion and unchanged revisions retain 
   await feed.controller.refresh(); await flush();
   assert.equal(feed.target.querySelector(".journal-full-message"), full);
   assert.equal(feed.calls.filter((path) => path.includes("/messages/long")).length, 1);
-});
-
-test("complete short legacy text retains on-demand source details without a truncation requirement", async () => {
-  const ui = page();
-  const preview = journalMessage("legacy-short", null, { detail_available: true, content_truncated: false });
-  const feed = activityPage(ui, { request(path) {
-    if (path.includes("/messages/legacy-short")) return { item: { ...preview.message, content: "Full source and its preserved references" } };
-    return { items: [preview], change_cursor: "m:1", next_cursor: null };
-  } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  assert.equal(feed.calls.length, 1);
-  feed.target.querySelector(".journal-full-message").open = true; await flush();
-  assert.match(feed.target.querySelector(".journal-full-message").textContent, /Full source and its preserved references/);
-  assert.equal(feed.calls.filter((path) => path.includes("/messages/legacy-short")).length, 1);
 });
 
 test("collapsed model, request and tool cards do not construct invocation bodies", () => {
@@ -927,12 +898,16 @@ test("journal-backed turns do not duplicate native input or confirmed deliveries
   assert.equal(flow.querySelectorAll(".tool-record").length, 1);
 });
 
-test("atomic calls do not create question or reminder wrappers in the group stream", async () => {
+test("question activity is read-only and preserves genuine answers and expiry", async () => {
   const ui = page();
-  const feed = activityPage(ui, { items: [activityInvocation("ask_question", undefined, "tool"), activityInvocation("send_msg", undefined, "tool")] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  assert.equal(feed.target.querySelectorAll(".activity-invocation").length, 2);
-  assert.equal(feed.target.querySelectorAll(".activity-question, .activity-turn, .activity-reminder").length, 0);
+  const feed = activityPage(ui, { items: [{ kind: "question", key: "question:q", revision: 2, created_at: "2026-10-28T00:00:00Z",
+    question: { question_ref: "q", status: "answered", text: "Which original image?", options: ["first", "second"], answer_preview: "the second image", expires_at: "2026-10-29T00:00:00Z" } }] });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  const question = feed.target.querySelector(".activity-question");
+  question.querySelector("details").open = true;
+  assert.match(question.textContent, /the second image/);
+  assert.equal(question.querySelectorAll("input, textarea, select, button").length, 0);
+  assert.equal(question.querySelectorAll("li").length, 2);
   assert.equal(feed.nativeCalls.length, 0);
 });
 
@@ -946,7 +921,7 @@ test("older pages keep summary and mounted-body bounds instead of accumulating h
     });
     return { items, change_cursor: "bounded:1", next_cursor: pageNumber < 7 ? String(pageNumber + 1) : null };
   } });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   for (let pageNumber = 0; pageNumber < 7; ++pageNumber) await click(feed.target.querySelector(".activity-controls button"));
   const rows = feed.target.querySelectorAll(".activity-item");
   assert.ok(rows.length <= 240);
@@ -958,7 +933,7 @@ test("older pages keep summary and mounted-body bounds instead of accumulating h
 test("detail LRU reclaims closed bundles while selected evidence remains pinned", async () => {
   const ui = page();
   const feed = activityPage(ui);
-  await feed.controller.open(feed.target, { scope_ref: "scope" });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" });
   feed.controller.select("selected");
   await feed.controller.bundle("selected");
   for (let index = 0; index < 24; ++index) await feed.controller.bundle(`cached-${index}`);
@@ -1002,15 +977,19 @@ test("payload digest changes reject mixed-version chunks without losing loaded c
   assert.equal(ui.panel.payload.get().chunks[0], "safe");
 });
 
+function pngBlob() {
+  return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])], { type: "image/png" });
+}
+
 test("visible journal images load exact revisions without an explicit click and reuse bytes for preview", async () => {
   const ui = page();
   const downloads = [];
   ui.panel.configureRequest(async (path, options) => {
     assert.equal(options.responseType, "blob"); downloads.push(path);
-    return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])], { type: "image/png" });
+    return pngBlob();
   });
   const feed = activityPage(ui, { items: [journalMessage("private-image", null, { source_revision: 3, images: [{ index: 0, loadable: true }] })] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   assert.deepEqual(downloads, []);
   const image = feed.target.querySelector(".journal-images button");
   ui.visibility(image, true); await flush();
@@ -1018,37 +997,6 @@ test("visible journal images load exact revisions without an explicit click and 
   await click(image);
   assert.equal(downloads.length, 1);
   assert.equal(ui.document.getElementById("image-dialog").open, true);
-});
-
-test("revoked journal images never create a download or borrow a native audit attachment", async () => {
-  const ui = page();
-  const downloads = [];
-  ui.panel.configureRequest(async (path) => { downloads.push(path); throw new Error("Unexpected image read"); });
-  const feed = activityPage(ui, { items: [journalMessage("revoked-image", null, { source_revision: 4, images: [{ index: 0, loadable: false }] })] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  assert.equal(feed.target.querySelector(".journal-images button"), null);
-  assert.deepEqual(downloads, []);
-});
-
-test("indexed native audit images keep their event attachment rather than becoming unavailable journal images", async () => {
-  const ui = page();
-  const downloads = [];
-  const attachment = `input_${"a".repeat(32)}`;
-  ui.panel.configureRequest(async (path, options) => {
-    assert.equal(options.responseType, "blob"); downloads.push(path);
-    return new Blob([new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0])], { type: "image/png" });
-  });
-  const record = journalMessage("legacy-indexed", null, {
-    event_ref: "native-input",
-    images: [{ event_ref: "native-input", index: 1, source: "direct", mime: "image/png", name: "Original image",
-      url: `https://manage.example/api/llm-chat/sessions/events/native-input/attachments/${attachment}` }],
-  });
-  const feed = activityPage(ui, { items: [record] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
-  const image = feed.target.querySelector(".images button");
-  assert.ok(image);
-  await click(image);
-  assert.deepEqual(downloads, [`/events/native-input/attachments/${attachment}`]);
 });
 
 test("covered inputs do not hide unavailable outgoing bodies or labelled legacy output", () => {
@@ -1104,7 +1052,7 @@ test("ID-only outgoing receipts never borrow native request text as per-receipt 
     direction: "outgoing", speaker: { name: "Bot", role: "assistant" }, content_available: false,
     content: "Never copy a delivery request into this receipt", decisions: [],
   })] });
-  await feed.controller.open(feed.target, { scope_ref: "scope" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   const message = feed.target.querySelector(".journal-message");
   assert.ok(message.classList.contains("message-right"));
   assert.doesNotMatch(message.textContent, /Never copy a delivery request/);
@@ -1125,4 +1073,309 @@ test("message coverage revisions refresh selected inspection even when native bu
   assert.equal(ui.panel.inspectionRevision(), 101);
   ui.panel.inspect(bundle);
   assert.equal(renders, 2);
+});
+
+test("session navigation keeps keyed rows, ordering, focus and the current selection", async () => {
+  const ui = page();
+  const target = ui.document.getElementById("navigation-test");
+  const selected = [];
+  const tree = ui.navigation.create({ ...ui.panel.hooks, label: String, personaName: (value) => value?.name || "Persona", selectSession: (item) => selected.push(item) });
+  const older = { session_ref: "older", purpose: "chat", sequence: 1, status: "closed", turn_count: 2 };
+  const newer = { session_ref: "newer", purpose: "chat", sequence: 2, status: "active", turn_count: 3 };
+  const data = { scope: { scope_ref: "scope" }, sessions: [older, newer], session: newer, newestFirst: true };
+  tree.render(target, data);
+  const newerRow = target.querySelector("button");
+  newerRow.focus(); target.scrollTop = 73;
+  const revised = { ...newer, turn_count: 4 };
+  tree.render(target, { ...data, sessions: [older, revised], newestFirst: false });
+  assert.deepEqual(target.querySelectorAll("button").map((item) => item.dataset.recordKey), ["older", "newer"]);
+  assert.equal(target.querySelectorAll("button")[1], newerRow);
+  assert.equal(newerRow.getAttribute("aria-current"), "true");
+  assert.equal(ui.document.activeElement, newerRow);
+  assert.equal(target.scrollTop, 73);
+  await click(newerRow);
+  assert.equal(selected[0], revised);
+});
+
+test("session workspace reads session activity and expands native calls without replacing the conversation", async () => {
+  const ui = page();
+  ui.panel.showWorkspace();
+  const calls = [];
+  const session = { session_ref: "ordinary", scope_ref: "scope", sequence: 4, purpose: "chat", status: "active" };
+  ui.configureFetch(async (url, options) => {
+    url = new URL(url, "https://example.test");
+    calls.push(url.pathname + url.search);
+    assert.equal(options.credentials, "same-origin");
+    assert.equal(options.cache, "no-store");
+    let data;
+    if (url.pathname.endsWith("/scopes")) data = { items: [{ scope_ref: "scope", channel_name: "Channel" }] };
+    else if (url.pathname.endsWith("/scopes/scope/sessions")) data = { items: [session] };
+    else if (url.pathname.endsWith("/sessions/ordinary")) data = { item: session };
+    else if (url.pathname.endsWith("/sessions/ordinary/turns")) {
+      assert.equal(url.searchParams.get("view"), "activity");
+      data = { items: [journalMessage("received"), activityTurn("native")], change_cursor: "native:1" };
+    } else if (url.pathname.endsWith("/turns/native/bundle")) data = nativeBundle("native");
+    else if (url.pathname.endsWith("/events/native-result/payload")) data = { item: { format: "text", data: "Full native tool result", offset: 0, next_offset: null, total_chars: 23, digest: "native", revision: 1 } };
+    else assert.fail(`Unexpected endpoint ${url.pathname}`);
+    return { ok: true, json: async () => data };
+  });
+  await ui.panel.loadScopes(); await flush();
+  assert.equal(ui.panel.selection().session.session_ref, "ordinary");
+  assert.equal(ui.document.getElementById("turn-list").querySelectorAll("button").length, 1);
+  const conversation = ui.document.getElementById("io-view");
+  const message = conversation.querySelector(".journal-message");
+  assert.equal(calls.some((path) => path.includes("/bundle")), false);
+  const turn = conversation.querySelector(".activity-turn details");
+  turn.open = true; await flush();
+  assert.equal(conversation.querySelectorAll(".model-record").length, 1);
+  assert.equal(conversation.querySelectorAll(".tool-record").length, 1);
+  const model = turn.querySelector(".model-record"); model.open = true;
+  assert.equal(model.querySelectorAll(".invocation-content").length, 1);
+  const request = model.querySelectorAll("details").find((item) => item.dataset.detailKey === "request-messages");
+  request.open = true;
+  assert.equal(request.querySelectorAll(".invocation-content").length, 1);
+  const tool = turn.querySelector(".tool-record"); tool.open = true;
+  await click(tool.querySelectorAll("button").find((item) => item.dataset.focusKey?.startsWith("native-result|")));
+  assert.match(ui.document.getElementById("payload-reader").textContent, /Full native tool result/);
+  assert.ok(calls.some((path) => path.startsWith("/api/llm-chat/sessions/events/native-result/payload?")));
+  const inspect = turn.querySelectorAll("button").find((item) => item.dataset.focusKey === "turn:native:inspect");
+  await click(inspect);
+  assert.equal(ui.panel.selection().turn.turn_ref, "native");
+  assert.equal(conversation.querySelector(".journal-message"), message);
+  assert.equal(ui.document.getElementById("sessions-workspace").dataset.view, "detail");
+  assert.equal(calls.some((path) => /\/scopes\/[^/]+\/(?:activity|turns\/|events\/)/.test(path)), false);
+});
+
+test("switching sessions aborts stale reads without borrowing the receive-session identity", async () => {
+  const ui = page();
+  let resolveOld, oldSignal;
+  const feed = activityPage(ui, { request(path, { signal }) {
+    if (path.includes("/sessions/old/")) { oldSignal = signal; return new Promise((resolve) => { resolveOld = resolve; }); }
+    if (path.includes("/messages/linked")) return { item: { ...journalMessage("linked").message, content: "Full linked message", content_truncated: false } };
+    return { items: [{ ...journalMessage("linked", null, { content_truncated: true }), session_ref: "receive-session" }], change_cursor: "new:1" };
+  } });
+  const old = feed.controller.open(feed.target, { session_ref: "old" }); await flush();
+  await feed.controller.open(feed.target, { session_ref: "selected" }); await flush();
+  assert.equal(oldSignal.aborted, true);
+  resolveOld({ items: [journalMessage("stale")] }); await old; await flush();
+  assert.doesNotMatch(feed.target.textContent, /ordinary stale/);
+  feed.target.querySelector(".journal-full-message").open = true; await flush();
+  assert.ok(feed.calls.includes("/sessions/selected/messages/linked"));
+  assert.equal(feed.calls.some((path) => path.includes("/sessions/receive-session/")), false);
+  assert.match(feed.target.textContent, /Full linked message/);
+});
+
+test("native read errors remain visible and only an explicit retry reads the turn again", async () => {
+  const ui = page();
+  let reads = 0;
+  const feed = activityPage(ui, { items: [activityTurn("failed")], fetchTurn(ref) {
+    if (++reads === 1) throw new Error("Authentication required");
+    return nativeBundle(ref);
+  } });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  const fold = feed.target.querySelector(".activity-turn details"); fold.open = true; await flush();
+  const error = fold.querySelector(".error");
+  assert.equal(error.textContent, "Authentication required");
+  assert.equal(reads, 1);
+  assert.equal(fold.querySelectorAll(".delivery-record").length, 0);
+  await click(error.nextElementSibling);
+  assert.equal(reads, 2);
+  assert.equal(fold.querySelectorAll(".error").length, 0);
+  assert.match(fold.querySelector(".delivery-record").textContent, /confirmed failed/);
+});
+
+test("late authentication failures do not restore the previous scope selection", async () => {
+  const ui = page(); ui.panel.showWorkspace();
+  let scope = "first";
+  ui.configureFetch(async (url) => {
+    url = new URL(url, "https://example.test");
+    let data;
+    if (url.pathname.endsWith("/scopes")) data = { items: [{ scope_ref: scope }] };
+    else if (url.pathname.endsWith("/scopes/first/sessions")) data = { items: [{ session_ref: "first-session", scope_ref: "first", purpose: "chat", status: "active" }] };
+    else if (url.pathname.endsWith("/sessions/first-session")) data = { item: { session_ref: "first-session" } };
+    else if (url.pathname.endsWith("/sessions/first-session/turns")) data = { items: [activityTurn("first-turn")] };
+    else return { ok: false, status: 401, json: async () => ({ message: "Authentication required" }) };
+    return { ok: true, json: async () => data };
+  });
+  await ui.panel.loadScopes(); await flush();
+  scope = "second";
+  await assert.rejects(ui.panel.loadScopes(), /Authentication required/);
+  assert.equal(ui.panel.selection().scope.scope_ref, "second");
+  assert.equal(ui.panel.selection().session, null);
+  assert.equal(ui.panel.selection().turn, null);
+  assert.equal(ui.panel.selection().detail, null);
+  assert.equal(ui.document.getElementById("io-view").querySelectorAll(".activity-turn").length, 0);
+});
+
+test("short legacy messages keep on-demand source details without requiring truncation", async () => {
+  const ui = page();
+  const preview = journalMessage("legacy-short", null, { detail_available: true });
+  const feed = activityPage(ui, { request(path) {
+    if (path.includes("/messages/legacy-short")) return { item: { ...preview.message, content: "Saved original source" } };
+    return { items: [preview], change_cursor: "legacy:1" };
+  } });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  assert.equal(feed.calls.length, 1);
+  feed.target.querySelector(".journal-full-message").open = true; await flush();
+  assert.ok(feed.calls.includes("/sessions/ordinary/messages/legacy-short"));
+  assert.match(feed.target.querySelector(".journal-full-message").textContent, /Saved original source/);
+});
+
+test("revoked or unversioned journal images never borrow native audit attachments", async () => {
+  const ui = page(); const downloads = [];
+  ui.panel.configureRequest(async (path) => { downloads.push(path); throw new Error("Unexpected image read"); });
+  const feed = activityPage(ui, { items: [
+    journalMessage("revoked", null, { source_revision: 4, images: [{ index: 0, loadable: false, url: `/api/llm-chat/sessions/events/input/attachments/input_${"a".repeat(32)}` }] }),
+    journalMessage("unversioned", null, { images: [{ index: 0, loadable: true }] }),
+  ] });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  assert.equal(feed.target.querySelectorAll(".journal-images button").length, 0);
+  assert.deepEqual(downloads, []);
+});
+
+test("indexed native images retain their own event attachment path", async () => {
+  const ui = page(); const downloads = [];
+  const attachment = `input_${"a".repeat(32)}`;
+  ui.panel.configureRequest(async (path, options) => { assert.equal(options.responseType, "blob"); downloads.push(path); return pngBlob(); });
+  const feed = activityPage(ui, { items: [journalMessage("legacy-indexed", null, {
+    event_ref: "native-input", images: [{ event_ref: "native-input", index: 1, mime: "image/png", name: "Original image",
+      url: `https://manage.example/api/llm-chat/sessions/events/native-input/attachments/${attachment}` }],
+  })] });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  await click(feed.target.querySelector(".images button"));
+  assert.deepEqual(downloads, [`/events/native-input/attachments/${attachment}`]);
+});
+
+test("closing an image preview revokes its bytes and leaves no automatic replacement request", async () => {
+  const ui = page(); const downloads = [];
+  ui.panel.configureRequest(async (path) => { downloads.push(path); return pngBlob(); });
+  const feed = activityPage(ui, { items: [journalMessage("close", null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  const thumb = feed.target.querySelector(".journal-images button");
+  ui.visibility(thumb, true); await flush();
+  const source = thumb.querySelector("img").src;
+  assert.ok(ui.objectURLs.has(source));
+  await click(thumb);
+  ui.document.getElementById("image-dialog").close(); ui.mutations(); await flush();
+  assert.equal(ui.objectURLs.size, 0);
+  assert.ok(ui.revokedURLs.includes(source));
+  assert.equal(thumb.querySelector("img").src, "");
+  assert.equal(ui.document.getElementById("image-preview").src, "");
+  assert.equal(downloads.length, 1);
+  await click(thumb);
+  assert.equal(downloads.length, 2);
+  assert.equal(ui.document.getElementById("image-dialog").open, true);
+});
+
+test("message revisions discard the old preview and never reuse its Blob for the new revision", async () => {
+  const ui = page(); const downloads = [];
+  let revision = 1;
+  ui.panel.configureRequest(async (path) => { downloads.push(path); return pngBlob(); });
+  const feed = activityPage(ui, { request() {
+    return { items: [{ ...journalMessage("changing-image", null, { source_revision: revision, images: [{ index: 0, loadable: revision < 3 }] }), revision }], change_cursor: `image:${revision}` };
+  } });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  const first = feed.target.querySelector(".journal-images button");
+  ui.visibility(first, true); await flush(); await click(first);
+  const firstURL = first.querySelector("img").src;
+  revision = 2; await feed.controller.refresh(); ui.mutations(); await flush();
+  assert.equal(ui.document.getElementById("image-dialog").open, false);
+  assert.ok(ui.revokedURLs.includes(firstURL));
+  const second = feed.target.querySelector(".journal-images button");
+  assert.notEqual(second, first);
+  ui.visibility(second, true); await flush();
+  assert.deepEqual(downloads, ["/scopes/scope/messages/changing-image/images/0?revision=1", "/scopes/scope/messages/changing-image/images/0?revision=2"]);
+  assert.notEqual(second.querySelector("img").src, firstURL);
+  revision = 3; await feed.controller.refresh(); ui.mutations(); await flush();
+  assert.equal(feed.target.querySelector(".journal-images button"), null);
+  assert.equal(ui.objectURLs.size, 0);
+});
+
+test("offscreen and detached thumbnails abort reads and discard late image bytes", async () => {
+  for (const detach of [false, true]) {
+    const ui = page(); let resolveImage, imageSignal;
+    ui.panel.configureRequest((_path, { signal }) => { imageSignal = signal; return new Promise((resolve) => { resolveImage = resolve; }); });
+    const feed = activityPage(ui, { items: [journalMessage("pending", null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+    await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+    const thumb = feed.target.querySelector(".journal-images button");
+    ui.visibility(thumb, true); await flush();
+    if (detach) { thumb.remove(); ui.mutations(); }
+    else ui.visibility(thumb, false);
+    assert.equal(imageSignal.aborted, true);
+    resolveImage(pngBlob()); await flush();
+    assert.equal(ui.objectURLs.size, 0);
+    assert.equal(thumb.querySelector("img").src, "");
+    assert.equal(ui.document.getElementById("image-dialog").open, false);
+  }
+});
+
+test("image reads stay bounded and hiding the page cancels both active and queued work", async () => {
+  const ui = page(); const pending = [];
+  ui.panel.configureRequest((_path, { signal }) => new Promise((resolve) => { pending.push({ signal, resolve }); }));
+  const feed = activityPage(ui, { items: [journalMessage("many", null, { source_revision: 2, images: Array.from({ length: 8 }, (_, index) => ({ index, loadable: true })) })] });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  for (const thumb of feed.target.querySelectorAll(".journal-images button")) ui.visibility(thumb, true);
+  await flush();
+  assert.equal(pending.length, 4);
+  ui.document.hidden = true; ui.document.dispatchEvent(new Event("visibilitychange"));
+  assert.ok(pending.every((item) => item.signal.aborted));
+  for (const item of pending) item.resolve(pngBlob());
+  await flush();
+  assert.equal(pending.length, 4);
+  assert.equal(ui.objectURLs.size, 0);
+});
+
+test("refreshing or leaving a session releases displayed image URLs", async () => {
+  for (const action of ["refresh", "switch"]) {
+    const ui = page();
+    ui.panel.showWorkspace();
+    ui.panel.configureRequest(async (_path, options = {}) => options.responseType === "blob" ? pngBlob() : { items: [] });
+    const feed = activityPage(ui, { items: [journalMessage(action, null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+    await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+    const thumb = feed.target.querySelector(".journal-images button"); ui.visibility(thumb, true); await flush();
+    const source = thumb.querySelector("img").src;
+    assert.ok(ui.objectURLs.has(source));
+    if (action === "refresh") await click(ui.document.getElementById("refresh-button"));
+    else await ui.panel.selectSession(null);
+    assert.equal(ui.objectURLs.size, 0);
+    assert.ok(ui.revokedURLs.includes(source));
+    assert.equal(thumb.querySelector("img").src, "");
+  }
+});
+
+test("prepending a partly visible placeholder keeps the reading row when its height settles", async () => {
+  const ui = page(); ui.document.feedOffset = 81;
+  const items = Array.from({ length: 10 }, (_, index) => ({ ...journalMessage(`anchor-${index}`), created_at: new Date(Date.UTC(2026, 9, 28, 0, 0, index)).toISOString() }));
+  const older = { ...journalMessage("anchor-older"), created_at: "2026-10-27T00:00:00Z" };
+  const feed = activityPage(ui, { request(path) {
+    return new URL(path, "https://example.test").searchParams.has("cursor")
+      ? { items: [older], next_cursor: null }
+      : { items, next_cursor: "older", change_cursor: "anchor:1" };
+  } });
+  await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+  feed.target.scrollTop = 81; feed.target.dispatchEvent(new Event("scroll")); await flush();
+  const anchor = feed.target.querySelectorAll(".activity-item")[0];
+  const offset = anchor.getBoundingClientRect().top;
+  await click(feed.target.querySelector(".activity-controls button"));
+  const added = feed.target.querySelectorAll(".activity-item")[0]; added.dataset.fixtureHeight = "70";
+  ui.resize(added); await flush();
+  assert.equal(anchor.getBoundingClientRect().top, offset);
+});
+
+test("image authentication errors and invalid responses never create a usable preview", async () => {
+  for (const response of ["denied", "invalid"]) {
+    const ui = page();
+    ui.panel.configureRequest(async () => {
+      if (response === "denied") throw new Error("Authentication required");
+      return new Blob(["not an image"], { type: "image/png" });
+    });
+    const feed = activityPage(ui, { items: [journalMessage(response, null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+    await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
+    const thumb = feed.target.querySelector(".journal-images button");
+    ui.visibility(thumb, true); await flush();
+    assert.equal(thumb.disabled, true);
+    assert.equal(thumb.querySelector("img").src, "");
+    assert.equal(ui.objectURLs.size, 0);
+    assert.equal(ui.document.getElementById("image-dialog").open, false);
+  }
 });

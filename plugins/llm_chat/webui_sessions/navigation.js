@@ -1,6 +1,46 @@
 "use strict";
 
-(function defineSessionNavigation(global) {
+(function defineSessionTree(global) {
+  function create(hooks) {
+    const { node, button, date, label, personaName, selectSession } = hooks;
+    const entries = new Map();
+    function render(target, data) {
+      const focused = target.contains(document.activeElement) ? document.activeElement.dataset.focusKey : null;
+      const scroll = target.scrollTop;
+      if (!data.scope) { entries.clear(); target.replaceChildren(node("p", "empty", "请选择频道")); return; }
+      const sessions = data.sessions.filter((session) => (session.purpose || "chat") === "chat" && !session.reminder_task_ref)
+        .sort((a, b) => data.newestFirst ? b.sequence - a.sequence : a.sequence - b.sequence);
+      const wanted = new Set(sessions.map((session) => session.session_ref));
+      for (const [ref, row] of entries) if (!wanted.has(ref)) { row.root.remove(); entries.delete(ref); }
+      for (const placeholder of target.querySelectorAll(".empty")) placeholder.remove();
+      let previous = null;
+      for (const session of sessions) {
+        let row = entries.get(session.session_ref);
+        if (!row) {
+          row = { item: session };
+          row.root = button("", () => selectSession(row.item), "list-item session-entry");
+          row.root.dataset.focusKey = `session:${session.session_ref}`; row.root.dataset.recordKey = session.session_ref;
+          const heading = node("div", "item-heading");
+          row.title = node("strong"); row.status = node("span", "badge"); heading.append(row.title, row.status);
+          row.time = node("p", "muted"); row.count = node("span", "muted");
+          row.root.append(heading, row.time, row.count); entries.set(session.session_ref, row);
+        }
+        row.item = session;
+        const selected = session.session_ref === data.session?.session_ref;
+        row.root.classList.toggle("is-active", selected); row.root.setAttribute("aria-current", String(selected));
+        const update = (target, value) => { if (target.textContent !== value) target.textContent = value; };
+        update(row.title, `#${session.sequence} · ${personaName(session.persona)}`);
+        update(row.status, label(session.status)); update(row.time, date(session.created_at)); update(row.count, `${session.turn_count ?? "?"} 轮对话`);
+        const expected = previous ? previous.nextElementSibling : target.firstElementChild;
+        if (row.root !== expected) target.insertBefore(row.root, expected);
+        previous = row.root;
+      }
+      if (!sessions.length) target.append(node("p", "empty", "\u6682\u65e0\u666e\u901a\u4f1a\u8bdd"));
+      if (focused) [...target.querySelectorAll("[data-focus-key]")].find((item) => item.dataset.focusKey === focused)?.focus({ preventScroll: true });
+      target.scrollTop = scroll;
+    }
+    return Object.freeze({ render });
+  }
   function createReviewArchive(hooks) {
     const { node, button, disclosure, badge, date, request, loadReview, renderReview, showError } = hooks;
     let scopeRef = "";
@@ -121,5 +161,5 @@
     }
     return Object.freeze({ open, cancel });
   }
-  global.SessionNavigation = Object.freeze({ createReviewArchive });
+  global.SessionTree = Object.freeze({ create, createReviewArchive });
 })(window);

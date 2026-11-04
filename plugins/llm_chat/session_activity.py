@@ -1,180 +1,535 @@
-"""Atomic scope activity across internal context-session boundaries."""
+"""Bounded, read-only union of an ordinary conversation's validated activity."""
 
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 import base64
 from typing import Any
 import binascii
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import String, or_, and_, cast, func, select, literal, union_all, literal_column
+from sqlalchemy.orm import defer
 
-from .models import AgentTurn, AgentEvent, ContextSession
-from .activity_changes import ActivityScope, activity_changes
+from .models import AgentTurn, ChatScope, AgentEvent, ReminderTask, ContextSession, ReminderOccurrence
+from .questions import store as question_store
+from .activity_changes import activity_changes, activity_revisions
+from .companion.models import CompanionReview, CompanionContact
 from .conversation_journal import store as journal_store
-from .session_activity_queries import candidates
+from .reminder_admin_queries import _project, _source_rows
+from .reminder_admin_inspection import _occurrence_projection
 from .companion_admin_projection import CompanionAdminError, utc
-from .conversation_journal.models import JournalMessage
-from .session_activity_projection import project_legacy, project_invocations
+from .session_activity_companion import CompanionActivity
 
 _SCAN_LIMIT = 100
+_SNAPSHOT_MODELS = (AgentTurn, AgentEvent, ReminderTask, ReminderOccurrence, CompanionReview, CompanionContact)
 
 
-def _cursor(source: ActivityScope, maxima: tuple[int, int], position: tuple[datetime, str], changes: str) -> str:
-    value = {
-        "v": 3,
-        "scope": source.scope_ref,
+def _row_id(model: Any) -> Any:
+    if model in (CompanionReview, CompanionContact):
+        return literal_column(f"{model.__tablename__}.rowid")
+    return model.id
+
+
+def _cursor(source: ContextSession, maxima: list[int], position: tuple[datetime, str], change_cursor: str) -> str:
+    payload = {
+        "v": 2,
+        "session": source.session_ref,
+        "scope": source.scope_id,
         "max": maxima,
         "at": utc(position[0]),
         "key": position[1],
-        "changes": changes,
+        "changes": change_cursor,
     }
-    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")
+    return base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode()).decode().rstrip("=")
 
 
-def _decode(cursor: str, source: ActivityScope) -> tuple[tuple[int, int], tuple[datetime, str], str]:
+def _decode(cursor: str, source: ContextSession) -> tuple[list[int], tuple[datetime, str], str]:
     try:
         if not isinstance(cursor, str) or not 0 < len(cursor) <= 1500:
             raise ValueError
         value = json.loads(
             base64.b64decode(cursor.encode("ascii") + b"=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
         )
-        if not isinstance(value, dict) or (value.get("v"), value.get("scope")) != (3, source.scope_ref):
-            raise ValueError
-        maxima, key, changes = value["max"], value["key"], value["changes"]
-        if (
-            not isinstance(maxima, list)
-            or len(maxima) != 2
-            or any(type(item) is not int or not 0 <= item <= 2**63 - 1 for item in maxima)
-            or not isinstance(key, str)
-            or not 1 <= len(key) <= 500
-            or not isinstance(changes, str)
+        if not isinstance(value, dict) or (value.get("v"), value.get("session"), value.get("scope")) != (
+            2,
+            source.session_ref,
+            source.scope_id,
         ):
             raise ValueError
-        moment = datetime.fromisoformat(value["at"])
+        maxima, at, key = value["max"], value["at"], value["key"]
+        if (
+            not isinstance(maxima, list)
+            or len(maxima) != len(_SNAPSHOT_MODELS) + 2
+            or any(type(item) is not int or not 0 <= item <= 2**63 - 1 for item in maxima)
+        ):
+            raise ValueError
+        if not isinstance(at, str) or not isinstance(key, str) or not 1 <= len(key) <= 500:
+            raise ValueError
+        moment = datetime.fromisoformat(at)
         if moment.tzinfo is None:
             raise ValueError
-        return tuple(maxima), (moment.astimezone(UTC).replace(tzinfo=None), key), changes
+        if not isinstance(value.get("changes"), str):
+            raise ValueError
+        return maxima, (moment.astimezone(UTC).replace(tzinfo=None), key), value["changes"]
     except (ValueError, TypeError, KeyError, binascii.Error, UnicodeError, RecursionError, OverflowError):
         raise CompanionAdminError("Invalid activity cursor", code="invalid_cursor") from None
 
 
-async def scope_activity(
-    source: ActivityScope, *, limit: int = 50, cursor: str = "", after: str = "", session_factory: Any
+def _candidate_queries(source: ContextSession, maxima: list[int]) -> Any:
+    turn_max, _, task_max, occurrence_max, review_max, contact_max = maxima[:6]
+
+    def columns(kind: str, ref: Any, stamp: Any, key: Any) -> tuple[Any, ...]:
+        return literal(kind).label("kind"), cast(ref, String).label("ref"), stamp.label("at"), key.label("key")
+
+    direct = select(
+        *columns("direct", AgentTurn.id, AgentTurn.created_at, literal("turn:") + AgentTurn.turn_ref)
+    ).where(AgentTurn.session_id == source.id, AgentTurn.id <= turn_max)
+    reviews = select(
+        *columns(
+            "review",
+            CompanionReview.lease_token,
+            CompanionReview.started_at,
+            literal("review:") + CompanionReview.lease_token,
+        )
+    ).where(CompanionReview.scope_id == source.scope_id, _row_id(CompanionReview) <= review_max)
+    contacts = (
+        select(
+            *columns(
+                "contact", CompanionContact.attempt_ref, AgentTurn.created_at, literal("turn:") + AgentTurn.turn_ref
+            )
+        )
+        .select_from(CompanionContact)
+        .join(AgentTurn, AgentTurn.id == CompanionContact.turn_id)
+        .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+        .where(
+            CompanionContact.scope_id == source.scope_id,
+            _row_id(CompanionContact) <= contact_max,
+            AgentTurn.id <= turn_max,
+            ContextSession.scope_id == source.scope_id,
+            ContextSession.purpose == "companion",
+            AgentTurn.trigger_kind == "autonomous",
+        )
+    )
+    tasks = _source_rows().where(ContextSession.id == source.id, ReminderTask.id <= task_max)
+    reminders = tasks.with_only_columns(
+        *columns("reminder", ReminderTask.id, ReminderTask.created_at, literal("reminder:") + ReminderTask.task_ref),
+        maintain_column_froms=True,
+    )
+    occurrences = (
+        tasks.join(ReminderOccurrence, ReminderOccurrence.task_ref == ReminderTask.task_ref)
+        .where(ReminderOccurrence.id <= occurrence_max)
+        .with_only_columns(
+            *columns(
+                "occurrence",
+                ReminderOccurrence.id,
+                func.coalesce(ReminderOccurrence.started_at, ReminderOccurrence.scheduled_at),
+                literal("occurrence:")
+                + ReminderTask.task_ref
+                + literal(":")
+                + cast(ReminderOccurrence.sequence, String),
+            ),
+            maintain_column_froms=True,
+        )
+    )
+    return union_all(direct, reviews, contacts, reminders, occurrences).subquery()
+
+
+def _destination(
+    task: ReminderTask, source_scope: ChatScope, native_scope: ChatScope | None = None
 ) -> dict[str, object]:
+    same = (
+        native_scope.id == source_scope.id
+        if native_scope is not None
+        else (task.delivery_target_type == "channel" and task.delivery_channel_id == source_scope.channel_id)
+    )
+    return {
+        "type": task.delivery_target_type if task.delivery_target_type in {"channel", "dm"} else "unknown",
+        "scope_ref": native_scope.scope_ref if native_scope is not None else source_scope.scope_ref if same else None,
+        "platform": task.platform,
+        "account_id": task.account_id,
+        "channel_id": native_scope.channel_id
+        if native_scope is not None
+        else (task.delivery_channel_id if task.delivery_target_type == "channel" else None),
+        "platform_user_id": task.delivery_user_id if task.delivery_target_type == "dm" else None,
+        "is_source_scope": same,
+    }
+
+
+async def conversation_activity(
+    source: ContextSession, *, limit: int = 50, cursor: str = "", after: str = "", session_factory: Any
+) -> dict[str, object]:
+    if source.purpose != "chat" or source.reminder_task_ref:
+        raise CompanionAdminError("Activity requires an ordinary conversation", code="invalid_activity_session")
     if type(limit) is not int or not 1 <= limit <= 100:
         raise CompanionAdminError("Activity limit must be between 1 and 100")
     if cursor and after:
         raise CompanionAdminError("Older and change cursors cannot be combined", code="invalid_cursor")
+    # Capture the change watermark first: concurrent mutations remain visible to polling.
     changes = await activity_changes(source, after=after, limit=limit, session_factory=session_factory)
     change_cursor = changes["change_cursor"]
     coverage = await journal_store.message_coverage(source, session_factory=session_factory)
-    result: dict[str, object] = {
-        "items": [],
-        "next_cursor": None,
-        "change_cursor": change_cursor,
-        "removed_keys": [],
-        "has_more_changes": changes["has_more_changes"],
-        "reset_required": changes["reset_required"],
-        "coverage": coverage,
-    }
     if changes["reset_required"]:
-        return result
-    position = None
-    maxima = None
-    if cursor:
-        maxima, position, change_cursor = _decode(cursor, source)
-        retained = await activity_changes(source, after=change_cursor, limit=1, session_factory=session_factory)
-        if retained["reset_required"]:
-            result.update(change_cursor=retained["change_cursor"], reset_required=True)
-            return result
-        result["change_cursor"] = change_cursor
-    changed_turns: set[str] = set()
-    changed_messages: set[str] = set()
-    removed: set[str] = set()
+        return {
+            "items": [],
+            "next_cursor": None,
+            "change_cursor": change_cursor,
+            "removed_keys": [],
+            "has_more_changes": False,
+            "reset_required": True,
+            "coverage": coverage,
+            "_turns": {},
+        }
+    refs: dict[str, list[str]] | None = None
+    removed: list[str] = []
+    reset = False
     if after:
+        refs = {}
         for change in changes["changes"]:
-            if change["kind"] == "message":
-                changed_messages.add(change["ref"])
-                if change["deleted"]:
-                    removed.add("message:" + change["ref"])
-            elif change["kind"] == "turn":
-                changed_turns.add(change["ref"])
-                if change["deleted"]:
-                    # The ownership row no longer exists, so a fresh bounded window
-                    # is the only safe replacement for its former atomic children.
-                    result["reset_required"] = True
-            elif change["kind"] == "activity_item" and change["deleted"]:
-                removed.add(change["ref"])
-        if result["reset_required"]:
-            return result
+            kind, ref = change["kind"], change["ref"]
+            refs.setdefault(kind, []).append(ref)
+            if change["deleted"]:
+                if change.get("session_id") == source.id:
+                    prefix = "occurrence" if kind == "reminder_occurrence" else kind
+                    removed.append(f"{prefix}:{ref}")
+                    if kind not in {"message", "question"}:
+                        # Deleted ownership rows can invalidate related native cards too.
+                        reset = True
+                else:
+                    # A removed scope-global association cannot be reconstructed safely.
+                    reset = True
     async with session_factory() as db:
-        if not after and maxima is None:
-            maxima = (
-                int(await db.scalar(select(func.max(AgentEvent.id))) or 0),
-                int(await db.scalar(select(func.max(JournalMessage.id))) or 0),
-            )
-        maximum = _SCAN_LIMIT
-        union = candidates(
-            source.scope_id,
-            maxima,
-            limit=maximum + 1,
-            position=position,
-            changed_turns=changed_turns if after else None,
-            changed_messages=changed_messages if after else None,
-        )
-        statement = select(union)
-        rows = (await db.execute(statement.order_by(union.c.at.desc(), union.c.key.desc()).limit(maximum + 1))).all()
-        if after and len(rows) > maximum:
-            result["reset_required"] = True
-            return result
-        page_rows = rows[:maximum]
-        items = await project_invocations(db, source, [int(row.ref) for row in page_rows if row.kind == "invocation"])
-        items += await project_legacy(db, source, [row.ref for row in page_rows if row.kind == "legacy"])
-        message_refs = [row.ref for row in page_rows if row.kind == "message"]
-        if message_refs:
-            items += await journal_store.message_candidates(
-                source, refs=message_refs, limit=maximum, session_factory=session_factory
-            )
-        by_key = {item["key"]: item for item in items}
-        selected = []
-        processed = 0
-        for row in page_rows:
-            processed += 1
-            if row.key in by_key:
-                selected.append(by_key[row.key])
-                if not after and len(selected) == limit:
-                    break
-        items = selected
-        visible = {item["key"] for item in items}
-        if after and changed_turns:
-            # An exact native receipt can replace a previously visible legacy
-            # row. Return its tombstone even though the event itself still exists.
-            event_refs = list(
+        scope = await db.get(ChatScope, source.scope_id)
+        if scope is None:
+            raise CompanionAdminError("Unknown scope", code="scope_not_found", status=404)
+        if cursor:
+            maxima, position, change_cursor = _decode(cursor, source)
+            retained = await activity_changes(source, after=change_cursor, limit=1, session_factory=session_factory)
+            if retained["reset_required"]:
+                return {
+                    "items": [],
+                    "next_cursor": None,
+                    "change_cursor": retained["change_cursor"],
+                    "removed_keys": [],
+                    "has_more_changes": False,
+                    "reset_required": True,
+                    "coverage": coverage,
+                    "_turns": {},
+                }
+        else:
+            maxima = list(
                 (
-                    await db.scalars(
-                        select(AgentEvent.event_ref)
-                        .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
-                        .join(ContextSession, ContextSession.id == AgentTurn.session_id)
-                        .where(
-                            ContextSession.scope_id == source.scope_id,
-                            AgentTurn.turn_ref.in_(changed_turns),
-                            AgentEvent.event_type.in_(
-                                ("user_input", "assistant_output", "message_delivery", "tool_result")
-                            ),
+                    await db.execute(
+                        select(
+                            *(
+                                select(func.coalesce(func.max(_row_id(model)), 0)).select_from(model).scalar_subquery()
+                                for model in _SNAPSHOT_MODELS
+                            )
                         )
-                        .limit(_SCAN_LIMIT + 1)
+                    )
+                ).one()
+            )
+            maxima += [
+                await journal_store.message_max_id(source, session_factory=session_factory),
+                await question_store.question_max_id(source, session_factory=session_factory),
+            ]
+            position = None
+        candidates = _candidate_queries(source, maxima)
+        statement = select(candidates)
+        if position is not None:
+            stamp, key = position
+            statement = statement.where(
+                or_(candidates.c.at < stamp, and_(candidates.c.at == stamp, candidates.c.key < key))
+            )
+        if refs is not None:
+            keys = [f"{kind}:{ref}" for kind, values in refs.items() for ref in values]
+            keys += [f"occurrence:{ref}" for ref in refs.get("reminder_occurrence", [])]
+            related = []
+            if refs.get("turn") or refs.get("reminder"):
+                related = list(
+                    (
+                        await db.scalars(
+                            select(ReminderOccurrence.id)
+                            .where(
+                                or_(
+                                    ReminderOccurrence.turn_ref.in_(refs.get("turn", [])),
+                                    ReminderOccurrence.task_ref.in_(refs.get("reminder", [])),
+                                )
+                            )
+                            .limit(_SCAN_LIMIT + 1)
+                        )
+                    ).all()
+                )
+                if len(related) > _SCAN_LIMIT:
+                    reset = True
+            statement = statement.where(
+                or_(
+                    candidates.c.key.in_(keys),
+                    and_(
+                        candidates.c.kind == "occurrence",
+                        candidates.c.ref.in_([str(value) for value in related[:_SCAN_LIMIT]]),
+                    ),
+                )
+            )
+        native_rows = (
+            await db.execute(statement.order_by(candidates.c.at.desc(), candidates.c.key.desc()).limit(_SCAN_LIMIT + 1))
+        ).all()
+        extra: list[dict[str, object]] = []
+        for kind, reader, maximum in (
+            ("message", journal_store.message_candidates, maxima[6]),
+            ("question", question_store.question_candidates, maxima[7]),
+        ):
+            if refs is not None and not refs.get(kind):
+                continue
+            extra.extend(
+                await reader(
+                    source,
+                    before=position,
+                    limit=_SCAN_LIMIT + 1,
+                    refs=refs.get(kind) if refs is not None else None,
+                    max_id=None if after else maximum,
+                    session_factory=session_factory,
+                )
+            )
+        rows = [
+            SimpleNamespace(kind=item.kind, ref=item.ref, at=item.at, key=item.key, item=None) for item in native_rows
+        ]
+        for item in extra:
+            stamp = datetime.fromisoformat(item["created_at"]).replace(tzinfo=None)
+            rows.append(
+                SimpleNamespace(
+                    kind=item["kind"], ref=item["key"].split(":", 1)[1], at=stamp, key=item["key"], item=item
+                )
+            )
+        rows.sort(key=lambda item: (item.at, item.key), reverse=True)
+        rows = rows[: _SCAN_LIMIT + 1]
+        batch = rows[:_SCAN_LIMIT]
+        direct_ids = [int(item.ref) for item in batch if item.kind == "direct"]
+        direct = (
+            {
+                turn.id: turn
+                for turn in (
+                    await db.scalars(
+                        select(AgentTurn).options(defer(AgentTurn.final_text)).where(AgentTurn.id.in_(direct_ids))
+                    )
+                ).all()
+            }
+            if direct_ids
+            else {}
+        )
+        occurrence_ids = [int(item.ref) for item in batch if item.kind == "occurrence"]
+        occurrences = (
+            {
+                item.id: item
+                for item in (
+                    await db.scalars(select(ReminderOccurrence).where(ReminderOccurrence.id.in_(occurrence_ids)))
+                ).all()
+            }
+            if occurrence_ids
+            else {}
+        )
+        task_ids = [int(item.ref) for item in batch if item.kind == "reminder"]
+        task_refs = {item.task_ref for item in occurrences.values()}
+        owned = (
+            (
+                await db.execute(
+                    _source_rows()
+                    .options(defer(AgentTurn.final_text))
+                    .where(
+                        ContextSession.id == source.id,
+                        or_(ReminderTask.id.in_(task_ids), ReminderTask.task_ref.in_(task_refs)),
+                    )
+                )
+            ).all()
+            if task_ids or task_refs
+            else []
+        )
+        tasks = {task.id: (task, creation_turn) for task, _, creation_turn, _ in owned}
+        tasks_by_ref = {task.task_ref: (task, creation_turn) for task, creation_turn in tasks.values()}
+        turn_refs = {item.turn_ref for item in occurrences.values() if item.turn_ref}
+        native_occurrences = {}
+        duplicate_counts = {}
+        if turn_refs:
+            native_occurrences = {
+                turn.turn_ref: (turn, session, native_scope)
+                for turn, session, native_scope in (
+                    await db.execute(
+                        select(AgentTurn, ContextSession, ChatScope)
+                        .options(defer(AgentTurn.final_text))
+                        .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+                        .join(ChatScope, ChatScope.id == ContextSession.scope_id)
+                        .where(
+                            AgentTurn.turn_ref.in_(turn_refs),
+                            AgentTurn.id <= maxima[0],
+                            AgentTurn.trigger_kind == "scheduled",
+                            ContextSession.purpose == "reminder",
+                        )
+                    )
+                ).all()
+            }
+            duplicate_counts = dict(
+                (
+                    await db.execute(
+                        select(ReminderOccurrence.turn_ref, func.count())
+                        .where(ReminderOccurrence.turn_ref.in_(turn_refs), ReminderOccurrence.id <= maxima[3])
+                        .group_by(ReminderOccurrence.turn_ref)
                     )
                 ).all()
             )
-            if len(event_refs) > _SCAN_LIMIT:
-                result["reset_required"] = True
-                return result
-            removed.update("message:legacy_" + ref for ref in event_refs if "message:legacy_" + ref not in visible)
-        result["items"] = list(reversed(items))
-        result["removed_keys"] = sorted(removed - visible)
+        companion = CompanionActivity(db, source, event_max=maxima[1], turn_max=maxima[0])
+        await companion.prefetch(
+            [item.ref for item in batch if item.kind == "review"],
+            [item.ref for item in batch if item.kind == "contact"],
+        )
+        items: list[dict[str, object]] = []
+        turns: dict[int, tuple[AgentTurn, ContextSession]] = {}
+        processed = 0
+        for candidate in batch:
+            processed += 1
+            base = {"created_at": utc(candidate.at), "scope_ref": scope.scope_ref, "session_ref": source.session_ref}
+            item = candidate.item
+            if candidate.kind == "direct":
+                turn = direct.get(int(candidate.ref))
+                if turn is not None:
+                    turns[turn.id] = (turn, source)
+                    item = {
+                        **base,
+                        "kind": "turn",
+                        "key": f"turn:{turn.turn_ref}",
+                        "relation": "direct",
+                        "native_session_ref": source.session_ref,
+                        "_turn_id": turn.id,
+                    }
+            elif candidate.kind == "review":
+                review = await companion.review(candidate.ref)
+                if review is not None:
+                    item = {**base, "kind": "review", "key": f"review:{candidate.ref}", "review": review}
+            elif candidate.kind == "contact":
+                native = await companion.contact(candidate.ref)
+                if native is not None:
+                    turn, session = native
+                    turns[turn.id] = native
+                    destination = {
+                        "type": "channel",
+                        "scope_ref": scope.scope_ref,
+                        "platform": scope.platform,
+                        "account_id": scope.account_id,
+                        "channel_id": scope.channel_id,
+                        "platform_user_id": None,
+                        "is_source_scope": True,
+                    }
+                    item = {
+                        **base,
+                        "kind": "turn",
+                        "key": f"turn:{turn.turn_ref}",
+                        "relation": "contact",
+                        "native_session_ref": session.session_ref,
+                        "destination": destination,
+                        "_turn_id": turn.id,
+                    }
+            elif candidate.kind in {"reminder", "occurrence"}:
+                occurrence = occurrences.get(int(candidate.ref)) if candidate.kind == "occurrence" else None
+                task_pair = tasks_by_ref.get(occurrence.task_ref) if occurrence else tasks.get(int(candidate.ref))
+                if task_pair is not None:
+                    task, creation_turn = task_pair
+                    reminder = {
+                        **_project(task, None, scope.scope_ref),
+                        "source_turn_ref": creation_turn.turn_ref,
+                        "destination": _destination(task, scope),
+                    }
+                    if occurrence is None:
+                        item = {**base, "kind": "reminder", "key": f"reminder:{task.task_ref}", "reminder": reminder}
+                    else:
+                        native = native_occurrences.get(occurrence.turn_ref)
+                        if native is not None:
+                            turn, session, target_scope = native
+                            valid = (
+                                turn.user_id == task.unified_user_id
+                                and session.reminder_task_ref == task.task_ref
+                                and target_scope.platform == task.platform
+                                and target_scope.account_id == task.account_id
+                                and duplicate_counts.get(occurrence.turn_ref) == 1
+                            )
+                            if task.delivery_target_type == "channel":
+                                valid = valid and target_scope.channel_id == task.delivery_channel_id
+                            elif task.delivery_target_type == "dm":
+                                valid = (
+                                    valid
+                                    and bool(task.platform_user_id)
+                                    and task.delivery_user_id == task.platform_user_id
+                                )
+                            else:
+                                valid = False
+                            if not valid:
+                                native = None
+                        projection = _occurrence_projection(occurrence, native[0].turn_ref if native else None)
+                        if native is None:
+                            item = {
+                                **base,
+                                "kind": "reminder_occurrence",
+                                "key": candidate.key,
+                                "reminder": reminder,
+                                "occurrence": projection,
+                                "destination": reminder["destination"],
+                                "recording_status": "invalid" if occurrence.turn_ref else "missing",
+                            }
+                        else:
+                            turn, session, target_scope = native
+                            turns[turn.id] = (turn, session)
+                            destination = _destination(task, scope, target_scope)
+                            reminder["destination"] = destination
+                            item = {
+                                **base,
+                                "kind": "turn",
+                                "key": f"turn:{turn.turn_ref}",
+                                "relation": "reminder",
+                                "native_session_ref": session.session_ref,
+                                "reminder": reminder,
+                                "occurrence": projection,
+                                "destination": destination,
+                                "_turn_id": turn.id,
+                            }
+                            if after:
+                                removed.append(candidate.key)
+            if item is not None and item["key"] not in {existing["key"] for existing in items}:
+                item.pop("_id", None)
+                items.append(item)
+            if not after and len(items) == limit:
+                break
+        revision_refs: dict[str, list[str]] = {}
+        dependencies: dict[str, list[tuple[str, str]]] = {}
+        for item in items:
+            kind, ref = item["key"].split(":", 1)
+            keys = [("reminder_occurrence" if kind == "occurrence" else kind, ref)]
+            reminder = item.get("reminder")
+            occurrence = item.get("occurrence")
+            if isinstance(reminder, dict):
+                task_ref = reminder["task_ref"]
+                keys.append(("reminder", task_ref))
+                if isinstance(occurrence, dict):
+                    keys.append(("reminder_occurrence", f"{task_ref}:{occurrence['sequence']}"))
+            dependencies[item["key"]] = keys
+            for revision_kind, revision_ref in keys:
+                revision_refs.setdefault(revision_kind, []).append(revision_ref)
+        revisions = await activity_revisions(source, refs=revision_refs, session_factory=session_factory)
+        for item in items:
+            item["revision"] = max(
+                item.get("revision", 0), *(revisions.get(key, 0) for key in dependencies[item["key"]])
+            )
+        next_cursor = None
         if not after and processed and processed < len(rows):
-            last = page_rows[processed - 1]
-            result["next_cursor"] = _cursor(source, maxima, (last.at, last.key), change_cursor)
-        return result
+            boundary = rows[processed - 1]
+            next_cursor = _cursor(source, maxima, (boundary.at, boundary.key), change_cursor)
+        if after and len(rows) > _SCAN_LIMIT:
+            reset = True
+        return {
+            "items": list(reversed(items)),
+            "next_cursor": next_cursor,
+            "change_cursor": change_cursor,
+            "removed_keys": removed,
+            "has_more_changes": changes["has_more_changes"],
+            "reset_required": reset,
+            "coverage": coverage,
+            "_turns": turns,
+        }

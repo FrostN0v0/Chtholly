@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <title>&#32676;&#32842;&#35760;&#24405;</title>
+  <title>LLM 会话检查器</title>
   <!-- SESSION_STYLES -->
 </head>
 <body>
@@ -33,39 +33,53 @@
         </details>
       </div>
     </div>
-    <main id="sessions-workspace" class="workspace">
-      <section class="panel inspector group-stream" aria-label="&#32676;&#32842;&#35760;&#24405;">
-        <div class="detail-heading">
-          <div id="turn-header" class="turn-header">&#32842;&#22825;&#35760;&#24405;</div>
-          <button id="collapse-details-button" class="collapse-button" type="button" aria-label="&#25240;&#21472;&#20840;&#37096;&#35814;&#24773;" disabled>&#20840;&#37096;&#25240;&#21472;</button>
+    <main id="sessions-workspace" class="workspace" data-view="list">
+      <section class="panel turn-panel" aria-label="&#20250;&#35805;&#35760;&#24405;">
+        <div class="panel-head">
+          <h2>&#20250;&#35805;&#35760;&#24405; <span id="session-count" class="muted">0</span></h2>
+          <button id="turn-order-button" class="quiet-button" type="button" aria-pressed="true">&#26368;&#26032;&#22312;&#19978;</button>
         </div>
-        <div id="io-view" class="view group-activity" tabindex="0"></div>
+        <nav id="turn-list" class="scroll list session-tree" aria-label="&#26222;&#36890;&#20250;&#35805;"></nav>
+        <div class="actions session-page-controls" role="group" aria-label="会话分页">
+          <button id="session-previous" type="button" disabled>上一页</button>
+          <span id="session-page" class="muted">第 1 页</span>
+          <button id="session-next" type="button" disabled>下一页</button>
+        </div>
       </section>
-    </main>
-  </div>
-  <dialog id="inspection-dialog" class="modal modal-wide" aria-labelledby="inspection-title">
-    <form method="dialog" class="modal-card">
-      <header class="modal-head"><h2 id="inspection-title">&#21407;&#29983;&#36718;&#27425;&#26816;&#26597;</h2><button type="submit">&#20851;&#38381;</button></header>
-      <div class="modal-body inspection-body" data-overview-open="false">
-        <div class="inspection-toolbar">
-          <div class="tabs" role="tablist" aria-label="&#26816;&#26597;&#20869;&#23481;">
-            <button id="tab-timeline" class="tab is-active" role="tab" aria-selected="true" aria-controls="timeline-view" data-tab="timeline" type="button">&#35831;&#27714;&#26126;&#32454;</button>
-            <button id="tab-context" class="tab" role="tab" aria-selected="false" aria-controls="context-view" data-tab="context" tabindex="-1" type="button">&#19978;&#19979;&#25991;</button>
-            <button id="tab-relationship" class="tab" role="tab" aria-selected="false" aria-controls="relationship-view" data-tab="relationship" tabindex="-1" type="button">&#20851;&#31995;</button>
+      <section class="panel inspector" aria-label="&#36718;&#27425;&#24037;&#20316;&#21306;" data-overview-open="false">
+        <button id="back-to-turns" class="back-button" type="button">&#8592; &#20250;&#35805;&#35760;&#24405;</button>
+        <div class="detail-heading">
+          <div id="turn-header" class="turn-header">&#35831;&#36873;&#25321;&#19968;&#20010;&#20250;&#35805;&#12290;</div>
+          <div class="inspector-navigation">
+            <details id="inspection-menu" class="inspection-menu">
+              <summary id="inspection-label">&#23545;&#35805;&#35760;&#24405;</summary>
+              <div class="tabs" role="tablist" aria-label="&#26816;&#26597;&#20869;&#23481;">
+                <button id="tab-io" class="tab is-active" role="tab" aria-selected="true" aria-controls="io-view" data-tab="io" type="button">&#23545;&#35805;&#35760;&#24405;</button>
+                <button id="tab-timeline" class="tab" role="tab" aria-selected="false" aria-controls="timeline-view" data-tab="timeline" tabindex="-1" type="button">&#35831;&#27714;&#26126;&#32454;</button>
+                <button id="tab-context" class="tab" role="tab" aria-selected="false" aria-controls="context-view" data-tab="context" tabindex="-1" type="button">&#19978;&#19979;&#25991;</button>
+                <button id="tab-relationship" class="tab" role="tab" aria-selected="false" aria-controls="relationship-view" data-tab="relationship" tabindex="-1" type="button">&#20851;&#31995;</button>
+              </div>
+            </details>
+            <div class="inspector-actions">
+              <button id="overview-toggle" class="quiet-button overview-toggle" type="button" aria-controls="turn-overview" aria-expanded="false" disabled>&#20449;&#24687;</button>
+              <button id="collapse-details-button" class="collapse-button" type="button" aria-label="&#25240;&#21472;&#26412;&#36718;&#20840;&#37096;&#35814;&#24773;" disabled>&#20840;&#37096;&#25240;&#21472;</button>
+            </div>
           </div>
-          <button id="overview-toggle" class="quiet-button overview-toggle" type="button" aria-controls="turn-overview" aria-expanded="false" disabled>&#20449;&#24687;</button>
         </div>
         <div class="inspector-layout">
           <div class="inspector-main">
-            <div id="timeline-view" class="view" role="tabpanel" aria-labelledby="tab-timeline" tabindex="0"></div>
-            <div id="context-view" class="view" role="tabpanel" aria-labelledby="tab-context" tabindex="0" hidden></div>
-            <div id="relationship-view" class="view" role="tabpanel" aria-labelledby="tab-relationship" tabindex="0" hidden></div>
+            <div class="scroll inspector-body">
+              <div id="io-view" class="view" role="tabpanel" aria-labelledby="tab-io" tabindex="0"></div>
+              <div id="timeline-view" class="view" role="tabpanel" aria-labelledby="tab-timeline" tabindex="0" hidden></div>
+              <div id="context-view" class="view" role="tabpanel" aria-labelledby="tab-context" tabindex="0" hidden></div>
+              <div id="relationship-view" class="view" role="tabpanel" aria-labelledby="tab-relationship" tabindex="0" hidden></div>
+            </div>
           </div>
-          <aside id="turn-overview" class="turn-overview" aria-label="&#36816;&#34892;&#27010;&#35272;"></aside>
+          <aside id="turn-overview" class="scroll turn-overview" aria-label="&#36816;&#34892;&#27010;&#35272;"></aside>
         </div>
-      </div>
-    </form>
-  </dialog>
+      </section>
+    </main>
+  </div>
   <dialog id="session-dialog" class="modal modal-session" aria-labelledby="session-title">
     <form method="dialog" class="modal-card">
       <header class="modal-head"><div><p class="eyebrow">&#39057;&#36947;&#20449;&#24687;</p><h2 id="session-title">&#39057;&#36947;&#20449;&#24687;</h2></div><button type="submit" aria-label="&#20851;&#38381;&#39057;&#36947;&#20449;&#24687;">&#20851;&#38381;</button></header>

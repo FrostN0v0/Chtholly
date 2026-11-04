@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import json
 from types import SimpleNamespace
 from pathlib import Path
@@ -35,6 +36,44 @@ from plugins.llm_chat.agent_admin import AgentAdminService
 from plugins.llm_chat.agent_webui_api import create_agent_sessions_router
 from plugins.llm_chat.session_manager import ScopeIdentity, BaselineFingerprint
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
+
+
+@pytest.mark.parametrize(
+    ("path", "allowed"),
+    [
+        ("sessions/session_owned", True),
+        ("sessions/session_owned/turns", True),
+        ("sessions/session_owned/messages/message_owned", True),
+        ("sessions/session_owned/questions/question_owned", True),
+        ("scopes/scope_owned/sessions", True),
+        ("scopes/scope_owned/messages/message_owned/images/0", True),
+        ("scopes/scope_owned/companion/reviews/review_owned", True),
+        ("turns/turn_owned/bundle", True),
+        ("turns/turn_owned/events", True),
+        ("turns/turn_owned/inspection", True),
+        ("events/event_owned/payload", True),
+        ("events/event_owned/attachments/input_owned", True),
+        ("scopes/scope_owned/activity", False),
+        ("scopes/scope_owned/messages/message_owned", False),
+        ("scopes/scope_owned/questions/question_owned", False),
+        ("scopes/scope_owned/turns/turn_owned/bundle", False),
+        ("scopes/scope_owned/events/event_owned/payload", False),
+        ("scopes/scope_owned/events/event_owned/attachments/input_owned", False),
+        ("sessions/session_owned/messages/message_owned/images/0", False),
+        ("scopes/scope_owned/messages/message_owned/images/not-an-index", False),
+        ("sessions/session_owned/messages/message_owned/extra", False),
+        ("turns/turn_owned/bundle/extra", False),
+        ("events/event_owned/payload/extra", False),
+    ],
+)
+def test_session_proxy_allowlist_matches_restored_exact_routes(path: str, allowed: bool) -> None:
+    config = (Path(__file__).resolve().parents[1] / "scripts" / "webui.Caddyfile").read_text(encoding="utf-8")
+    expression = next(
+        line.split("path_regexp read_api ", 1)[1].strip()
+        for line in config.splitlines()
+        if "path_regexp read_api " in line
+    )
+    assert bool(re.fullmatch(expression, "/api/llm-chat/sessions/" + path)) is allowed
 
 
 @pytest.mark.asyncio
