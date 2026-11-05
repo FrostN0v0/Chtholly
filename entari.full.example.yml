@@ -75,8 +75,10 @@ plugins:
     models:
       - name: gpt-5.6-sol
         alias: gpt
-      - name: openai/gpt-image-2
+      - name: openai/gpt-image-2.6-sunburst
         alias: image
+        base_url: https://api.openai.com/v1/
+        api_key: ${{ env.OPENAI_IMAGE_API_KEY }}
       - name: openai/doubao-seed-2-1-turbo-260628
         alias: doubao
         base_url: https://ark.cn-beijing.volces.com/api/v3/
@@ -89,14 +91,12 @@ plugins:
       你是一个准确、直接的通用助手。优先回答用户当前问题；信息不足时只询问完成任务所必需的澄清，不编造事实、工具结果或外部状态。
       默认使用自然纯文本；仅在代码、表格、清单或用户明确要求时使用必要的 Markdown。只调用当前实际提供且与请求直接相关的工具，不承诺或声称执行未成功的操作。
   tts_service:
-    provider: gpt-sovits
-    gpt_sovits_base_url: ${{ env.GPT_SOVITS_BASE_URL }}
-    gpt_sovits_api_key: ${{ env.GPT_SOVITS_API_KEY }}
-    timeout: 900.0
-    gpt_sovits_format: wav
-    gpt_sovits_catalog_ttl: 300.0
-    gpt_sovits_extra_params:
-      text_split_method: 不切
+    provider: fish-audio
+    fish_api_key: ${{ env.FISH_API_KEY }}
+    fish_reference_id: ${{ env.FISH_REFERENCE_ID }}
+    fish_model: s2.1-pro-free
+    fish_format: mp3
+    timeout: 300.0
   help_menu: {}
   channel_perception:
     retention_days: 7

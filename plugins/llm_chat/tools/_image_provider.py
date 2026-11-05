@@ -12,8 +12,10 @@ from ..core.image_source import fetch_image_bytes
 from ..core.native_images import normalize_native_image
 
 ImageSize = Literal["auto", "1024x1024", "1536x1024", "1024x1536"]
-ImageQuality = Literal["auto", "low", "medium", "high"]
+ImageQuality = Literal["auto", "low", "medium", "high", "xhigh", "max"]
+ImageBackground = Literal["auto", "opaque", "transparent"]
 ImageOutputFormat = Literal["png", "jpeg", "webp"]
+ImageComplexity = Literal["low", "medium", "high"]
 
 MAX_IMAGE_PROMPT_CHARS = 32_000
 DEFAULT_IMAGE_SIZE: ImageSize = "auto"
@@ -60,18 +62,67 @@ def normalize_image_prompt(value: str) -> str:
     return normalized
 
 
-def image_request_options(size: str, quality: ImageQuality) -> dict[str, object]:
-    """Omit automatic choices; explicit options remain provider requests, not guarantees."""
+def image_request_options(
+    size: ImageSize,
+    quality: ImageQuality | None,
+    background: ImageBackground,
+    output_format: ImageOutputFormat | None,
+    output_compression: int | None,
+    complexity: ImageComplexity | None,
+    *,
+    default_quality: ImageQuality,
+    default_output_format: ImageOutputFormat,
+    default_output_compression: int,
+) -> dict[str, object]:
+    """Resolve per-call image controls against runtime defaults and validate their combination.
+
+    ``None`` quality/format/compression values inherit runtime defaults. Explicit ``auto`` values
+    are omitted from the provider request. Compression is meaningful only for JPEG and WebP;
+    PNG requests with an explicit compression are rejected rather than silently downgraded.
+    """
 
     if size not in {"auto", "1024x1024", "1536x1024", "1024x1536"}:
         raise DeliveryError("size must be auto, 1024x1024, 1536x1024, or 1024x1536")
-    if quality not in {"auto", "low", "medium", "high"}:
-        raise DeliveryError("image quality must be auto, low, medium, or high")
+
+    selected_quality = default_quality if quality is None else quality
+    if selected_quality not in {"auto", "low", "medium", "high", "xhigh", "max"}:
+        raise DeliveryError("image quality must be auto, low, medium, high, xhigh, or max")
+
+    if background not in {"auto", "opaque", "transparent"}:
+        raise DeliveryError("image background must be auto, opaque, or transparent")
+
+    selected_format = default_output_format if output_format is None else output_format
+    if selected_format not in {"png", "jpeg", "webp"}:
+        raise DeliveryError("image output format must be png, jpeg, or webp")
+
+    explicit_compression = output_compression is not None
+    if explicit_compression:
+        compression = normalize_output_compression(output_compression)
+        if selected_format == "png":
+            raise DeliveryError("image output compression requires jpeg or webp output")
+    elif selected_format in {"jpeg", "webp"}:
+        compression = normalize_output_compression(default_output_compression)
+    else:
+        compression = None
+
+    if background == "transparent" and selected_format == "jpeg":
+        raise DeliveryError("transparent background requires png or webp output")
+
+    if complexity is not None and complexity not in {"low", "medium", "high"}:
+        raise DeliveryError("image complexity must be low, medium, or high")
+
     options: dict[str, object] = {}
     if size != "auto":
         options["size"] = size
-    if quality != "auto":
-        options["quality"] = quality
+    if selected_quality != "auto":
+        options["quality"] = selected_quality
+    if background != "auto":
+        options["background"] = background
+    options["output_format"] = selected_format
+    if compression is not None:
+        options["output_compression"] = compression
+    if complexity is not None:
+        options["complexity"] = complexity
     return options
 
 
@@ -121,6 +172,8 @@ def image_provider_extra(config: ImageModelConfig) -> dict[str, object]:
 
 __all__ = [
     "DEFAULT_IMAGE_SIZE",
+    "ImageBackground",
+    "ImageComplexity",
     "ImageModelConfig",
     "ImageOutputFormat",
     "ImageProvider",

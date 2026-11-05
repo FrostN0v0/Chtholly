@@ -147,7 +147,17 @@ def record_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> di
     if tool_name in {"generate_image", "edit_image"}:
         references = arguments.get("reference_image_refs")
         return {
-            **_record_selected(arguments, "prompt", "size", "use_persona_reference"),
+            **_record_selected(
+                arguments,
+                "prompt",
+                "size",
+                "use_persona_reference",
+                "background",
+                "quality",
+                "output_format",
+                "output_compression",
+                "complexity",
+            ),
             "has_source": bool(arguments.get("source_image_ref")),
             "reference_count": len(references) if isinstance(references, list) else 0,
         }

@@ -220,6 +220,8 @@ async def test_historical_original_provider_multipart_and_generated_output_are_d
             warn=lambda _: None,
             timeout_seconds=10,
             quality="high",
+            output_format="png",
+            output_compression=100,
         ),
     )
     try:
@@ -390,6 +392,8 @@ async def test_real_tool_ref_cannot_replace_host_bound_original_and_web_output_c
             warn=lambda _: None,
             timeout_seconds=10,
             quality="high",
+            output_format="png",
+            output_compression=100,
         ),
     )
     async with generation(resources, raw="把这张图背景删掉") as (native, inputs):

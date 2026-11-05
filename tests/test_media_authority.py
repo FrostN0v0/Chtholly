@@ -195,6 +195,8 @@ async def test_web_creation_and_source_edit_upload_original_pixels_then_confirm(
                 warn=lambda _: None,
                 timeout_seconds=10,
                 quality="high",
+                output_format="png",
+                output_compression=100,
             ),
         ),
     )
@@ -333,6 +335,8 @@ async def test_web_requirement_rejects_nonweb_foreign_and_missing_references(tmp
                 warn=lambda _: None,
                 timeout_seconds=10,
                 quality="high",
+                output_format="png",
+                output_compression=100,
             ),
         ),
     )

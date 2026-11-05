@@ -21,12 +21,13 @@ from ._image_provider import (
     ImageQuality,
     ImageProvider,
     ModelResolver,
+    ImageBackground,
+    ImageComplexity,
     ImageOutputFormat,
     image_provider_extra,
     image_response_bytes,
     image_request_options,
     normalize_image_prompt,
-    normalize_output_compression,
 )
 from ..core.tool_trace import record_tool_evidence
 from ..agent_attachments import store_agent_attachment
@@ -35,7 +36,7 @@ from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current
 
 @dataclass(slots=True)
 class ImageGenerationToolContext:
-    """Runtime dependencies and fixed provider policy for generated images."""
+    """Runtime dependencies and configured defaults for generated images."""
 
     resolve_model: ModelResolver
     generate: ImageProvider
@@ -60,6 +61,11 @@ def register_generate_image(
         size: ImageSize = DEFAULT_IMAGE_SIZE,
         use_persona_reference: bool = False,
         reference_image_refs: list[str] = cast(list[str], None),
+        quality: ImageQuality | None = None,
+        background: ImageBackground = "auto",
+        output_format: ImageOutputFormat | None = None,
+        output_compression: int | None = None,
+        complexity: ImageComplexity | None = None,
     ) -> dict[str, JSONType]:
         """Generate a new image, optionally using the configured persona's actual reference pixels.
 
@@ -76,17 +82,35 @@ def register_generate_image(
 
         Args:
             prompt: Visual instructions for the new image; no secrets, internal IDs, paths or unrelated history.
-            size: Keep auto unless exact pixels were requested: 1024x1024, 1536x1024, or 1024x1536.
+            size: Choose auto, square 1024x1024, landscape 1536x1024, or portrait 1024x1536 according to the task;
+                use auto when the task does not benefit from a fixed canvas.
             use_persona_reference: Use the current persona's configured reference as actual image input.
             reference_image_refs: Zero to four authorized image_refs uploaded as real visual references.
+            quality: Per-call quality override. Omit to inherit configured quality; auto omits the provider field.
+                xhigh and max can cost more and take longer than the other quality levels.
+            background: auto lets the provider decide; opaque requests a solid background; transparent requires
+                PNG or WebP output.
+            output_format: Omit to inherit the configured format; otherwise request PNG, JPEG, or WebP.
+            output_compression: Omit to inherit configured compression for JPEG/WebP; explicit values are 0-100.
+                Compression is not valid for PNG.
+            complexity: Optional low, medium, or high detail/computation preference; omit for the provider default.
         """
         inputs = current_image_inputs()
         requirements = current_media_requirements()
         if requirements is not None and requirements.intent.requires_source_edit:
             raise DeliveryError("this turn requires editing a specific source image; use edit_image")
         normalized_prompt = normalize_image_prompt(prompt)
-        options = image_request_options(size, runtime.quality)
-        compression = normalize_output_compression(runtime.output_compression)
+        options = image_request_options(
+            size,
+            quality,
+            background,
+            output_format,
+            output_compression,
+            complexity,
+            default_quality=runtime.quality,
+            default_output_format=runtime.output_format,
+            default_output_compression=runtime.output_compression,
+        )
         try:
             model = runtime.resolve_model(session.channel.id)
             requested_refs = [] if reference_image_refs is None else reference_image_refs
@@ -122,9 +146,7 @@ def register_generate_image(
                 **image_provider_extra(model),
             }
             provider = runtime.generate
-            if not references:
-                request.update(output_format=runtime.output_format, output_compression=compression)
-            else:
+            if references:
                 provider = runtime.edit
                 request["image"] = [reference.data for reference in references]
                 record_tool_evidence(

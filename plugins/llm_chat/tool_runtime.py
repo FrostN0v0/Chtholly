@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import json
-from typing import Any, cast
+from typing import cast
 import asyncio
 from hashlib import sha256
 from pathlib import Path
 from datetime import datetime
 
 from launart import Launart
-import litellm
 from arclet.entari import Audio, Session, plugin, command, plugin_config
 from arclet.entari.logger import log
 import entari_plugin_browser as _browser  # entari: plugin  # noqa: F401
@@ -61,6 +60,7 @@ from .tools.list_sessions import register_list_sessions
 from .tools.prepare_audio import AudioToolContext, register_prepare_audio
 from .tools.prepare_image import ImageToolContext, register_prepare_image
 from .tools._image_catalog import ImageCatalog
+from .tools._openai_images import edit_image as _edit_image_provider, generate_image as _generate_image_provider
 from .tools.generate_image import ImageGenerationToolContext, register_generate_image
 from .tools.get_local_time import LocalTimeToolContext, register_get_local_time
 from .tools.list_tts_voices import TTSVoiceToolContext, register_list_tts_voices
@@ -147,14 +147,6 @@ def _resolve_image_generation_model(channel_id: str):
     return get_model_config(model_name, channel_id)
 
 
-async def _generate_image_provider(**kwargs: object) -> object:
-    return await litellm.aimage_generation(**kwargs)
-
-
-async def _edit_image_provider(**kwargs: object) -> object:
-    return await cast(Any, litellm.aimage_edit)(**kwargs)
-
-
 if config.image_generation_model:
     image_model_semaphore = asyncio.Semaphore(1)
     image_generation_context = ImageGenerationToolContext(
@@ -176,6 +168,8 @@ if config.image_generation_model:
         warn=lambda message: _LOGGER.warning(message),
         timeout_seconds=max(1.0, float(config.image_generation_timeout)),
         quality=config.image_generation_quality,
+        output_format=config.image_generation_output_format,
+        output_compression=config.image_generation_output_compression,
         semaphore=image_model_semaphore,
     )
     edit_image = register_edit_image(tools, image_edit_context)

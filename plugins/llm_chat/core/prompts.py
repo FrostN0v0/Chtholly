@@ -315,8 +315,18 @@ SYSTEM_SCAFFOLD = "\n".join(
             "detailed drawing specification. Do not add features, clothing, colors, geometry, or exclusions the "
             "user did not request. The image model sees the selected images, so let those pixels carry visual "
             "details. It does not see the conversation: include relevant user requirements, never private profiles "
-            "or unrelated history. Keep size at auto unless exact pixel dimensions were requested; express "
-            "aspect ratio in the task rather than inventing a resolution."
+            "or unrelated history. Choose supported size, background, quality, output_format, output_compression "
+            "and complexity according to the task, honoring explicit user requirements. Auto size leaves "
+            "resolution to the image model; a supported portrait or landscape size may express the requested layout."
+        ),
+        (
+            "Image controls apply equally to generation and editing. Omit quality or output format to inherit "
+            "host defaults; explicit quality=auto delegates to the provider. Choose transparent backgrounds for "
+            "cut-out assets and PNG or WebP to preserve alpha; never combine transparent with JPEG. Use opaque "
+            "for a solid background when appropriate. Compression is an integer 0-100 for JPEG/WebP only. "
+            "Quality xhigh/max costs more and suits demanding detail; complexity low/medium/high controls "
+            "planning, not image fidelity. Do not blindly maximize settings or silently downgrade user choices. "
+            "These are requested parameters, not proof of the provider's actual output."
         ),
         (
             "generate_image does not replace specialized preparation: existing reactions use prepare_image, "

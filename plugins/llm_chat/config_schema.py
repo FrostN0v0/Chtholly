@@ -183,14 +183,21 @@ _CONFIG_SCHEMA_TEXT = {
     "image_generation_timeout": ("图片生成与编辑超时", "单次图片生成或编辑请求的最长等待时间（秒）。"),
     "image_generation_quality": (
         "\u56fe\u7247\u751f\u6210\u4e0e\u7f16\u8f91\u8d28\u91cf",
-        "auto \u4e0d\u53d1\u9001\u8d28\u91cf\u53c2\u6570\uff0c\u7531\u4f9b\u5e94\u5546\u51b3\u5b9a\uff1b"
-        "\u5176\u4ed6\u9009\u9879\u539f\u6837\u8bf7\u6c42\u5bf9\u5e94\u8d28\u91cf\uff0c"
-        "\u4e0d\u4fdd\u8bc1\u7f51\u5173\u5b9e\u9645\u91c7\u7528\u3002",
+        "\u751f\u56fe\u4e0e\u7f16\u8f91\u7684\u9ed8\u8ba4\u8d28\u91cf\uff1b\u5de5\u5177\u53ef\u9010\u6b21\u8986"
+        "\u76d6\u4e3a auto\u3001low\u3001medium\u3001high\u3001xhigh \u6216 max\u3002auto \u4e0d\u53d1\u9001\u8d28"
+        "\u91cf\u53c2\u6570\uff1bxhigh/max \u53ef\u80fd\u589e\u52a0\u8d39\u7528\u4e0e\u8017\u65f6\u3002",
     ),
-    "image_generation_output_format": ("图片输出格式", "原创图片发送前要求供应商返回的图片格式。"),
+    "image_generation_output_format": (
+        "\u56fe\u7247\u8f93\u51fa\u683c\u5f0f",
+        "\u751f\u56fe\u4e0e\u7f16\u8f91\u7684\u9ed8\u8ba4\u8f93\u51fa\u683c\u5f0f\uff1b\u5de5\u5177\u53ef\u9010"
+        "\u6b21\u9009\u62e9 PNG\u3001JPEG \u6216 WebP\u3002\u900f\u660e\u80cc\u666f\u4e0d\u53ef\u4f7f\u7528 JPEG"
+        "\u3002",
+    ),
     "image_generation_output_compression": (
         "图片输出压缩率",
-        "JPEG 与 WebP 原创图片输出使用的压缩百分比。",
+        "\u751f\u56fe\u4e0e\u7f16\u8f91\u7684\u9ed8\u8ba4 JPEG/WebP \u538b\u7f29\u767e\u5206\u6bd4\uff080\u2013100"
+        "\uff09\uff0c\u5de5\u5177\u53ef\u9010\u6b21\u8986\u76d6\uff1bPNG \u4e0d\u53d1\u9001\u538b\u7f29\u53c2\u6570"
+        "\u3002",
     ),
     "eval_request_timeout": ("评估请求超时", "关系评估模型单次请求的超时时间（秒）。"),
     "relationship_eval_batch_size": (

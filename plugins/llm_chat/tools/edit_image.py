@@ -21,6 +21,9 @@ from ._image_provider import (
     ImageQuality,
     ImageProvider,
     ModelResolver,
+    ImageBackground,
+    ImageComplexity,
+    ImageOutputFormat,
     image_provider_extra,
     image_response_bytes,
     image_request_options,
@@ -33,13 +36,15 @@ from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current
 
 @dataclass(slots=True)
 class ImageEditToolContext:
-    """Runtime dependencies and fixed provider policy for image edits."""
+    """Runtime dependencies and configured defaults for image edits."""
 
     resolve_model: ModelResolver
     edit: ImageProvider
     warn: WarningSink
     timeout_seconds: float
     quality: ImageQuality
+    output_format: ImageOutputFormat
+    output_compression: int
     semaphore: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
 
 
@@ -56,6 +61,11 @@ def register_edit_image(
         reference_image_refs: list[str] = cast(list[str], None),
         size: ImageSize = DEFAULT_IMAGE_SIZE,
         use_persona_reference: bool = False,
+        quality: ImageQuality | None = None,
+        background: ImageBackground = "auto",
+        output_format: ImageOutputFormat | None = None,
+        output_compression: int | None = None,
+        complexity: ImageComplexity | None = None,
     ) -> dict[str, JSONType]:
         """Edit an authorized source image and prepare its result without sending it.
 
@@ -77,14 +87,33 @@ def register_edit_image(
             prompt: Complete task instructions and ordered image roles, at most 32000 characters.
             source_image_ref: Required current-generation source image_ref.
             reference_image_refs: Zero to four current-generation visual reference image_refs.
-            size: Keep auto unless exact pixels were requested: 1024x1024, 1536x1024, or 1024x1536.
+            size: Choose auto, square 1024x1024, landscape 1536x1024, or portrait 1024x1536 according to the task;
+                use auto when the task does not benefit from a fixed canvas.
             use_persona_reference: Upload the current persona's configured identity reference.
+            quality: Per-call quality override. Omit to inherit configured quality; auto omits the provider field.
+                xhigh and max can cost more and take longer than the other quality levels.
+            background: auto lets the provider decide; opaque requests a solid background; transparent requires
+                PNG or WebP output.
+            output_format: Omit to inherit the configured format; otherwise request PNG, JPEG, or WebP.
+            output_compression: Omit to inherit configured compression for JPEG/WebP; explicit values are 0-100.
+                Compression is not valid for PNG.
+            complexity: Optional low, medium, or high detail/computation preference; omit for the provider default.
         """
         inputs = current_image_inputs()
         if inputs is None:
             raise DeliveryError("image editing is unavailable outside the current llm_chat generation")
         normalized_prompt = normalize_image_prompt(prompt)
-        options = image_request_options(size, runtime.quality)
+        options = image_request_options(
+            size,
+            quality,
+            background,
+            output_format,
+            output_compression,
+            complexity,
+            default_quality=runtime.quality,
+            default_output_format=runtime.output_format,
+            default_output_compression=runtime.output_compression,
+        )
         try:
             await inputs.bind_media_requirements(session)
             source = await inputs.resolve(session, source_image_ref, purpose="edit")

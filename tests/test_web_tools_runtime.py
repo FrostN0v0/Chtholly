@@ -15,7 +15,7 @@ from typing import Any, cast
 import asyncio
 from hashlib import sha256
 from pathlib import Path
-from datetime import datetime, timezone as datetime_timezone, timedelta
+from datetime import UTC, datetime, timezone as datetime_timezone, timedelta
 from functools import partial
 import importlib
 from contextlib import contextmanager, asynccontextmanager
@@ -1136,6 +1136,133 @@ async def test_generate_image_uses_dedicated_model_and_confirms_delivery(
     _assert_registry_matches(baseline)
 
 
+def test_image_request_options_precedence_and_validation() -> None:
+    from plugins.llm_chat.core.delivery import DeliveryError
+    from plugins.llm_chat.tools._image_provider import image_request_options
+
+    assert image_request_options(
+        "auto",
+        None,
+        "auto",
+        None,
+        None,
+        None,
+        default_quality="high",
+        default_output_format="webp",
+        default_output_compression=82,
+    ) == {
+        "quality": "high",
+        "output_format": "webp",
+        "output_compression": 82,
+    }
+    assert image_request_options(
+        "1536x1024",
+        "auto",
+        "opaque",
+        "png",
+        None,
+        "high",
+        default_quality="high",
+        default_output_format="webp",
+        default_output_compression=82,
+    ) == {
+        "size": "1536x1024",
+        "background": "opaque",
+        "output_format": "png",
+        "complexity": "high",
+    }
+    assert image_request_options(
+        "auto",
+        "xhigh",
+        "transparent",
+        "webp",
+        0,
+        None,
+        default_quality="high",
+        default_output_format="webp",
+        default_output_compression=82,
+    ) == {
+        "quality": "xhigh",
+        "background": "transparent",
+        "output_format": "webp",
+        "output_compression": 0,
+    }
+
+    with pytest.raises(DeliveryError, match="transparent background"):
+        image_request_options(
+            "auto",
+            None,
+            "transparent",
+            "jpeg",
+            None,
+            None,
+            default_quality="high",
+            default_output_format="webp",
+            default_output_compression=82,
+        )
+    with pytest.raises(DeliveryError, match="integer between 0 and 100"):
+        image_request_options(
+            "auto",
+            None,
+            "auto",
+            "webp",
+            True,
+            None,
+            default_quality="high",
+            default_output_format="webp",
+            default_output_compression=82,
+        )
+    with pytest.raises(DeliveryError, match="integer between 0 and 100"):
+        image_request_options(
+            "auto",
+            None,
+            "auto",
+            "webp",
+            101,
+            None,
+            default_quality="high",
+            default_output_format="webp",
+            default_output_compression=82,
+        )
+
+
+@pytest.mark.asyncio
+async def test_native_image_tool_parameters_accept_per_call_controls(
+    local_modules: SimpleNamespace,
+) -> None:
+    from jsonschema import Draft202012Validator
+
+    async with _temporary_plugin(
+        config={"image_generation_model": "image", "tts_enabled": False, "allowed_commands": []},
+        module_path=_TOOL_RUNTIME_PATH,
+    ) as harness:
+        del harness
+        generate_schema = Draft202012Validator(available_functions["generate_image"][1].parameters)
+        edit_schema = Draft202012Validator(available_functions["edit_image"][1].parameters)
+        generate_schema.validate(
+            {
+                "prompt": "A lantern over a quiet lake",
+                "size": "1536x1024",
+                "quality": "max",
+                "background": "transparent",
+                "output_format": "webp",
+                "output_compression": 0,
+                "complexity": "high",
+            }
+        )
+        edit_schema.validate(
+            {
+                "prompt": "Replace the sky",
+                "source_image_ref": "image_source",
+                "quality": "xhigh",
+                "background": "opaque",
+                "output_format": "png",
+                "complexity": "low",
+            }
+        )
+        assert not generate_schema.is_valid({"prompt": "A bird", "output_compression": True})
+
+
 @pytest.mark.asyncio
 async def test_generate_image_sends_persona_reference_bytes_to_image_model(
     local_modules: SimpleNamespace,
@@ -1271,7 +1398,12 @@ async def test_generate_image_sends_persona_reference_bytes_to_image_model(
             await _tool_callable(runtime, "send_msg")(session, [{"type": "media", "media_ref": edited["media_ref"]}])
         assert wire_images == [[persona_bytes], [source_bytes, persona_bytes]]
         assert wire_prompts == ["A portrait in a snowy forest", "Replace the source subject with the persona"]
-        assert all(fields == {"model", "prompt", "n", "image[]"} for fields in wire_fields)
+        assert {"model", "prompt", "n", "image[]"}.issubset(wire_fields[0])
+        assert {"model", "prompt", "n", "image[]"}.issubset(wire_fields[1])
+        assert requests[0]["output_format"] == "webp"
+        assert requests[0]["output_compression"] == 90
+        assert requests[1]["output_format"] == "webp"
+        assert requests[1]["output_compression"] == 90
         assert state.confirmed_media_deliveries == 3
 
         missing = ImageInputs(attachment_root=tmp_path / "audit")
@@ -1494,6 +1626,8 @@ async def test_edit_image_uses_exact_source_and_captured_reference_then_audits_r
         assert request["model"] == "openai/gpt-image-2"
         assert request["api_base"] == "https://images.example.com/v1"
         assert request["quality"] == "high"
+        assert request["output_format"] == "webp"
+        assert request["output_compression"] == 90
         assert request["max_retries"] == 0
         assert reference_ref not in cast(str, request["prompt"])
         assert len(session.sent) == 1
@@ -1797,7 +1931,7 @@ async def test_get_local_time_returns_deterministic_local_and_iana_time(
     ) as harness:
         runtime = harness.module
         target = _tool_callable(runtime, "get_local_time")
-        base = datetime(2026, 8, 7, 4, 5, 6, tzinfo=datetime_timezone.utc)
+        base = datetime(2026, 8, 7, 4, 5, 6, tzinfo=UTC)
         local_zone = datetime_timezone(timedelta(hours=8), "CST")
 
         def fixed_now(zone: Any) -> datetime:
@@ -4203,8 +4337,8 @@ async def test_native_workshop_tools_reject_untrusted_and_closed_contexts_before
     from contextlib import nullcontext
 
     from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
-    from plugins.llm_chat.tools._workshop import WorkshopToolContext
     from plugins.llm_chat.tools.workshop import register_workshop_tools
+    from plugins.llm_chat.tools._workshop import WorkshopToolContext
 
     service_calls = []
 
@@ -4305,9 +4439,9 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
     from plugins.llm_chat.agno_compat import agno_tool_call_limit_scope
     from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
     from plugins.plugin_workshop.config import WorkshopConfig
+    from plugins.llm_chat.tools.workshop import register_workshop_tools
     from plugins.plugin_workshop.service import PluginWorkshopService
     from plugins.llm_chat.tools._workshop import WorkshopToolContext
-    from plugins.llm_chat.tools.workshop import register_workshop_tools
     from utils.plugin_workshop_core.models import Actor
     from utils.plugin_workshop_sandbox.docker import DockerSandbox
 
@@ -4526,7 +4660,7 @@ async def test_native_reminder_create_persists_and_continues_generation(
     from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
     from plugins.llm_chat.reminders.tool import register_reminder_tools
 
-    due = datetime.now(datetime_timezone.utc) + timedelta(hours=1)
+    due = datetime.now(UTC) + timedelta(hours=1)
     payloads = _install_completion_script(
         monkeypatch,
         [
@@ -4600,7 +4734,7 @@ async def test_native_reminder_resolve_survives_continuation_and_service_settlem
     from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
     from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 
-    now = datetime.now(datetime_timezone.utc)
+    now = datetime.now(UTC)
     next_due = (now + timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)
     request = {"action": "resolve", "decision": decision}
     if decision == "continue":
@@ -5404,7 +5538,7 @@ async def test_historical_summaries_never_become_executable_tool_arguments(
         [
             replace(
                 event,
-                started_at=datetime(2026, 1, 1, tzinfo=datetime_timezone.utc) + timedelta(seconds=event.attempt),
+                started_at=datetime(2026, 1, 1, tzinfo=UTC) + timedelta(seconds=event.attempt),
                 duration_ms=(5 - event.sequence) * 10,
             )
             for event in trace.events

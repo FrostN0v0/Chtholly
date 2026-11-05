@@ -186,7 +186,16 @@ def project_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> d
             "prompt": compact_text(arguments.get("prompt"), MAX_RESULT_TEXT),
             "has_source": bool(arguments.get("source_image_ref")),
             "reference_count": len(normalized_references),
-            **selected_arguments(arguments, "size", "use_persona_reference"),
+            **selected_arguments(
+                arguments,
+                "size",
+                "use_persona_reference",
+                "background",
+                "quality",
+                "output_format",
+                "output_compression",
+                "complexity",
+            ),
         }
     if tool_name == "prepare_audio":
         return selected_arguments(arguments, "context")
