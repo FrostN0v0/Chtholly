@@ -155,7 +155,7 @@ function bridgeApi(url, options, signal) {
   if (signal.aborted || !pageActive) return Promise.reject(abortError());
   if (bridgeRequests.size >= 64) return Promise.reject(new Error("读取请求过多，请稍后重试。"));
   const id = crypto.randomUUID();
-  const timeout = options.method === "GET" ? 30000 : 320000;
+  const timeout = options.method === "GET" ? (options.responseType === "blob" ? 90000 : 30000) : 320000;
   return new Promise((resolve, reject) => {
     const onAbort = () => pending.finish(abortError());
     const pending = {
@@ -907,7 +907,7 @@ const attachmentQueue = new Set();
 const attachmentConsumers = new WeakMap();
 const attachmentThumbs = new Set();
 const imageTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
-const maxImageBytes = 6 * 1024 * 1024;
+const maxImageBytes = 10 * 1024 * 1024;
 const maxAttachmentBytes = 24 * 1024 * 1024;
 const maxAttachmentEntries = 24;
 let attachmentLoads = 0;

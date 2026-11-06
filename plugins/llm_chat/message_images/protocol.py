@@ -13,7 +13,7 @@ from satori.parser import Element as RawElement, parse
 
 from .source import MessageImageSource
 from ..web.policy import URL_MAX_CHARS, normalize_public_url
-from ..core.image_source import IMAGE_FETCH_MAX_BYTES, _decode_inline_base64, raw_to_image_data_url
+from ..core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES, _decode_inline_base64, raw_to_image_data_url
 from ..web.reference_capture import _fetch_public_direct_image
 from ..conversation_journal.projection import project, incoming_message_elements
 
@@ -195,7 +195,9 @@ async def _download(account: Account, source_url: str) -> bytes | None:
         or endpoint.password is not None
     ):
         return None
-    async with ClientSession(timeout=ClientTimeout(total=15), trust_env=False, auto_decompress=True) as client:
+    async with ClientSession(
+        timeout=ClientTimeout(total=IMAGE_FETCH_TIMEOUT), trust_env=False, auto_decompress=True
+    ) as client:
         async with client.get(endpoint, allow_redirects=False) as response:
             if not 200 <= response.status < 300:
                 return None

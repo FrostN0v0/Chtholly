@@ -12,6 +12,7 @@ from entari_plugin_database import get_session
 from .cache import MessageImageCache, MessageImageCacheError
 from .source import MessageImageSource
 from .protocol import fetch_message_image
+from ..core.image_source import IMAGE_FETCH_TIMEOUT
 from ..image_resources.store import load_message_image
 from ..conversation_journal.store import authorize_message_image
 
@@ -35,7 +36,7 @@ class MessageImageReader:
         cache: MessageImageCache | None = None,
         fetcher: ImageLoader = fetch_message_image,
         legacy_loader: ImageLoader | None = None,
-        timeout: float = 22.0,
+        timeout: float = IMAGE_FETCH_TIMEOUT + 15.0,
     ) -> None:
         self._factory = session_factory or get_session
         self._cache = cache or MessageImageCache(session_factory=self._factory)

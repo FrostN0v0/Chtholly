@@ -17,7 +17,7 @@ from ..web.policy import WebAccessError, normalize_public_url
 from ._registration import register_tool
 from ..core.delivery import DeliveryError
 from ..prepared_media import prepare_media, ensure_media_capacity
-from ..core.image_source import IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
+from ..core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
 from ..web.public_resolver import PublicResolver
 
 WarningSink = Callable[[str], object]
@@ -51,7 +51,7 @@ def _normalize_inline_source(source: str) -> str:
     return f"base64://{''.join(source.split())}"
 
 
-async def fetch_public_media(source: str, *, max_bytes: int) -> bytes:
+async def fetch_public_media(source: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
     """Fetch bounded bytes with public-only pinned DNS and validated redirects."""
 
     try:
@@ -64,7 +64,7 @@ async def fetch_public_media(source: str, *, max_bytes: int) -> bytes:
         async with ClientSession(
             connector=connector,
             connector_owner=True,
-            timeout=ClientTimeout(total=15.0),
+            timeout=ClientTimeout(total=timeout),
             auto_decompress=True,
             cookie_jar=DummyCookieJar(),
             trust_env=False,
@@ -133,9 +133,9 @@ def register_prepare_external_media(
         """Prepare one public image, audio, video, or file without sending it.
 
         The source must be a direct public HTTP(S) URL. Images also accept bounded JPEG, PNG, WebP, or GIF
-        base64 data (data:image/...;base64, base64://, or raw base64). Public images are limited to 6 MiB;
-        audio, video, and files to 10 MiB. Audio/video bytes must match their requested media kind. Files are
-        inert attachments. No local paths, private URLs, credentials, or unchecked protocol URLs are allowed.
+        base64 data (data:image/...;base64, base64://, or raw base64). Each item is limited to 10 MiB.
+        Audio/video bytes must match their requested media kind. Files are inert attachments.
+        No local paths, private URLs, credentials, or unchecked protocol URLs are allowed.
         This tool does not search or inspect media. Use prepare_image for registered local reaction images.
         Pass the returned media_ref to send_msg in the desired message position.
 
@@ -157,6 +157,7 @@ def register_prepare_external_media(
             data = await fetch_public_media(
                 candidate,
                 max_bytes=IMAGE_FETCH_MAX_BYTES if kind == "image" else _MAX_MEDIA_BYTES,
+                timeout=IMAGE_FETCH_TIMEOUT if kind == "image" else 15.0,
             )
         elif kind == "image":
             data = await fetch_image_bytes(session, _normalize_inline_source(candidate))

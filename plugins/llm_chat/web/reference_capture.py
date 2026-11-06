@@ -12,11 +12,10 @@ from .policy import WebAccessError, normalize_public_url
 from .screenshot import DEFAULT_SCREENSHOT_WIDTH, capture_public_page_screenshot
 from .public_resolver import PublicResolver
 from .screenshot_models import WebScreenshotError
-from ..core.image_source import IMAGE_FETCH_MAX_BYTES, raw_to_image_data_url
+from ..core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES, raw_to_image_data_url
 
 _MAX_REDIRECTS = 6
 _RESPONSE_CHUNK_BYTES = 64 * 1024
-_DIRECT_IMAGE_TIMEOUT_SECONDS = 15.0
 _ALLOWED_METHOD = "GET"
 
 
@@ -38,7 +37,7 @@ async def _fetch_public_direct_image(url: str) -> tuple[bytes, str] | None:
     current_url = normalize_public_url(url)
     resolver = PublicResolver()
     connector = TCPConnector(resolver=resolver, use_dns_cache=True)
-    timeout = ClientTimeout(total=_DIRECT_IMAGE_TIMEOUT_SECONDS)
+    timeout = ClientTimeout(total=IMAGE_FETCH_TIMEOUT)
     try:
         async with ClientSession(
             connector=connector,

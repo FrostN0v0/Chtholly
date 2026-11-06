@@ -1056,14 +1056,16 @@ async def test_fetch_image_bytes_supports_inline_and_remote_sources():
 
 
 @pytest.mark.asyncio
-async def test_fetch_image_bytes_enforces_limit_for_every_source():
-    oversized = b"0" * (IMAGE_FETCH_MAX_BYTES + 1)
-    encoded = base64.b64encode(oversized).decode("ascii")
-    session = cast(Session, _ImageSession(None, None, {"local://large": oversized}))
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+async def test_fetch_image_bytes_enforces_limit_for_every_source(offset: int):
+    data = b"0" * (IMAGE_FETCH_MAX_BYTES + offset)
+    encoded = base64.b64encode(data).decode("ascii")
+    session = cast(Session, _ImageSession(None, None, {"local://large": data}))
+    expected = data if offset <= 0 else None
 
-    assert await fetch_image_bytes(session, f"data:image/png;base64,{encoded}") is None
-    assert await fetch_image_bytes(session, f"base64://{encoded}") is None
-    assert await fetch_image_bytes(session, "local://large") is None
+    assert await fetch_image_bytes(session, f"data:image/png;base64,{encoded}") == expected
+    assert await fetch_image_bytes(session, f"base64://{encoded}") == expected
+    assert await fetch_image_bytes(session, "local://large") == expected
 
 
 @pytest.mark.asyncio
@@ -1075,7 +1077,7 @@ async def test_fetch_image_bytes_rejects_malformed_inline_and_download_timeout(
             await asyncio.sleep(1)
             return _PNG_BYTES
 
-    monkeypatch.setattr(image_source_module, "_IMAGE_FETCH_TIMEOUT", 0.001)
+    monkeypatch.setattr(image_source_module, "IMAGE_FETCH_TIMEOUT", 0.001)
 
     assert await fetch_image_bytes(cast(Session, SlowSession()), "data:image/png,AAAA") is None
     assert await fetch_image_bytes(cast(Session, SlowSession()), "data:image/png;base64,!!!!") is None

@@ -1,7 +1,7 @@
 "use strict";
 
 const API_ROOT = "/api/llm-chat/memes";
-const IMAGE_MAX_BYTES = 6 * 1024 * 1024;
+const IMAGE_MAX_BYTES = 10 * 1024 * 1024;
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const bridgeOrigin = new URL(document.URL).origin;
 const inFrame = window.parent !== window;
@@ -229,7 +229,7 @@ async function request(path = "", options = {}) {
   const url = apiUrl(path);
   const method = (options.method || "GET").toUpperCase();
   if (!["GET", "POST", "PATCH", "DELETE"].includes(method)) throw new Error("不支持的表情请求方法");
-  const timeout = method === "GET" ? 30000 : 320000;
+  const timeout = method === "GET" ? (options.responseType === "blob" ? 90000 : 30000) : 320000;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), timeout + 10000);
   const signal = AbortSignal.any([
@@ -695,7 +695,7 @@ function addUploadFiles(files) {
       return;
     }
     if (file.size > IMAGE_MAX_BYTES) {
-      showToast("图片超过 6 MiB", file.name, true);
+      showToast("图片超过 10 MiB", file.name, true);
       return;
     }
     state.uploads.push({

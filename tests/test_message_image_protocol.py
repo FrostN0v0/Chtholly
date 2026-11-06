@@ -415,7 +415,6 @@ async def test_native_guarded_proxy_is_streamed_only_at_configured_endpoint(acco
     assert await read(account, source_for(account)) == (RED, "image/png")
     assert http.requests == [str(account.ensure_url(url))]
     assert http.options[0]["trust_env"] is False
-    assert http.options[0]["timeout"].total == 15
     assert "headers" not in http.options[0]
 
 

@@ -9,8 +9,8 @@ import binascii
 
 from arclet.entari import Image, Session
 
-_IMAGE_FETCH_TIMEOUT = 15.0
-IMAGE_FETCH_MAX_BYTES = 6 * 1024 * 1024
+IMAGE_FETCH_TIMEOUT = 60.0
+IMAGE_FETCH_MAX_BYTES = 10 * 1024 * 1024
 _IMAGE_BASE64_MAX_CHARS = ((IMAGE_FETCH_MAX_BYTES + 2) // 3) * 4
 
 
@@ -57,7 +57,7 @@ async def fetch_image_bytes(session: Session, src: str) -> bytes | None:
     if src.startswith("base64://"):
         return _decode_inline_base64(src[9:])
     try:
-        data = await asyncio.wait_for(session.download(src), timeout=_IMAGE_FETCH_TIMEOUT)
+        data = await asyncio.wait_for(session.download(src), timeout=IMAGE_FETCH_TIMEOUT)
     except Exception:
         return None
     if not isinstance(data, bytes) or len(data) > IMAGE_FETCH_MAX_BYTES:

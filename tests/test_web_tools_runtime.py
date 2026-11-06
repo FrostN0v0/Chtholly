@@ -3326,7 +3326,7 @@ async def test_web_research_keeps_tool_headroom_for_external_image_delivery(
     factory = _MockClientFactory(local_modules.web_access.ExaWebClient, handler)
     session = _DeliveryToolSession()
 
-    async def fetch_image(source: str, *, max_bytes: int) -> bytes:
+    async def fetch_image(source: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
         assert source == "https://images.example.com/latest-skin.png"
         return _PNG_BYTES
 
@@ -3458,7 +3458,7 @@ async def test_explicit_missing_image_request_retries_with_tools_instead_of_clai
     factory = _MockClientFactory(local_modules.web_access.ExaWebClient, handler)
     session = _DeliveryToolSession()
 
-    async def fetch_image(source: str, *, max_bytes: int) -> bytes:
+    async def fetch_image(source: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
         assert source == "https://images.example.com/dumpling.png"
         return _PNG_BYTES
 

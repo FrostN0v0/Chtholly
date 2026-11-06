@@ -25,7 +25,7 @@ from .core.tool_trace import ToolTraceRecorder
 from .tools._delivery import send_with_delivery
 from .core.agent_trace import AgentEventDraft, AgentTurnRecorder
 from .tools._rendering import prepare_image_bytes
-from .core.image_source import IMAGE_FETCH_MAX_BYTES
+from .core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES
 from .core.native_images import extract_native_images
 from .core.media_delivery import strip_media_unavailable_marker
 from .core.prose_linebreaks import prose_layout_error
@@ -164,7 +164,7 @@ class ActiveChatTurn:
             if image.content is not None:
                 data.append(image.content)
             elif image.url is not None:
-                raw = await fetch_public_media(image.url, max_bytes=IMAGE_FETCH_MAX_BYTES)
+                raw = await fetch_public_media(image.url, max_bytes=IMAGE_FETCH_MAX_BYTES, timeout=IMAGE_FETCH_TIMEOUT)
                 data.append(raw)
             else:
                 raise DeliveryError("Native image has no usable content")
