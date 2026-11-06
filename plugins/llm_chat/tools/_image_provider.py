@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, Protocol
+from typing import Any, Protocol
 from collections.abc import Mapping, Callable, Sequence, Awaitable
 
 from arclet.entari import Session
 
+from ._svg_output import decode_svg_source
 from ..core.delivery import DeliveryError
 from ..core.image_source import fetch_image_bytes
+from ..core.image_options import (
+    ImageSize,
+    ImageQuality,
+    ImageBackground,
+    ImageComplexity,
+    ImageOutputFormat,
+    validate_image_options,
+)
 from ..core.native_images import normalize_native_image
-
-ImageSize = Literal["auto", "1024x1024", "1536x1024", "1024x1536"]
-ImageQuality = Literal["auto", "low", "medium", "high", "xhigh", "max"]
-ImageBackground = Literal["auto", "opaque", "transparent"]
-ImageOutputFormat = Literal["png", "jpeg", "webp"]
-ImageComplexity = Literal["low", "medium", "high"]
 
 MAX_IMAGE_PROMPT_CHARS = 32_000
 DEFAULT_IMAGE_SIZE: ImageSize = "auto"
@@ -73,43 +76,29 @@ def image_request_options(
     default_quality: ImageQuality,
     default_output_format: ImageOutputFormat,
     default_output_compression: int,
+    default_svg_model: str | None = None,
+    frame_count: int | None = None,
+    frame_duration_ms: int | None = None,
+    operation: str = "generate",
 ) -> dict[str, object]:
     """Resolve per-call image controls against runtime defaults and validate their combination.
 
     ``None`` quality/format/compression values inherit runtime defaults. Explicit ``auto`` values
     are omitted from the provider request. Compression is meaningful only for JPEG and WebP;
-    PNG requests with an explicit compression are rejected rather than silently downgraded.
+    PNG, GIF and SVG requests with explicit compression are rejected rather than silently downgraded.
     """
 
-    if size not in {"auto", "1024x1024", "1536x1024", "1024x1536"}:
-        raise DeliveryError("size must be auto, 1024x1024, 1536x1024, or 1024x1536")
-
     selected_quality = default_quality if quality is None else quality
-    if selected_quality not in {"auto", "low", "medium", "high", "xhigh", "max"}:
-        raise DeliveryError("image quality must be auto, low, medium, high, xhigh, or max")
-
-    if background not in {"auto", "opaque", "transparent"}:
-        raise DeliveryError("image background must be auto, opaque, or transparent")
 
     selected_format = default_output_format if output_format is None else output_format
-    if selected_format not in {"png", "jpeg", "webp"}:
-        raise DeliveryError("image output format must be png, jpeg, or webp")
 
     explicit_compression = output_compression is not None
     if explicit_compression:
-        compression = normalize_output_compression(output_compression)
-        if selected_format == "png":
-            raise DeliveryError("image output compression requires jpeg or webp output")
+        compression = output_compression
     elif selected_format in {"jpeg", "webp"}:
-        compression = normalize_output_compression(default_output_compression)
+        compression = default_output_compression
     else:
         compression = None
-
-    if background == "transparent" and selected_format == "jpeg":
-        raise DeliveryError("transparent background requires png or webp output")
-
-    if complexity is not None and complexity not in {"low", "medium", "high"}:
-        raise DeliveryError("image complexity must be low, medium, or high")
 
     options: dict[str, object] = {}
     if size != "auto":
@@ -123,15 +112,17 @@ def image_request_options(
         options["output_compression"] = compression
     if complexity is not None:
         options["complexity"] = complexity
+    if frame_count is not None:
+        options["frame_count"] = frame_count
+    if frame_duration_ms is not None:
+        options["frame_duration_ms"] = frame_duration_ms
+    if selected_format == "svg" and default_svg_model is not None:
+        options["svg_model"] = default_svg_model
+    try:
+        validate_image_options(options, operation=operation)
+    except ValueError as exc:
+        raise DeliveryError(str(exc)) from None
     return options
-
-
-def normalize_output_compression(value: int) -> int:
-    """Validate provider compression as an integer percentage."""
-
-    if type(value) is not int or not 0 <= value <= 100:
-        raise DeliveryError("image output compression must be an integer between 0 and 100")
-    return value
 
 
 def _first_image_source(response: object) -> str:
@@ -148,19 +139,25 @@ def _first_image_source(response: object) -> str:
     raise DeliveryError("image provider returned an unsupported image source")
 
 
-async def image_response_bytes(session: Session, response: object) -> bytes:
-    """Decode one safe bounded image from a LiteLLM image response."""
+async def image_response_bytes(
+    session: Session, response: object, *, output_format: ImageOutputFormat | None = None
+) -> bytes:
+    """Decode one bounded provider result without flattening animated image bytes."""
 
-    image = normalize_native_image(_first_image_source(response))
+    source = _first_image_source(response)
+    if output_format == "svg":
+        return decode_svg_source(source)
+    image = normalize_native_image(source)
     if image is None:
         raise DeliveryError("image provider output is invalid or exceeds the delivery size limit")
-    if image.content is not None:
-        return bytes(image.content)
-    if image.url is not None:
+    data = bytes(image.content) if image.content is not None else None
+    if data is None and image.url is not None:
         data = await fetch_image_bytes(session, image.url)
-        if data is not None:
-            return data
-    raise DeliveryError("image provider output could not be downloaded safely")
+    if data is None:
+        raise DeliveryError("image provider output could not be downloaded safely")
+    if output_format == "gif" and not data.startswith((b"GIF87a", b"GIF89a")):
+        raise DeliveryError("image provider did not return the requested GIF format")
+    return data
 
 
 def image_provider_extra(config: ImageModelConfig) -> dict[str, object]:
@@ -172,18 +169,12 @@ def image_provider_extra(config: ImageModelConfig) -> dict[str, object]:
 
 __all__ = [
     "DEFAULT_IMAGE_SIZE",
-    "ImageBackground",
-    "ImageComplexity",
     "ImageModelConfig",
-    "ImageOutputFormat",
     "ImageProvider",
-    "ImageQuality",
-    "ImageSize",
     "MAX_IMAGE_PROMPT_CHARS",
     "ModelResolver",
     "image_provider_extra",
     "image_response_bytes",
     "normalize_image_prompt",
     "image_request_options",
-    "normalize_output_compression",
 ]

@@ -180,6 +180,11 @@ _CONFIG_SCHEMA_TEXT = {
         "图片生成与编辑模型",
         "原创图片生成和当前图片编辑使用的独立模型别名；留空时不注册 generate_image 与 edit_image 工具。",
     ),
+    "image_generation_svg_model": (
+        "SVG 作者模型",
+        "仅 SVG 输出使用的官方作者模型 ID，默认 gpt-6.1-sol；与图片模型共用接口和凭证，不复用聊天模型。"
+        "SVG 写作会额外消耗作者模型；设为 null 时省略选择，但部分账户要求显式指定。",
+    ),
     "image_generation_timeout": ("图片生成与编辑超时", "单次图片生成或编辑请求的最长等待时间（秒）。"),
     "image_generation_quality": (
         "\u56fe\u7247\u751f\u6210\u4e0e\u7f16\u8f91\u8d28\u91cf",
@@ -189,15 +194,12 @@ _CONFIG_SCHEMA_TEXT = {
     ),
     "image_generation_output_format": (
         "\u56fe\u7247\u8f93\u51fa\u683c\u5f0f",
-        "\u751f\u56fe\u4e0e\u7f16\u8f91\u7684\u9ed8\u8ba4\u8f93\u51fa\u683c\u5f0f\uff1b\u5de5\u5177\u53ef\u9010"
-        "\u6b21\u9009\u62e9 PNG\u3001JPEG \u6216 WebP\u3002\u900f\u660e\u80cc\u666f\u4e0d\u53ef\u4f7f\u7528 JPEG"
-        "\u3002",
+        "生图与编辑的默认格式：PNG、JPEG、WebP 或 GIF；生成工具还可逐次选择 SVG 原文件，但 SVG 不支持编辑或参考图。"
+        "GIF 保留动画，JPEG 不支持透明背景。",
     ),
     "image_generation_output_compression": (
         "图片输出压缩率",
-        "\u751f\u56fe\u4e0e\u7f16\u8f91\u7684\u9ed8\u8ba4 JPEG/WebP \u538b\u7f29\u767e\u5206\u6bd4\uff080\u2013100"
-        "\uff09\uff0c\u5de5\u5177\u53ef\u9010\u6b21\u8986\u76d6\uff1bPNG \u4e0d\u53d1\u9001\u538b\u7f29\u53c2\u6570"
-        "\u3002",
+        "生图与编辑的默认 JPEG/WebP 压缩百分比（0–100），工具可逐次覆盖；PNG、GIF、SVG 不发送压缩参数。",
     ),
     "eval_request_timeout": ("评估请求超时", "关系评估模型单次请求的超时时间（秒）。"),
     "relationship_eval_batch_size": (

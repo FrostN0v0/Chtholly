@@ -14,6 +14,8 @@ from collections.abc import Mapping, Sequence
 import httpx
 from openai import AsyncOpenAI
 
+from ..core.image_options import validate_image_options
+
 _ALLOWED_OPTIONS: Final[frozenset[str]] = frozenset(
     {
         "model",
@@ -30,6 +32,9 @@ _ALLOWED_OPTIONS: Final[frozenset[str]] = frozenset(
         "output_format",
         "output_compression",
         "complexity",
+        "frame_count",
+        "frame_duration_ms",
+        "svg_model",
         "default_headers",
         "extra_headers",
         "organization",
@@ -38,11 +43,6 @@ _ALLOWED_OPTIONS: Final[frozenset[str]] = frozenset(
     }
 )
 
-_QUALITY_VALUES: Final[frozenset[str]] = frozenset({"auto", "low", "medium", "high", "xhigh", "max"})
-_BACKGROUND_VALUES: Final[frozenset[str]] = frozenset({"auto", "opaque", "transparent"})
-_FORMAT_VALUES: Final[frozenset[str]] = frozenset({"png", "jpeg", "webp"})
-_COMPLEXITY_VALUES: Final[frozenset[str]] = frozenset({"low", "medium", "high"})
-_SIZE_VALUES: Final[frozenset[str]] = frozenset({"auto", "1024x1024", "1536x1024", "1024x1536"})
 _ClientMetadata = tuple[
     str | None,
     float | httpx.Timeout | None,
@@ -104,15 +104,6 @@ def _reject_unknown(options: Mapping[str, object]) -> None:
         raise OpenAIImageAdapterError(f"unsupported image provider options: {', '.join(unknown)}")
 
 
-def _string_option(options: Mapping[str, object], key: str, *, allowed: frozenset[str] | None = None) -> str | None:
-    value = options.get(key)
-    if value is None:
-        return None
-    if not isinstance(value, str):
-        raise OpenAIImageAdapterError(f"{key} must be a string")
-    if allowed is not None and value not in allowed:
-        raise OpenAIImageAdapterError(f"unsupported {key} value")
-    return value
 
 
 def _model_name(value: object) -> str:
@@ -135,8 +126,16 @@ def _headers(value: object, key: str) -> Mapping[str, str] | None:
 
 def _common_request(
     options: Mapping[str, object],
+    *,
+    operation: str,
 ) -> tuple[dict[str, object], str | None, str | None, Mapping[str, str] | None, _ClientMetadata]:
     _reject_unknown(options)
+    try:
+        validate_image_options(options, operation=operation)
+    except ValueError as exc:
+        raise OpenAIImageAdapterError(str(exc)) from exc
+    if operation == "generate" and options.get("image") is not None:
+        raise OpenAIImageAdapterError("image uploads are only supported for image edits")
     prompt = options.get("prompt")
     if not isinstance(prompt, str) or not prompt:
         raise OpenAIImageAdapterError("prompt must be a non-empty string")
@@ -155,18 +154,11 @@ def _common_request(
     if type(n) is not int or n != 1:
         raise OpenAIImageAdapterError("image requests require n=1")
 
-    size = _string_option(options, "size", allowed=_SIZE_VALUES)
-    quality = _string_option(options, "quality", allowed=_QUALITY_VALUES)
-    background = _string_option(options, "background", allowed=_BACKGROUND_VALUES)
-    output_format = _string_option(options, "output_format", allowed=_FORMAT_VALUES)
-    complexity = _string_option(options, "complexity", allowed=_COMPLEXITY_VALUES)
+    size = options.get("size")
+    quality = options.get("quality")
+    background = options.get("background")
+    output_format = options.get("output_format")
     compression = options.get("output_compression")
-    if compression is not None and (type(compression) is not int or not 0 <= compression <= 100):
-        raise OpenAIImageAdapterError("output_compression must be an integer between 0 and 100")
-    if output_format == "png" and compression is not None:
-        raise OpenAIImageAdapterError("output_compression is only supported for jpeg or webp output")
-    if background == "transparent" and output_format == "jpeg":
-        raise OpenAIImageAdapterError("transparent image output cannot use jpeg")
 
     timeout = options.get("timeout")
     if timeout is not None and not isinstance(timeout, (int, float, httpx.Timeout)):
@@ -196,10 +188,16 @@ def _common_request(
         call["output_format"] = output_format
     if compression is not None:
         call["output_compression"] = compression
-    if complexity is not None:
-        # openai==2.54.0 has no typed complexity field.  extra_body is the
-        # SDK-supported escape hatch for this one explicitly allowlisted field.
-        call["extra_body"] = {"complexity": complexity}
+    extra_body = {
+        key: options[key]
+        for key in ("complexity", "frame_count", "frame_duration_ms")
+        if options.get(key) is not None
+    }
+    if options.get("svg_model") is not None:
+        extra_body["svg"] = {"model": options["svg_model"]}
+    if extra_body:
+        # These allowlisted options precede openai==2.54.0's typed API.
+        call["extra_body"] = extra_body
     if extra_headers is not None:
         call["extra_headers"] = extra_headers
     return (
@@ -217,13 +215,12 @@ def _common_request(
 
 
 async def _invoke(operation: str, options: Mapping[str, object]) -> object:
-    call, api_key, api_base, default_headers, metadata = _common_request(options)
+    call, api_key, api_base, default_headers, metadata = _common_request(options, operation=operation)
     organization, timeout, injected_http_client, transport = metadata
     if operation == "edit":
-        uploads = options.get("image")
-        if not isinstance(uploads, list) or not uploads:
-            raise OpenAIImageAdapterError("image is required for image edits")
-        call["image"] = uploads
+        # Scalar options, including SVG's generation-only constraint, have
+        # already been checked before any source image bytes are inspected.
+        call["image"] = _as_uploads(options.get("image"))
 
     owned_http_client = False
     if injected_http_client is not None:
@@ -265,13 +262,7 @@ async def generate_image(**kwargs: object) -> object:
 async def edit_image(**kwargs: object) -> object:
     """Call the native OpenAI Images edits endpoint once with ordered uploads."""
 
-    options = dict(kwargs)
-    image = options.pop("image", None)
-    # Validate all scalar options before touching image bytes: a rejected
-    # transparent+jpeg request must not load or inspect source images.
-    _common_request(options)
-    options["image"] = _as_uploads(image)
-    return await _invoke("edit", options)
+    return await _invoke("edit", kwargs)
 
 
 __all__ = ["OpenAIImageAdapterError", "edit_image", "generate_image"]

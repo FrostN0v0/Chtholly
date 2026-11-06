@@ -159,6 +159,7 @@ if config.image_generation_model:
         output_format=config.image_generation_output_format,
         output_compression=config.image_generation_output_compression,
         semaphore=image_model_semaphore,
+        svg_model=config.image_generation_svg_model,
     )
     generate_image = register_generate_image(tools, image_generation_context)
     registered_tools.append("generate_image")

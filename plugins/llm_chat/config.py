@@ -13,6 +13,7 @@ from .core.prompts import (
 )
 from .core.delivery import DEFAULT_DELIVERY_LIMITS
 from .core.personality import validate_personas, validate_persona_definition
+from .core.image_options import ImageEditOutputFormat
 
 
 class PersonaConfig(BasicConfModel, extra="forbid"):
@@ -166,12 +167,14 @@ class LLMChatConfig(BasicConfModel, extra="forbid"):
     """Per-completion timeout when the latest user explicitly requests media."""
     image_generation_model: str | None = None
     """Dedicated model alias/name for original generation and source-image editing; None disables both tools."""
+    image_generation_svg_model: str | None = "gpt-6.1-sol"
+    """Official author-model ID for SVG only, on the same image API; None omits model selection."""
     image_generation_timeout: float = 300.0
     """Maximum duration of one image generation or editing request."""
     image_generation_quality: Literal["auto", "low", "medium", "high", "xhigh", "max"] = "auto"
     """Provider quality override; auto omits the parameter and xhigh/max may cost more and take longer."""
-    image_generation_output_format: Literal["png", "jpeg", "webp"] = "webp"
-    """Generated image format delivered to the chat transport."""
+    image_generation_output_format: ImageEditOutputFormat = "webp"
+    """Shared generation/edit format; SVG is a generation-only per-call option."""
     image_generation_output_compression: int = 90
     """Provider compression percentage for JPEG and WebP output."""
     eval_request_timeout: float = 60.0

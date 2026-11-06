@@ -190,6 +190,7 @@ plugins:
     model_request_timeout: 90.0
     media_request_timeout: 300.0
     image_generation_model: image
+    image_generation_svg_model: gpt-6.1-sol
     image_generation_timeout: 300.0
     image_generation_quality: auto
     image_generation_output_format: webp

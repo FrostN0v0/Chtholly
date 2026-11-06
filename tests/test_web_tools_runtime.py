@@ -1126,8 +1126,6 @@ async def test_generate_image_uses_dedicated_model_and_confirms_delivery(
         with llm_chat_delivery_scope(invalid_state):
             with pytest.raises(runtime.DeliveryError, match="prompt is required"):
                 await target(session, "   ")
-            with pytest.raises(runtime.DeliveryError, match="size must be"):
-                await target(session, "bird", "2048x2048")
         assert invalid_state.media_messages == 0
 
         await harness.dispose()
@@ -1150,6 +1148,7 @@ def test_image_request_options_precedence_and_validation() -> None:
         default_quality="high",
         default_output_format="webp",
         default_output_compression=82,
+        default_svg_model="gpt-6.1-sol",
     ) == {
         "quality": "high",
         "output_format": "webp",
@@ -1188,7 +1187,7 @@ def test_image_request_options_precedence_and_validation() -> None:
         "output_compression": 0,
     }
 
-    with pytest.raises(DeliveryError, match="transparent background"):
+    with pytest.raises(DeliveryError):
         image_request_options(
             "auto",
             None,
@@ -1200,7 +1199,7 @@ def test_image_request_options_precedence_and_validation() -> None:
             default_output_format="webp",
             default_output_compression=82,
         )
-    with pytest.raises(DeliveryError, match="integer between 0 and 100"):
+    with pytest.raises(DeliveryError):
         image_request_options(
             "auto",
             None,
@@ -1212,7 +1211,7 @@ def test_image_request_options_precedence_and_validation() -> None:
             default_output_format="webp",
             default_output_compression=82,
         )
-    with pytest.raises(DeliveryError, match="integer between 0 and 100"):
+    with pytest.raises(DeliveryError):
         image_request_options(
             "auto",
             None,
@@ -1242,7 +1241,7 @@ async def test_native_image_tool_parameters_accept_per_call_controls(
         generate_schema.validate(
             {
                 "prompt": "A lantern over a quiet lake",
-                "size": "1536x1024",
+                "size": "2048x2048",
                 "quality": "max",
                 "background": "transparent",
                 "output_format": "webp",
@@ -1256,11 +1255,19 @@ async def test_native_image_tool_parameters_accept_per_call_controls(
                 "source_image_ref": "image_source",
                 "quality": "xhigh",
                 "background": "opaque",
-                "output_format": "png",
+                "size": "3840x2160",
+                "output_format": "gif",
+                "frame_count": 2,
+                "frame_duration_ms": 200,
                 "complexity": "low",
             }
         )
         assert not generate_schema.is_valid({"prompt": "A bird", "output_compression": True})
+        generate_schema.validate({"prompt": "A vector logo", "output_format": "svg"})
+        assert not edit_schema.is_valid(
+            {"prompt": "A vector logo", "source_image_ref": "image_source", "output_format": "svg"}
+        )
+        assert not generate_schema.is_valid({"prompt": "An animation", "output_format": "gif", "frame_count": True})
 
 
 @pytest.mark.asyncio

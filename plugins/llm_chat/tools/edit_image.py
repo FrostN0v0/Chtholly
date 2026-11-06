@@ -17,13 +17,8 @@ from ._registration import register_tool
 from ..core.delivery import DeliveryError
 from ._image_provider import (
     DEFAULT_IMAGE_SIZE,
-    ImageSize,
-    ImageQuality,
     ImageProvider,
     ModelResolver,
-    ImageBackground,
-    ImageComplexity,
-    ImageOutputFormat,
     image_provider_extra,
     image_response_bytes,
     image_request_options,
@@ -31,6 +26,7 @@ from ._image_provider import (
 )
 from ..core.tool_trace import record_tool_evidence
 from ..agent_attachments import store_agent_attachment
+from ..core.image_options import ImageSize, ImageQuality, ImageBackground, ImageComplexity, ImageEditOutputFormat
 from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current_media_requirements
 
 
@@ -43,7 +39,7 @@ class ImageEditToolContext:
     warn: WarningSink
     timeout_seconds: float
     quality: ImageQuality
-    output_format: ImageOutputFormat
+    output_format: ImageEditOutputFormat
     output_compression: int
     semaphore: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(1))
 
@@ -63,9 +59,11 @@ def register_edit_image(
         use_persona_reference: bool = False,
         quality: ImageQuality | None = None,
         background: ImageBackground = "auto",
-        output_format: ImageOutputFormat | None = None,
+        output_format: ImageEditOutputFormat | None = None,
         output_compression: int | None = None,
         complexity: ImageComplexity | None = None,
+        frame_count: int | None = None,
+        frame_duration_ms: int | None = None,
     ) -> dict[str, JSONType]:
         """Edit an authorized source image and prepare its result without sending it.
 
@@ -87,17 +85,21 @@ def register_edit_image(
             prompt: Complete task instructions and ordered image roles, at most 32000 characters.
             source_image_ref: Required current-generation source image_ref.
             reference_image_refs: Zero to four current-generation visual reference image_refs.
-            size: Choose auto, square 1024x1024, landscape 1536x1024, or portrait 1024x1536 according to the task;
-                use auto when the task does not benefit from a fixed canvas.
+            size: auto or WIDTHxHEIGHT, with positive multiples of 16 and aspect ratio between 1:3 and 3:1.
+                Host limits are 3840 per edge and 8294400 pixels. Examples: 2048x2048 (2K), 3840x2160 (4K),
+                2160x3840 (4K portrait), or 512x512 for GIF frames; provider-specific limits also apply.
             use_persona_reference: Upload the current persona's configured identity reference.
             quality: Per-call quality override. Omit to inherit configured quality; auto omits the provider field.
                 xhigh and max can cost more and take longer than the other quality levels.
-            background: auto lets the provider decide; opaque requests a solid background; transparent requires
-                PNG or WebP output.
-            output_format: Omit to inherit the configured format; otherwise request PNG, JPEG, or WebP.
-            output_compression: Omit to inherit configured compression for JPEG/WebP; explicit values are 0-100.
-                Compression is not valid for PNG.
+            background: auto lets the provider decide; transparent cannot be combined with JPEG.
+            output_format: PNG, JPEG, WebP, or GIF animation. SVG output is not supported by the edits endpoint.
+                Omit to inherit the configured format. For GIF, describe the desired motion and loop in prompt.
+            output_compression: JPEG/WebP only, integer 0-100. Omit to inherit configured JPEG/WebP compression;
+                PNG and GIF never inherit compression.
             complexity: Optional low, medium, or high detail/computation preference; omit for the provider default.
+            frame_count: GIF only, integer 2-16; omit for the provider default (9 frames).
+            frame_duration_ms: GIF only, integer 20-2000; omit for the provider default (200 ms).
+                The provider rounds GIF frame delays to 10 ms. Animation capacity also depends on the image model.
         """
         inputs = current_image_inputs()
         if inputs is None:
@@ -113,6 +115,9 @@ def register_edit_image(
             default_quality=runtime.quality,
             default_output_format=runtime.output_format,
             default_output_compression=runtime.output_compression,
+            frame_count=frame_count,
+            frame_duration_ms=frame_duration_ms,
+            operation="edit",
         )
         try:
             await inputs.bind_media_requirements(session)
@@ -169,7 +174,9 @@ def register_edit_image(
                     ),
                     timeout=runtime.timeout_seconds,
                 )
-            data = await image_response_bytes(session, response)
+            data = await image_response_bytes(
+                session, response, output_format=cast(ImageEditOutputFormat, options["output_format"])
+            )
             try:
                 attachment = store_agent_attachment(
                     data,
