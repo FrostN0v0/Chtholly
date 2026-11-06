@@ -262,7 +262,7 @@ async def test_arbitrary_provider_kwargs_are_rejected(extra_options: dict[str, o
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["generate", "edit"])
-@pytest.mark.parametrize("frame_count,frame_duration_ms", [(2, 20), (9, 200), (16, 2000)])
+@pytest.mark.parametrize(("frame_count", "frame_duration_ms"), [(2, 20), (9, 200), (16, 2000)])
 async def test_gif_frame_controls_reach_native_json_and_multipart(
     operation: str, frame_count: int, frame_duration_ms: int
 ) -> None:
@@ -451,7 +451,7 @@ async def test_gif_null_controls_leave_provider_defaults_and_background_acceptan
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["generate", "edit"])
 @pytest.mark.parametrize(
-    "controls,message",
+    ("controls", "message"),
     [
         ({"size": "2K"}, "WIDTHxHEIGHT"),
         ({"size": "4K"}, "WIDTHxHEIGHT"),
@@ -513,7 +513,7 @@ async def test_invalid_image_controls_are_rejected_before_source_inspection_or_h
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "adapter,controls,message",
+    ("adapter", "controls", "message"),
     [
         (edit_image, {"output_format": "svg"}, "svg output is only supported for image generation"),
         (generate_image, {"output_format": "svg"}, "image uploads are only supported for image edits"),
