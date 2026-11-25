@@ -1,0 +1,317 @@
+diff --git a/chtholly_qq_config.py b/chtholly_qq_config.py
+new file mode 100644
+--- /dev/null
++++ b/chtholly_qq_config.py
+@@ -0,0 +1,84 @@
++"""Value-free QQ configuration checks shared by Server and Chtholly preflight."""
++
++from collections.abc import Callable, Iterator, Mapping
++from typing import Literal
++from urllib.parse import urlsplit
++
++QQMode = Literal["webhook", "websocket"]
++
++
++def qq_adapter_mode(path: object) -> QQMode | None:
++    if not isinstance(path, str):
++        return None
++    module, _, attr = path.partition("[")[0].partition(":")
++    module = module.strip()
++    if module.startswith("@"):
++        module = "satori.adapters." + module[1:].removeprefix(".")
++    if module == "satori.adapters.qq.websocket":
++        return "websocket"
++    if module == "satori.adapters.qq.main":
++        return "webhook"
++    if module == "satori.adapters.qq":
++        return "websocket" if attr.strip() == "QQBotWebsocketAdapter" else "webhook"
++    return None
++
++
++def qq_config_issues(
++    config: Mapping[str, object], mode: QQMode, resolve: Callable[[str], object] | None = None
++) -> Iterator[tuple[str, str]]:
++    if "is_sandbox" in config and config["is_sandbox"] is not False:
++        yield "is_sandbox", (
++            "新版 QQ 适配器已移除 is_sandbox。仅测试请停用此适配器，或先确认并显式配置测试环境的 "
++            "api_base 与 auth_base，再移除旧沙箱字段；请勿直接切换到正式环境。"
++        )
++        return
++    if "sandbox_api_base" in config:
++        yield "sandbox_api_base", (
++            "新版 QQ 适配器已移除 sandbox_api_base。仅测试请停用此适配器，或先确认并显式配置测试环境的 "
++            "api_base 与 auth_base，再移除旧沙箱字段；请勿直接切换到正式环境。"
++        )
++        return
++    if "token" in config:
++        yield "token", "新版 QQ 适配器不支持旧 token；请移除此字段并配置应用 ID 与应用密钥。"
++        return
++
++    def resolved(value: object) -> object:
++        return resolve(value) if resolve is not None and isinstance(value, str) else value
++
++    def nonempty(value: object) -> bool:
++        value = resolved(value)
++        return isinstance(value, str) and bool(value.strip()) and "${{" not in value
++
++    for key in ("api_base", "auth_base"):
++        if key in config and not _http_url(resolved(config[key])):
++            yield key, "QQ 端点必须显式填入有效的 HTTP(S) 地址；未指定测试环境时请勿启用测试适配器。"
++    if mode == "websocket":
++        for key in ("app_id", "secret"):
++            if not nonempty(config.get(key)):
++                yield key, "已启用的 QQ WebSocket 适配器需要非空应用 ID 与应用密钥。"
++        return
++
++    access = config.get("access", [])
++    secrets = config.get("secrets")
++    if not isinstance(access, list):
++        yield "access", "QQ Webhook 的 access 必须是包含 app_id 和 app_secret 的列表。"
++    else:
++        for index, entry in enumerate(access):
++            if not isinstance(entry, Mapping) or not nonempty(entry.get("app_id")) or not nonempty(entry.get("app_secret")):
++                yield f"access[{index}]", "每个 QQ Webhook access 条目都需要非空的 app_id 和 app_secret。"
++    if secrets is not None and (
++        not isinstance(secrets, Mapping) or any(not nonempty(key) or not nonempty(secret) for key, secret in secrets.items())
++    ):
++        yield "secrets", "QQ Webhook 的 secrets 必须是非空应用 ID 到非空应用密钥的映射。"
++    if not access and not secrets:
++        yield "access", "已启用的 QQ Webhook 适配器至少需要一个 access 条目或一项旧版 secrets 配置。"
++
++
++def _http_url(value: object) -> bool:
++    if not isinstance(value, str) or "${{" in value or any(char.isspace() for char in value):
++        return False
++    try:
++        url = urlsplit(value)
++        return url.scheme in ("http", "https") and bool(url.hostname) and url.port != 0 and url.username is None
++    except ValueError:
++        return False
+diff --git a/satori/adapters/qq/api.py b/satori/adapters/qq/api.py
+--- a/satori/adapters/qq/api.py
++++ b/satori/adapters/qq/api.py
+@@ -347,6 +347,7 @@
+                 "delete",
+                 f"guilds/{guild_id}/members/{request.params['user_id']}",
+             )
++            return
+         await net.call_api(
+             "post",
+             f"v2/groups/{request.params['guild_id']}/batch_remove_members",
+@@ -363,6 +364,7 @@
+                 f"guilds/{guild_id}/members/{request.params['user_id']}/mute",
+                 {"mute_seconds": request.params.get("duration", 0) // 1000},
+             )
++            return
+         res = await net.call_api(
+             "get",
+             f"v2/groups/{request.params['guild_id']}/restrict_chat_setting",
+diff --git a/satori/adapters/qq/events/message.py b/satori/adapters/qq/events/message.py
+--- a/satori/adapters/qq/events/message.py
++++ b/satori/adapters/qq/events/message.py
+@@ -120,11 +120,10 @@
+                     if mention.get("is_you", False):
+                         at.id = login.id
+                         at._attrs["id"] = login.id
+-    scene = raw["message_scene"]
+-    msg_idx = {k: v for k, _, v in (i.partition("=") for i in scene["ext"])}.get("msg_idx")
++    scene = raw.get("message_scene") or {}
++    msg_idx = {k: v for k, _, v in (i.partition("=") for i in scene.get("ext", []))}.get("msg_idx")
+     if raw.get("message_type") == 103:
+         msg.insert(0, decode_reply(raw["msg_elements"][0], msg_idx))
+-    print(msg, raw)
+     event = Event(
+         EventType.MESSAGE_CREATED,
+         (
+@@ -141,7 +140,7 @@
+         referrer={
+             "msg_id": raw["id"],
+             "msg_seq": -1,
+-            "msg_scene": raw["message_scene"],
++            "msg_scene": scene,
+         },
+     )
+     if msg_idx:
+@@ -166,8 +165,8 @@
+     user = decode_group_user(raw["author"], app_id)
+     channel = Channel(f"private:{user.id}", ChannelType.DIRECT)
+     msg = decode_segments(raw)
+-    scene = raw["message_scene"]
+-    msg_idx = {k: v for k, _, v in (i.partition("=") for i in scene["ext"])}.get("msg_idx")
++    scene = raw.get("message_scene") or {}
++    msg_idx = {k: v for k, _, v in (i.partition("=") for i in scene.get("ext", []))}.get("msg_idx")
+     if raw.get("message_type") == 103:
+         msg.insert(0, decode_reply(raw["msg_elements"][0], msg_idx))
+     event = Event(
+@@ -185,7 +184,7 @@
+             "direct": True,
+             "msg_id": raw["id"],
+             "msg_seq": -1,
+-            "msg_scene": raw["message_scene"],
++            "msg_scene": scene,
+         },
+     )
+     if msg_idx:
+diff --git a/satori/adapters/qq/main.py b/satori/adapters/qq/main.py
+--- a/satori/adapters/qq/main.py
++++ b/satori/adapters/qq/main.py
+@@ -2,12 +2,13 @@
+ 
+ import binascii
+ import os
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from datetime import datetime, timedelta, timezone
+ from typing import TypedDict, cast
+ 
+ import aiohttp
+ from aiohttp import FormData
++from chtholly_qq_config import qq_config_issues
+ from cryptography.exceptions import InvalidSignature
+ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+ from launart import Launart
+@@ -192,7 +193,7 @@
+ 
+ @dataclass
+ class QQBotWebhookConfig:
+-    access: list[AppAccess]
++    access: list[AppAccess] = field(default_factory=list)
+     """QQ 机器人的 app_id 和 app_secret 的列表，格式为 [{"app_id": "your_app_id", "app_secret": "your_app_secret"}]"""
+     secrets: dict[str, str] | None = None
+     """QQ 机器人的 app_id 和 app_secret 的字典，格式为 {"your_app_id": "your_app_secret"}，
+@@ -208,6 +209,10 @@
+     api_base: str = "https://api.bot.qq.com/"
+     auth_base: str = "https://api.bot.qq.com/app/getAppAccessToken"
+ 
++    @staticmethod
++    def __entari_config_issues__(config: dict):
++        return qq_config_issues(config, "webhook")
++
+ 
+ class QQBotWebhookAdapter(BaseAdapter[QQBotWebhookConfig]):
+ 
+@@ -224,8 +229,8 @@
+         self._ssl_certfile = config.certfile
+         self._ssl_keyfile = config.keyfile
+         self.verify_payload = config.verify_payload
+-        self.accesses: dict[str, str] = config.secrets or {}
+-        self.accesses = {**self.accesses, **{access["app_id"]: access["app_secret"] for access in config.access}}
++        self.accesses = dict(config.secrets or {})
++        self.accesses.update((access["app_id"], access["app_secret"]) for access in config.access)
+         self.path = config.path
+         self.session = None
+         self.logins: list[Login] = []
+@@ -254,8 +259,6 @@
+         return True
+ 
+     async def get_logins(self) -> list[Login]:
+-        for index, login in enumerate(self.logins):
+-            login.sn = index
+         return self.logins
+ 
+     def _get_login(self, self_id: str, is_guild: bool) -> Login:
+@@ -340,7 +343,12 @@
+         user = decode_user(bot_info)
+         user.is_bot = True
+         login = Login(
+-            sn=0, status=LoginStatus.ONLINE, adapter="qqbot", platform="qq", user=user, features=QQ_FEATURES.copy()
++            sn=len(self.logins),
++            status=LoginStatus.ONLINE,
++            adapter="qqbot",
++            platform="qq",
++            user=user,
++            features=QQ_FEATURES.copy(),
+         )
+         previous = next((lg for lg in self.logins if lg.id == login.id and lg.platform == "qq"), None)
+         if previous:
+@@ -354,7 +362,7 @@
+             event_type = EventType.LOGIN_ADDED
+         await self.server.post(Event(event_type, datetime.now(), login))
+         guild_login = Login(
+-            sn=0,
++            sn=len(self.logins),
+             status=LoginStatus.ONLINE,
+             adapter="qqbot",
+             platform="qqguild",
+@@ -394,7 +402,7 @@
+         app_id = self.bot_id_mapping[self_id]
+         network = self.networks.get(app_id)
+         if not network:
+-            network = _QQNetwork(self, self.session, app_id, self.secrets[app_id])  # type: ignore
++            network = _QQNetwork(self, self.session, app_id, self.accesses[app_id])  # type: ignore
+             self.networks[app_id] = network
+         return network
+ 
+diff --git a/satori/adapters/qq/message.py b/satori/adapters/qq/message.py
+--- a/satori/adapters/qq/message.py
++++ b/satori/adapters/qq/message.py
+@@ -779,10 +779,11 @@
+         elements.append(E.author(id=obj.user.id, name=obj.user.name, avatar=obj.user.avatar))
+         elements.extend(obj.message)
+         return Quote(msg_element["msg_idx"], content=elements)
+-    if "author" in msg_element:
+-        name = msg_element["author"]["username"]
+-        elements.append(E.author(id=msg_element["author"].get("id", name), name=name))
+-    for i in handle_text(msg_element["content"]):
++    if author := msg_element.get("author"):
++        name = author.get("username")
++        if author_id := author.get("member_openid") or author.get("user_openid") or author.get("id") or name:
++            elements.append(E.author(id=author_id, name=name))
++    for i in handle_text(msg_element.get("content") or ""):
+         seg_type = i["type"]
+         if seg_type == "text":
+             elements.append(E.text(i["text"]))
+diff --git a/satori/adapters/qq/websocket.py b/satori/adapters/qq/websocket.py
+--- a/satori/adapters/qq/websocket.py
++++ b/satori/adapters/qq/websocket.py
+@@ -9,6 +9,7 @@
+ 
+ import aiohttp
+ from aiohttp import FormData
++from chtholly_qq_config import qq_config_issues
+ from launart import Launart, any_completed
+ from launart.status import Phase
+ from loguru import logger
+@@ -126,6 +127,10 @@
+     api_base: str = "https://api.bot.qq.com"
+     auth_base: str = "https://api.bot.qq.com/app/getAppAccessToken"
+ 
++    @staticmethod
++    def __entari_config_issues__(config: dict):
++        return qq_config_issues(config, "websocket")
++
+ 
+ class QQBotWebsocketAdapter(BaseAdapter[QQBotWebsocketConfig]):
+ 
+@@ -171,8 +176,6 @@
+         return False
+ 
+     async def get_logins(self) -> list[Login]:
+-        for index, lg in enumerate(self.logins):
+-            lg.sn = index
+         return self.logins
+ 
+     def _get_login(self, self_id: str, is_guild: bool) -> Login:
+@@ -340,7 +343,12 @@
+         user = decode_user(profile)
+         user.is_bot = True
+         login = Login(
+-            sn=0, status=LoginStatus.ONLINE, adapter="qqbot", platform="qq", user=user, features=QQ_FEATURES.copy()
++            sn=len(self.logins),
++            status=LoginStatus.ONLINE,
++            adapter="qqbot",
++            platform="qq",
++            user=user,
++            features=QQ_FEATURES.copy(),
+         )
+         previous = next((lg for lg in self.logins if lg.id == login.id and lg.platform == "qq"), None)
+         if previous:
+@@ -354,7 +362,7 @@
+             event_type = EventType.LOGIN_ADDED
+         await self.server.post(Event(event_type, datetime.now(), login))
+         guild_login = Login(
+-            sn=0,
++            sn=len(self.logins),
+             status=LoginStatus.ONLINE,
+             adapter="qqbot",
+             platform="qqguild",

@@ -66,8 +66,8 @@ def command_capabilities() -> tuple[CommandCapability, ...]:
         for subscriber_id in subscriber_ids:
             invocations_by_id.setdefault(subscriber_id, []).append(invocation)
     result = []
-    # Entari 0.19.2 has no public command-subscriber enumerator. Keep this
-    # version-specific registry read here; execution never redispatches by name.
+    # Entari has no public command-subscriber enumerator. Keep the registry
+    # read here; execution never redispatches by name.
     for subscriber in subscribers.values():
         owner = getattr(subscriber, "__entari_plugin__", None)
         if owner is None and id(subscriber) not in global_subscribers:

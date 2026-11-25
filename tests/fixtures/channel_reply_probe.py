@@ -55,7 +55,8 @@ async def main() -> None:
     async with database.engines[""].begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     running = asyncio.create_task(manager.launch())
-    account = Account(Login(platform="onebot", user=User("bot", name="Bot")), ApiInfo(), [], EntariProtocol)
+    login = Login(platform="qq-client", adapter="onebot", user=User("bot", name="Bot"))
+    account = Account(login, ApiInfo(), [], EntariProtocol)
 
     def event(kind, message_id: str, content: MessageChain):
         event_type, native_type = {

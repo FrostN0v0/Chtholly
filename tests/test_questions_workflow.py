@@ -45,7 +45,7 @@ async def questions_db(chat_db, monkeypatch):
 
     await initialize_journal_store(session_factory=chat_db.factory)
     async with chat_db.factory() as db, db.begin():
-        scope = ChatScope(platform="onebot", account_id="companion-bot", channel_id="companion-group")
+        scope = ChatScope(platform="qq-client", account_id="companion-bot", channel_id="companion-group")
         db.add(scope)
         await db.flush()
         session = ContextSession(
@@ -147,7 +147,7 @@ async def test_confirmed_wait_survives_restart_unknown_send_never_replays(questi
     task, row = await open_question(questions_db)
     await store.initialize_question_store(session_factory=questions_db.factory)
     rows = await store.pending_for(
-        platform="onebot",
+        platform="qq-client",
         account_id="companion-bot",
         channel_id="companion-group",
         user_id="alice",
@@ -180,7 +180,7 @@ async def test_default_persona_questions_use_the_historical_snapshot_without_pin
     assert task.persona_key == "alpha"
     await store.initialize_question_store(session_factory=questions_db.factory)
     pending = await store.pending_for(
-        platform="onebot",
+        platform="qq-client",
         account_id="companion-bot",
         channel_id="companion-group",
         user_id="alice",

@@ -81,6 +81,8 @@ def collect_inputs(root: Path) -> tuple[dict[str, bytes], str, str]:
         ("permission", "entari_plugin_permission"),
         ("satori", "satori_python"),
         ("satori", "satori_python_server"),
+        ("satori", "satori_python_adapter_onebot11"),
+        ("satori", "satori_python_adapter_qq"),
     ):
         pattern = rf'vendor/{directory}/{distribution}-[^"\\\s/]+\.whl'
         wheel_paths = set(re.findall(pattern, lock_text))

@@ -1,4 +1,4 @@
-"""Exercise native WebUI navigation, configuration, reload ownership, and isolated chat transports."""
+"""Exercise native WebUI status, navigation, configuration, reload ownership, and isolated chat transports."""
 
 from __future__ import annotations
 
@@ -283,6 +283,7 @@ async def scenario(app):
 
 EXTENSION_SCENARIO = r"""import asyncio
 from importlib import import_module
+from importlib.metadata import version
 
 import httpx
 from creart import it
@@ -321,9 +322,15 @@ async def scenario(app):
     async with httpx.AsyncClient(
         transport=transport, base_url="https://localhost", headers={"Origin": "https://localhost"},
     ) as client:
+        for path in ("/api/accounts", "/api/system"):
+            response = await client.get(path)
+            assert response.status_code == 401 and response.json()["code"] == "auth_required"
         login = await client.post("/api/auth/login", json={"password": "synthetic-native-lifecycle-password"})
         assert login.status_code == 200, (login.status_code, login.json())
         assert login.json()["local_mode"] is False, login.json()
+        assert (await client.get("/api/accounts")).json()["success"] is True
+        system = await client.get("/api/system")
+        assert system.status_code == 200 and system.json()["webui_version"] == version("entari-plugin-webui")
         server = find_plugin("entari_plugin_server")
         assert server is not None
         adapters = server.config.get("adapters")
@@ -360,16 +367,45 @@ async def scenario(app):
 NAVIGATION_SCENARIO = r"""import asyncio
 import os
 import re
+from datetime import datetime
+from dataclasses import replace
+from importlib.metadata import version
 
-from arclet.entari import Entari
+from arclet.entari import Entari, MessageChain, MessageCreatedEvent, Session
+from arclet.entari.event.send import SendResponse
+from arclet.letoderea import es
 from arclet.letoderea.utils import set_event_loop
 from creart import it
 from launart import Launart
 from playwright.async_api import async_playwright, expect
+from satori import Channel, ChannelType, Event, EventType, Login, LoginStatus, MessageObject, User
 
 
 async def scenario(app):
     from entari_plugin_server import server
+
+    first_login = Login(platform="qq-client", adapter="onebot", user=User("bot1", name="Bot One"))
+    second_login = Login(platform="qq", adapter="qqbot", user=User("bot2", name="Bot Two"))
+    for login in (first_login, second_login):
+        await server.post(Event(EventType.LOGIN_ADDED, datetime.now(), login))
+    first = app.accounts[first_login.identifier]
+    second = app.accounts[second_login.identifier]
+
+    def incoming(account, message_id):
+        return Event(
+            EventType.MESSAGE_CREATED,
+            datetime.now(),
+            account.self_info,
+            channel=Channel("group", ChannelType.TEXT),
+            user=User("member"),
+            message=MessageObject(message_id, "Status probe"),
+        )
+
+    source = Session(first, MessageCreatedEvent(first, incoming(first, "source")))
+    await es.publish(SendResponse(first, "group", MessageChain("reply"), [MessageObject("reply", "reply")], source))
+    for message_id in ("received-one", "received-two"):
+        await server.post(incoming(second, message_id))
+    await server.post(Event(EventType.LOGIN_UPDATED, datetime.now(), replace(second_login, status=LoginStatus.OFFLINE)))
 
     listener = server.asgi_service.server
     async with asyncio.timeout(5):
@@ -383,6 +419,22 @@ async def scenario(app):
             page = await browser.new_page(viewport={"width": 1280, "height": 900}, service_workers="block")
             await page.route(re.compile(rf"^https?://(?!127\.0\.0\.1:{port}/)"), lambda route: route.abort())
             await page.goto(base)
+            status = page.locator(".app-footer .status-bar")
+            await expect(status).to_be_in_viewport()
+            system = status.locator(".status-bar-version")
+            await expect(system).to_have_text(f"Entari v{version('arclet-entari')}")
+            await system.hover()
+            await expect(page.get_by_text(f"v{version('entari-plugin-webui')}", exact=True)).to_be_visible()
+            accounts = status.locator(".status-bar-accounts")
+            await expect(accounts.locator(".rates")).to_have_text("↑ 1/min ↓ 2/min")
+            await accounts.hover()
+            first_row = page.locator(".account-row").filter(has_text="Bot One")
+            second_row = page.locator(".account-row").filter(has_text="Bot Two")
+            await expect(first_row.locator(".account-sub")).to_have_text("qq-client · onebot · 在线")
+            await expect(second_row.locator(".account-sub")).to_have_text("qq · qqbot · 离线")
+            await expect(first_row.locator(".account-rates")).to_have_text(re.compile(r"↑ 1/min\s*↓ 0/min"))
+            await expect(second_row.locator(".account-rates")).to_have_text(re.compile(r"↑ 0/min\s*↓ 2/min"))
+
             sidebar = page.locator(".sidebar")
             await expect(sidebar.get_by_role("menuitem")).to_have_text(
                 ["仪表盘", "配置", "插件管理", "插件市场", "实时日志", "聊天室"],
@@ -445,6 +497,8 @@ def test_native_webui_preserves_root_configuration_and_atomic_reload(
             "family": {"parent_value": 1, ".child": {"child_value": 2, "remove_me": 3}},
         },
     }
+    if scenario.startswith(NAVIGATION_SCENARIO):
+        config["plugins"]["server"]["direct_adapter"] = True
     if with_chat:
         config["basic"]["external_dirs"].append(str(Path(__file__).resolve().parents[1] / "plugins"))
         config["plugins"]["$prefix"][0]["plugins"].extend(["channel_perception", "llm_chat"])

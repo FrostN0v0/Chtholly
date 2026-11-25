@@ -17,7 +17,7 @@ diff --git a/src/entari_plugin_webui/services/config_service.py b/src/entari_plu
 diff --git a/pyproject.toml b/pyproject.toml
 --- a/pyproject.toml
 +++ b/pyproject.toml
-@@ -39,7 +39,7 @@
+@@ -40,7 +40,7 @@
  distribution = true
  
  [tool.pdm.build]

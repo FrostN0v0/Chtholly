@@ -68,7 +68,7 @@ async def main(phase: str) -> None:
             "network": [],
             "external_dirs": [str(root / "plugins")],
             "prefix": ["/"],
-            "superusers": {"test": ["alice"]},
+            "superusers": {"qq-client": ["alice"]},
             "log": {"level": "warning", "rich_error": False},
         },
         "plugins": {
@@ -200,13 +200,13 @@ async def main(phase: str) -> None:
     async with database.engines[""].begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     account = Account(
-        Login(platform="test", adapter="test", user=User("question-bot", name="Question Bot")),
+        Login(platform="qq-client", adapter="onebot", user=User("question-bot", name="Question Bot")),
         ApiInfo(),
         [],
         EntariProtocol,
     )
     account.connected.set()
-    app.accounts["question-probe"] = account
+    app.accounts[account.self_info.identifier] = account
     channels = {
         name: Channel(name, ChannelType.DIRECT if name == "private" else ChannelType.TEXT)
         for name in (*MODES, "private-peer", "unknown", "exchange")
@@ -288,7 +288,7 @@ async def main(phase: str) -> None:
         assert {"question", "options", "allow_free_text"} == set(schema["properties"])
         assert "session" not in schema["properties"]
         for user in ("alice", "peer"):
-            await get_user("test", User(user, name=user))
+            await get_user(account.platform, User(user, name=user))
 
         async def publish(native):
             await es.publish(native)

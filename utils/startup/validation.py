@@ -30,7 +30,7 @@ _DISTRIBUTIONS = {
     name: "entari-plugin-" + name for name in ("database", "user", "server", "webui", "llm", "browser", "htmlrender")
 }
 _SECRET_FIELDS = frozenset(
-    {"api_key", "password", "token", "access_token", "secret", "client_secret", "cookie", "cred"}
+    {"api_key", "password", "token", "access_token", "secret", "app_secret", "client_secret", "cookie", "cred"}
 )
 
 
@@ -164,18 +164,13 @@ def _adapters(config: StartupConfig, issues: list[str]) -> None:
         distribution = None
         if module == "satori.adapters.qq" or module.startswith("satori.adapters.qq."):
             distribution = "satori-python-adapter-qq"
-            if "webhook" in str(path).lower() or "secrets" in adapter:
-                secrets = adapter.get("secrets")
-                if (
-                    not isinstance(secrets, Mapping)
-                    or not secrets
-                    or any(not _nonempty(key) or not _nonempty(value) for key, value in secrets.items())
-                ):
-                    issues.append(f"{label}.secrets requires nonempty QQ application IDs and secrets.")
-            else:
-                for field in ("app_id", "secret"):
-                    if not _nonempty(adapter.get(field)):
-                        issues.append(f"{label}.{field} is required for the enabled QQ adapter.")
+            try:
+                from chtholly_qq_config import qq_adapter_mode, qq_config_issues
+            except ImportError:
+                issues.append(f"{label}: 需要安装本项目修订的 QQ 适配器，请运行 uv sync --locked。")
+                continue
+            if mode := qq_adapter_mode(path):
+                issues.extend(f"{label}.{field}: {message}" for field, message in qq_config_issues(adapter, mode))
         elif module == "satori.adapters.onebot11" or module.startswith("satori.adapters.onebot11."):
             distribution = "satori-python-adapter-onebot11"
             if not _nonempty(adapter.get("access_token")):

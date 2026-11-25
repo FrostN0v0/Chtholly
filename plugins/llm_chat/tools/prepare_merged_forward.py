@@ -7,6 +7,8 @@ from arclet.entari import Session
 from arclet.letoderea import Subscriber
 from arclet.entari.plugin.model import PluginDispatcher
 
+from utils.satori_accounts import is_onebot
+
 from ..core.media import has_meaningful_text
 from ..core.types import JSONType
 from ._registration import register_tool
@@ -33,7 +35,7 @@ def register_prepare_merged_forward(
         """
 
         state = require_llm_chat_delivery()
-        if session.account.platform != "onebot":
+        if not is_onebot(session.account):
             raise DeliveryError("merged forwards are unavailable on this platform")
         if type(messages) is not list or not messages:
             raise DeliveryError("messages must be a non-empty list of strings")

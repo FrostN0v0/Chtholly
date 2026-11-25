@@ -36,6 +36,7 @@ SCENARIOS = (
     "readiness",
     "schema",
     "config",
+    "env-templates",
 )
 
 
@@ -102,6 +103,24 @@ async def assert_behavior(expected: dict[str, str | None]) -> None:
     await assert_listeners(expected)
 
 
+async def assert_named_scope(name: str, command_tag: str) -> None:
+    from arclet.entari import ConfigReload
+    from arclet.letoderea import Scope, publish
+
+    # Scoped publish falls back to a global broadcast if the old name is lost.
+    def unrelated(event: ConfigReload):
+        event.value.append("unrelated scope")
+
+    other = Scope.of()
+    other.register(unrelated, event=ConfigReload)
+    try:
+        calls = []
+        await publish(ConfigReload("plugin", "lifecycle-probe", calls), scope=name)
+        assert calls == [command_tag], calls
+    finally:
+        other.dispose()
+
+
 async def reject_candidate(name: str, label: str, *, subplugin: bool = False) -> None:
     from arclet.entari.plugin import reload_plugin, reload_subplugin
 
@@ -127,6 +146,52 @@ async def unload_tree(root: str, names: list[str], commands: list[str]) -> None:
     assert await unload_plugin_async(root) is False
 
 
+async def assert_command_cache(session) -> None:
+    from tarina import LRU
+    from arclet.entari import MessageChain
+    from arclet.alconna import Alconna, command_manager
+    from arclet.letoderea import BLOCK, STOP, Scope
+    from arclet.entari.event.command import CommandParse
+    from arclet.entari.command.provider import AlconnaSuppiler
+
+    parser = Alconna("cached_probe")
+    supplier = AlconnaSuppiler(parser, LRU(10))
+    scope = Scope.of()
+
+    async def reject_matched(event: CommandParse):
+        if event.result.matched:
+            return False
+
+    class SendRejected(Exception):
+        pass
+
+    async def reject_send(message):
+        assert message
+        raise SendRejected
+
+    scope.register(reject_matched, event=CommandParse)
+    session.send = reject_send
+    try:
+        command = MessageChain("cached_probe")
+        assert await supplier.supply(command, session=session) is BLOCK
+        assert await asyncio.wait_for(supplier.supply(command, session=session), 2) is STOP
+
+        help_command = MessageChain("cached_probe --help")
+        try:
+            await supplier.supply(help_command, session=session)
+        except SendRejected:
+            pass
+        else:
+            raise AssertionError("The help response did not attempt delivery")
+        cached = await asyncio.wait_for(supplier.supply(help_command, session=session), 2)
+        assert cached["alc_result"].source is parser
+        assert not cached["alc_result"].matched
+    finally:
+        del session.send
+        scope.dispose()
+        command_manager.delete(parser)
+
+
 async def catalogue_reload() -> None:
     from datetime import datetime
 
@@ -139,7 +204,8 @@ async def catalogue_reload() -> None:
     from satori.client.account import Account, ApiInfo
     from arclet.entari.event.base import MessageCreatedEvent
 
-    account = Account(Login(sn=0, platform="probe", user=User("bot")), ApiInfo(), [], EntariProtocol)
+    login = Login(sn=0, platform="probe", adapter="probe-adapter", user=User("bot"))
+    account = Account(login, ApiInfo(), [], EntariProtocol)
     event = Event(
         EventType.MESSAGE_CREATED,
         datetime.now(UTC),
@@ -155,7 +221,10 @@ async def catalogue_reload() -> None:
     baseline = set(command_manager.all_command_help())
     try:
         write_plugin(path, source)
-        assert load_plugin(name, config={})
+        assert load_plugin(name, config={"$filter": "adapter == 'probe-adapter'"})
+        account.adapter = "other-adapter"
+        assert await command.execute("catalogue_probe", session) is None
+        account.adapter = "probe-adapter"
         for _ in range(2):
             assert await command.execute("catalogue_probe", session) == "pong"
             write_plugin(path, source)
@@ -169,6 +238,7 @@ async def catalogue_reload() -> None:
         assert await unload_plugin_async(name) is True
         assert await command.execute("catalogue_probe", session) is None
         assert set(command_manager.all_command_help()) == baseline
+        await assert_command_cache(session)
     finally:
         await unload_plugin_async(name)
         await account.protocol.session.close()
@@ -186,6 +256,7 @@ async def single(*, repeated: bool = False) -> None:
     active = find_plugin(name)
     assert active is not None
     await assert_behavior({"probe": "v2"})
+    await assert_named_scope(name, "probe:v2")
 
     attempts = ("early", "registered-1", "registered-2") if repeated else ("early",)
     for label in attempts:
@@ -196,11 +267,13 @@ async def single(*, repeated: bool = False) -> None:
         # sufficient; the plugin must also remain manageable through find/reload.
         await assert_behavior({"probe": "v2", "candidate": None})
         assert find_plugin(name) is active
+        await assert_named_scope(name, "probe:v2")
 
     write_plugin(f"{name}.py", handlers("probe", "v3"))
     assert await reload_plugin(name)
     assert find_plugin(name) is not active
     await assert_behavior({"probe": "v3", "candidate": None})
+    await assert_named_scope(name, "probe:v3")
     await unload_tree(name, [name], ["probe", "candidate"])
 
 
@@ -870,7 +943,9 @@ async def generated_schema() -> None:
     from arclet.entari.config import EntariConfig
     from arclet.entari.plugin import load_plugin, unload_plugin_async
 
-    source = """from arclet.entari import BasicConfModel, metadata
+    source = """from os import PathLike
+
+from arclet.entari import BasicConfModel, metadata
 
 class Profile(BasicConfModel):
     name: str
@@ -878,6 +953,8 @@ class Profile(BasicConfModel):
 
 class Config(BasicConfModel):
     profiles: dict[str, Profile]
+    workspace: str | PathLike[str]
+    storage: PathLike[str]
 
 metadata(name="Nested configuration", config=Config)
 """
@@ -885,21 +962,69 @@ metadata(name="Nested configuration", config=Config)
     result = load_plugin("schema_probe", config={})
     assert result, result
     try:
+        properties = result.plugin.config_schema()["properties"]
+        assert properties["workspace"]["type"] == "string"
+        assert properties["storage"]["type"] == "string"
         EntariConfig.instance.generate_schema([result.plugin])
         schema = json.loads(Path("entari.schema.json").read_text(encoding="utf-8"))
         validator = Draft202012Validator(schema)
-        validator.validate(
-            {"basic": {}, "plugins": {"schema_probe": {"profiles": {"main": {"name": "Main", "prompt": "Valid"}}}}}
-        )
+        values = {
+            "workspace": "workspace",
+            "storage": "storage",
+            "profiles": {"main": {"name": "Main", "prompt": "Valid"}},
+        }
+        document = {"basic": {}, "plugins": {"schema_probe": values}}
+        validator.validate(document)
         for invalid in ({"name": "Main"}, {"name": 42, "prompt": "Invalid"}):
+            values["profiles"]["main"] = invalid
             try:
-                validator.validate({"basic": {}, "plugins": {"schema_probe": {"profiles": {"main": invalid}}}})
+                validator.validate(document)
             except ValidationError:
                 pass
             else:
                 raise AssertionError("Generated full-file schema accepted an invalid nested profile")
     finally:
         assert await unload_plugin_async("schema_probe")
+
+
+def environment_templates() -> None:
+    from arclet.entari.config import EntariConfig
+
+    path = Path("env-templates.json")
+    saved_path = Path("saved-env-templates.json")
+    template = {
+        "unresolved": "${{ env.PROBE_MISSING }}",
+        "fallback": "${{ env.PROBE_MISSING :- default }}",
+        "empty": "prefix-${{ env.PROBE_EMPTY :- default }}",
+        "zero": "${{ env.PROBE_VALUE.count('absent') :- default }}",
+        "false": "${{ env.PROBE_VALUE.startswith('absent') :- default }}",
+        "items": ["${{ env.PROBE_VALUE }}"],
+    }
+    path.write_text(json.dumps({"plugins": {"template_probe": template}}), encoding="utf-8")
+    config = EntariConfig(path, register_instance=False, env_vars={"PROBE_EMPTY": "", "PROBE_VALUE": "value"})
+    values = config.plugin["template_probe"]
+    assert values == {
+        "unresolved": template["unresolved"],
+        "fallback": "default",
+        "empty": "prefix-",
+        "zero": "0",
+        "false": "False",
+        "items": ["value"],
+    }
+
+    # Remapping from an absolute path must reach records loaded using a relative path.
+    def move_item(parts: tuple[str, ...]) -> tuple[str | int, ...]:
+        if parts == ("plugins", "template_probe", "items", "$0"):
+            return (*parts[:-1], 1)
+        return parts
+
+    config.remap_records(path.resolve(), move_item)
+    values["items"].insert(0, "new")
+    config.save(saved_path)
+    saved = json.loads(saved_path.read_text(encoding="utf-8"))["plugins"]["template_probe"]
+    for key in ("unresolved", "fallback", "zero", "false"):
+        assert saved[key] == template[key]
+    assert saved["items"] == ["new", template["items"][0]]
 
 
 async def configuration_apply(config_path: Path) -> None:
@@ -1078,6 +1203,8 @@ async def run(scenario: str, config_path: Path) -> None:
         await generated_schema()
     elif scenario == "config":
         await configuration_apply(config_path)
+    elif scenario == "env-templates":
+        environment_templates()
 
 
 def main() -> int:

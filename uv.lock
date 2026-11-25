@@ -2,9 +2,6 @@ version = 1
 revision = 3
 requires-python = "==3.11.*"
 
-[manifest]
-overrides = [{ name = "arclet-entari", extras = ["full", "pydantic"], path = "vendor/entari/arclet_entari-0.19.2+chtholly.3-py3-none-any.whl" }]
-
 [[package]]
 name = "agno"
 version = "3.1.8"
@@ -235,8 +232,8 @@ wheels = [
 
 [[package]]
 name = "arclet-entari"
-version = "0.19.2+chtholly.3"
-source = { path = "vendor/entari/arclet_entari-0.19.2+chtholly.3-py3-none-any.whl" }
+version = "0.19.4+chtholly.1"
+source = { path = "vendor/entari/arclet_entari-0.19.4+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "arclet-alconna" },
     { name = "arclet-alconna-tools" },
@@ -247,10 +244,13 @@ dependencies = [
     { name = "simpleeval" },
 ]
 wheels = [
-    { filename = "arclet_entari-0.19.2+chtholly.3-py3-none-any.whl", hash = "sha256:7713947f5a32cb834faca89c90c73cf39df815297441b3b984a720e7e727662b" },
+    { filename = "arclet_entari-0.19.4+chtholly.1-py3-none-any.whl", hash = "sha256:8820e24960f712f4a427c41bead60bf2462c67afd97b3cb2126edfd93bbd31f2" },
 ]
 
 [package.optional-dependencies]
+dotenv = [
+    { name = "python-dotenv" },
+]
 full = [
     { name = "croniter" },
     { name = "entari-cli" },
@@ -260,6 +260,9 @@ full = [
 ]
 pydantic = [
     { name = "pydantic" },
+]
+yaml = [
+    { name = "ruamel-yaml" },
 ]
 
 [package.metadata]
@@ -279,8 +282,8 @@ requires-dist = [
     { name = "rich", marker = "extra == 'rich'", specifier = ">=14.1.0" },
     { name = "ruamel-yaml", marker = "extra == 'full'", specifier = ">=0.19.1" },
     { name = "ruamel-yaml", marker = "extra == 'yaml'", specifier = ">=0.19.1" },
-    { name = "satori-python-client", specifier = ">=1.3.7,<1.4.0" },
-    { name = "satori-python-core", specifier = ">=1.3.7,<1.4.0" },
+    { name = "satori-python-client", specifier = ">=1.3.11,<1.4.0" },
+    { name = "satori-python-core", specifier = ">=1.3.11,<1.4.0" },
     { name = "simpleeval", specifier = ">=1.0.8" },
     { name = "tomlkit", marker = "extra == 'toml'", specifier = ">=0.13.3" },
     { name = "watchfiles", marker = "extra == 'full'", specifier = ">=1.3.0" },
@@ -391,7 +394,7 @@ source = { virtual = "." }
 dependencies = [
     { name = "agno", extra = ["anthropic", "google"] },
     { name = "aiohttp" },
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari", extra = ["full"] },
     { name = "entari-plugin-browser", extra = ["jinja2"] },
     { name = "entari-plugin-database" },
     { name = "entari-plugin-htmlrender", extra = ["playwright"] },
@@ -432,15 +435,15 @@ dev = [
 requires-dist = [
     { name = "agno", extras = ["anthropic", "google"], specifier = "==3.1.8" },
     { name = "aiohttp", specifier = ">=3.14.3" },
-    { name = "arclet-entari", extras = ["full"], path = "vendor/entari/arclet_entari-0.19.2+chtholly.3-py3-none-any.whl" },
+    { name = "arclet-entari", extras = ["full"], path = "vendor/entari/arclet_entari-0.19.4+chtholly.1-py3-none-any.whl" },
     { name = "entari-plugin-browser", extras = ["jinja2"], specifier = ">=0.6.1" },
     { name = "entari-plugin-database", specifier = ">=0.4.2" },
-    { name = "entari-plugin-htmlrender", extras = ["playwright"], path = "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.1-py3-none-any.whl" },
-    { name = "entari-plugin-llm", path = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.1-py3-none-any.whl" },
+    { name = "entari-plugin-htmlrender", extras = ["playwright"], path = "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.2-py3-none-any.whl" },
+    { name = "entari-plugin-llm", path = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.2-py3-none-any.whl" },
     { name = "entari-plugin-permission", path = "vendor/permission/entari_plugin_permission-0.2.0+chtholly.1-py3-none-any.whl" },
-    { name = "entari-plugin-server", path = "vendor/server/entari_plugin_server-0.8.0+chtholly.1-py3-none-any.whl" },
+    { name = "entari-plugin-server", path = "vendor/server/entari_plugin_server-0.8.2+chtholly.1-py3-none-any.whl" },
     { name = "entari-plugin-user", specifier = ">=0.2.0" },
-    { name = "entari-plugin-webui", path = "vendor/webui/entari_plugin_webui-1.1.1+chtholly.4-py3-none-any.whl" },
+    { name = "entari-plugin-webui", path = "vendor/webui/entari_plugin_webui-1.1.2+chtholly.1-py3-none-any.whl" },
     { name = "exa-py", specifier = ">=2.16.2" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27.2" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
@@ -451,10 +454,10 @@ requires-dist = [
     { name = "orjson", specifier = ">=3.11.9" },
     { name = "psutil", specifier = ">=7.0.0" },
     { name = "rich", specifier = ">=13.9.4" },
-    { name = "satori-python", path = "vendor/satori/satori_python-1.3.9.post1+chtholly.1-py3-none-any.whl" },
-    { name = "satori-python-adapter-onebot11", marker = "extra == 'adapters'", specifier = ">=0.4.4" },
-    { name = "satori-python-adapter-qq", specifier = ">=0.4.2" },
-    { name = "satori-python-server", path = "vendor/satori/satori_python_server-1.3.7+chtholly.1-py3-none-any.whl" },
+    { name = "satori-python", path = "vendor/satori/satori_python-1.3.11+chtholly.1-py3-none-any.whl" },
+    { name = "satori-python-adapter-onebot11", marker = "extra == 'adapters'", path = "vendor/satori/satori_python_adapter_onebot11-0.6.0+chtholly.1-py3-none-any.whl" },
+    { name = "satori-python-adapter-qq", path = "vendor/satori/satori_python_adapter_qq-0.6.2+chtholly.1-py3-none-any.whl" },
+    { name = "satori-python-server", path = "vendor/satori/satori_python_server-1.3.11+chtholly.1-py3-none-any.whl" },
     { name = "tzdata", specifier = ">=2026.3" },
 ]
 provides-extras = ["adapters"]
@@ -606,7 +609,7 @@ name = "entari-plugin-browser"
 version = "0.6.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari" },
     { name = "graiax-playwright" },
     { name = "graiax-text2img-playwright" },
     { name = "playwright" },
@@ -628,7 +631,7 @@ source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiosqlite" },
     { name = "alembic" },
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari" },
     { name = "arclet-letoderea" },
     { name = "graia-amnesia" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -641,11 +644,11 @@ wheels = [
 
 [[package]]
 name = "entari-plugin-htmlrender"
-version = "0.1.0+chtholly.1"
-source = { path = "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.1-py3-none-any.whl" }
+version = "0.1.0+chtholly.2"
+source = { path = "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.2-py3-none-any.whl" }
 dependencies = [
     { name = "anyio" },
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari", extra = ["pydantic"] },
     { name = "exceptiongroup" },
     { name = "jinja2" },
     { name = "markdown" },
@@ -655,7 +658,7 @@ dependencies = [
     { name = "typing-extensions" },
 ]
 wheels = [
-    { filename = "entari_plugin_htmlrender-0.1.0+chtholly.1-py3-none-any.whl", hash = "sha256:cb25555c49b24422b4ff2dca1764064fe648c137b6ee2eef92fe6f0b15e02e13" },
+    { filename = "entari_plugin_htmlrender-0.1.0+chtholly.2-py3-none-any.whl", hash = "sha256:19789755bd2ef9e003374eadd08554da71ee38b2a8dbf6a8d9a32e77fa00aa84" },
 ]
 
 [package.optional-dependencies]
@@ -668,7 +671,7 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'all'", specifier = ">=3.12.0" },
     { name = "aiohttp", marker = "extra == 'filehost'", specifier = ">=3.12.0" },
     { name = "anyio", specifier = ">=4.12.0" },
-    { name = "arclet-entari", extras = ["pydantic"], specifier = ">=0.18.6,<0.19.0" },
+    { name = "arclet-entari", extras = ["pydantic"], specifier = "==0.19.4" },
     { name = "exceptiongroup", specifier = ">=1.3.0" },
     { name = "jinja2", specifier = ">=3.0.3" },
     { name = "markdown", specifier = ">=3.10.0" },
@@ -695,16 +698,16 @@ provides-extras = ["all", "filehost", "pillow", "playwright", "prometheus", "sen
 
 [[package]]
 name = "entari-plugin-llm"
-version = "0.5.0rc4+chtholly.1"
-source = { path = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.1-py3-none-any.whl" }
+version = "0.5.0rc4+chtholly.2"
+source = { path = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.2-py3-none-any.whl" }
 dependencies = [
     { name = "agno", extra = ["openai", "sqlite"] },
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari" },
     { name = "docstring-parser" },
     { name = "entari-plugin-user" },
 ]
 wheels = [
-    { filename = "entari_plugin_llm-0.5.0rc4+chtholly.1-py3-none-any.whl", hash = "sha256:09ff81b0dca33141aaa035df92a482983a0b135344b821a9bacd6aad496bcc31" },
+    { filename = "entari_plugin_llm-0.5.0rc4+chtholly.2-py3-none-any.whl", hash = "sha256:379b792bef7df2f4be905d26c2eeb297176031b6fd610c5acc7109b13134d3f9" },
 ]
 
 [package.metadata]
@@ -734,7 +737,7 @@ version = "0.2.0+chtholly.1"
 source = { path = "vendor/permission/entari_plugin_permission-0.2.0+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "arclet-cithun" },
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari" },
     { name = "entari-plugin-database" },
     { name = "entari-plugin-user" },
 ]
@@ -752,21 +755,25 @@ requires-dist = [
 
 [[package]]
 name = "entari-plugin-server"
-version = "0.8.0+chtholly.1"
-source = { path = "vendor/server/entari_plugin_server-0.8.0+chtholly.1-py3-none-any.whl" }
+version = "0.8.2+chtholly.1"
+source = { path = "vendor/server/entari_plugin_server-0.8.2+chtholly.1-py3-none-any.whl" }
 dependencies = [
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari" },
+    { name = "satori-python-client" },
+    { name = "satori-python-core" },
     { name = "satori-python-server" },
 ]
 wheels = [
-    { filename = "entari_plugin_server-0.8.0+chtholly.1-py3-none-any.whl", hash = "sha256:7db2f7871bd7525e4a53797228472ab44e2b1ac98d7a7bf0585ec19b133d6899" },
+    { filename = "entari_plugin_server-0.8.2+chtholly.1-py3-none-any.whl", hash = "sha256:e72d764d9e850e9bdb6f1110fb6eb220ed229226e044ece51efaca237fd4340f" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "arclet-entari", specifier = ">=0.19.0rc1" },
+    { name = "arclet-entari", specifier = ">=0.19.0.post2" },
     { name = "fastapi", marker = "extra == 'fastapi'", specifier = ">=0.116.1" },
-    { name = "satori-python-server", specifier = ">=1.3.0,<1.4.0" },
+    { name = "satori-python-client", specifier = ">=1.3.11,<1.4.0" },
+    { name = "satori-python-core", specifier = ">=1.3.11,<1.4.0" },
+    { name = "satori-python-server", specifier = ">=1.3.11,<1.4.0" },
 ]
 provides-extras = ["fastapi"]
 
@@ -775,7 +782,7 @@ name = "entari-plugin-user"
 version = "0.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari" },
     { name = "entari-plugin-database" },
     { name = "expiringdictx" },
 ]
@@ -786,25 +793,25 @@ wheels = [
 
 [[package]]
 name = "entari-plugin-webui"
-version = "1.1.1+chtholly.4"
-source = { path = "vendor/webui/entari_plugin_webui-1.1.1+chtholly.4-py3-none-any.whl" }
+version = "1.1.2+chtholly.1"
+source = { path = "vendor/webui/entari_plugin_webui-1.1.2+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "ansi2html" },
-    { name = "arclet-entari", extra = ["full", "pydantic"] },
+    { name = "arclet-entari", extra = ["dotenv", "yaml"] },
     { name = "entari-plugin-database" },
     { name = "entari-plugin-server" },
     { name = "fastapi" },
 ]
 wheels = [
-    { filename = "entari_plugin_webui-1.1.1+chtholly.4-py3-none-any.whl", hash = "sha256:18a3e2cd3b80e8eb0cb0ecf4d7636c1f34a7c90bb6af6c5e72cdc80098b1e1ae" },
+    { filename = "entari_plugin_webui-1.1.2+chtholly.1-py3-none-any.whl", hash = "sha256:e1215d00af5f3e91ae76b41353d7c8263caab4581b78fe07a4f6c39183c9b2d5" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "ansi2html", specifier = ">=1.9.2" },
-    { name = "arclet-entari", extras = ["dotenv", "yaml"], specifier = ">=0.19.2" },
+    { name = "arclet-entari", extras = ["dotenv", "yaml"], specifier = ">=0.19.3.post1" },
     { name = "entari-plugin-database", specifier = ">=0.4.2" },
-    { name = "entari-plugin-server", specifier = ">=0.7.1" },
+    { name = "entari-plugin-server", specifier = ">=0.8.2" },
     { name = "fastapi", specifier = ">=0.135.1" },
 ]
 
@@ -2040,8 +2047,8 @@ wheels = [
 
 [[package]]
 name = "satori-python"
-version = "1.3.9.post1+chtholly.1"
-source = { path = "vendor/satori/satori_python-1.3.9.post1+chtholly.1-py3-none-any.whl" }
+version = "1.3.11+chtholly.1"
+source = { path = "vendor/satori/satori_python-1.3.11+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "aiohttp" },
     { name = "cryptography" },
@@ -2055,7 +2062,7 @@ dependencies = [
     { name = "yarl" },
 ]
 wheels = [
-    { filename = "satori_python-1.3.9.post1+chtholly.1-py3-none-any.whl", hash = "sha256:eb112e3420daf280b9e39192e0c7119d5685511ab7ef7202b1db072e7549d6b7" },
+    { filename = "satori_python-1.3.11+chtholly.1-py3-none-any.whl", hash = "sha256:67d8a91f0b8da61a72b8dfa2f61a55dee121aa6205a9563b225434455c7f2bca" },
 ]
 
 [package.metadata]
@@ -2076,32 +2083,39 @@ provides-extras = ["msgspec"]
 
 [[package]]
 name = "satori-python-adapter-onebot11"
-version = "0.5.0"
-source = { registry = "https://pypi.org/simple" }
+version = "0.6.0+chtholly.1"
+source = { path = "vendor/satori/satori_python_adapter_onebot11-0.6.0+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "satori-python-server" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ec/fa/ee0a5e80446e0da46e85982d8e0270b36dd8bb24a004b786afbd806bfaf9/satori_python_adapter_onebot11-0.5.0.tar.gz", hash = "sha256:2ffd70f2e25afa64d69715102e5392124fdf3b1c27a2ebddd57f30bf929f8d6b", size = 17458, upload-time = "2026-07-08T14:36:21.851Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c3/38/ab1675c69cb3253f85cfe50af3d17b6176bde99a0ed4804a6da4cc88cbd6/satori_python_adapter_onebot11-0.5.0-py3-none-any.whl", hash = "sha256:d9d52cf581152dff369f8833cb66a0b9349d0c6e6d796bd2f14db4e93ac020a9", size = 22304, upload-time = "2026-07-08T14:36:21.04Z" },
+    { filename = "satori_python_adapter_onebot11-0.6.0+chtholly.1-py3-none-any.whl", hash = "sha256:4b3329e0f9c87dcb6b1297f3bf58c595198826dade08e6ceb96c72c31273f4c1" },
 ]
+
+[package.metadata]
+requires-dist = [{ name = "satori-python-server", specifier = ">=1.3.11,<1.4.0" }]
 
 [[package]]
 name = "satori-python-adapter-qq"
-version = "0.4.3"
-source = { registry = "https://pypi.org/simple" }
+version = "0.6.2+chtholly.1"
+source = { path = "vendor/satori/satori_python_adapter_qq-0.6.2+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "cryptography" },
     { name = "satori-python" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5f/8c/e37f4affe037780752113a7312a7c2fe8afdd4a3d2c5e72bd7f8ff6120d7/satori_python_adapter_qq-0.4.3.tar.gz", hash = "sha256:0110130cc89980d7ff8c5eaf173307bcc6c031aa6f014745626621495cb56761", size = 32625, upload-time = "2026-08-06T03:04:22.96Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/24/62/ddd2c171beb34c9183786436ba5491b353b92c572eee96cf53618e48dbe2/satori_python_adapter_qq-0.4.3-py3-none-any.whl", hash = "sha256:533bd686c2277369215db15a017d7d2db056a7c6ecf7c801138aa32d3a4d9e98", size = 37363, upload-time = "2026-08-06T03:04:21.896Z" },
+    { filename = "satori_python_adapter_qq-0.6.2+chtholly.1-py3-none-any.whl", hash = "sha256:96d54c0c3b0d67af797bb6916007fd575739e5d557ba7efa04e8e3110f9666a2" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", specifier = ">=46.0.4" },
+    { name = "satori-python", specifier = ">=1.3.11,<1.4.0" },
 ]
 
 [[package]]
 name = "satori-python-client"
-version = "1.3.7"
+version = "1.3.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2111,27 +2125,27 @@ dependencies = [
     { name = "satori-python-core" },
     { name = "yarl" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a9/54/1da138108e2899cb1cba6c729c8f7a97c0c570e3d6b552a27b699b38856e/satori_python_client-1.3.7.tar.gz", hash = "sha256:94343cd06d00a23bf5951c9f5c25efe43aec25c7a49e3ef521ce603e3207a7a9", size = 20925, upload-time = "2026-07-08T14:33:06.262Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/4b/d4/f50625771f86b2d1550591d4cc86a5903628d76ddac5b7643897ca6094bd/satori_python_client-1.3.11.tar.gz", hash = "sha256:5015efa3f2a0e3f4182620f50b2f4170547c98496e832af164d326fa854d072d", size = 21153, upload-time = "2026-10-26T03:22:14.571Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/2d/8c/3ef67ea920d6eb677fab4991e51e9fb800d1cbab51b88704dcb520b2a0eb/satori_python_client-1.3.7-py3-none-any.whl", hash = "sha256:748470043b23f8585b894b36d3d333a6b92759da47b99069c0f9c3edc078505d", size = 24113, upload-time = "2026-07-08T14:33:05.366Z" },
+    { url = "https://files.pythonhosted.org/packages/52/6d/831a61a4193f914b10ae0c5f3d66b21be8858f22b6335a0dccf86f3d9aa2/satori_python_client-1.3.11-py3-none-any.whl", hash = "sha256:390e6b024d572f768131281db50f25ce3ae17cfa495985bfbfc12b8dd2049206", size = 24191, upload-time = "2026-10-26T03:22:13.583Z" },
 ]
 
 [[package]]
 name = "satori-python-core"
-version = "1.3.9.post1"
+version = "1.3.11"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a2/2e/fde1e47cd45608cf8dbf871d99aaf2cacdc008846e714f25a1a482a38bdc/satori_python_core-1.3.9.post1.tar.gz", hash = "sha256:61058ef4357f6c687d7dccb61bba031d1a44a7e988c57a0ca897ad5a64b4de5c", size = 22797, upload-time = "2026-07-20T03:46:22.814Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/b4/78/1cc3236e22da7f8bfe477b243a2ddaa000749a8d8e9cfaec49be1ed60035/satori_python_core-1.3.11.tar.gz", hash = "sha256:3a13537f80dae47cee4800642741a2947ccce1b471b6bb18fbbf88238f55a76b", size = 24203, upload-time = "2026-10-26T03:22:02.219Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b6/89/a8153b3b1c2c6d07ac097b0cf0376138317696cfd37c235360bcb08c2804/satori_python_core-1.3.9.post1-py3-none-any.whl", hash = "sha256:4c0f6a3d9cb455f695473ed78fb8ffdd78e8d485c184baae8b9d82d0a2c2449c", size = 23866, upload-time = "2026-07-20T03:46:21.884Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/a9/6b6be8b5c9c8bbf714c1795aefb08f2d28e886c4bafb65711c064107e168/satori_python_core-1.3.11-py3-none-any.whl", hash = "sha256:05e796df4b548667d9b12dcebb3b8f2bb8d3b6c43ef2a3fa7a066d931af32eab", size = 25440, upload-time = "2026-10-26T03:22:01.371Z" },
 ]
 
 [[package]]
 name = "satori-python-server"
-version = "1.3.7+chtholly.1"
-source = { path = "vendor/satori/satori_python_server-1.3.7+chtholly.1-py3-none-any.whl" }
+version = "1.3.11+chtholly.1"
+source = { path = "vendor/satori/satori_python_server-1.3.11+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "aiohttp" },
     { name = "graia-amnesia", extra = ["uvicorn"] },
@@ -2144,7 +2158,7 @@ dependencies = [
     { name = "yarl" },
 ]
 wheels = [
-    { filename = "satori_python_server-1.3.7+chtholly.1-py3-none-any.whl", hash = "sha256:64cce3a82dab2bd196625092879f8551e5c664ae70d63a7937132d7cd74352e6" },
+    { filename = "satori_python_server-1.3.11+chtholly.1-py3-none-any.whl", hash = "sha256:1a92adcee28cce1704af91fbcc5850040c9318515af3b512a5f5a14d350c4070" },
 ]
 
 [package.metadata]
@@ -2154,7 +2168,7 @@ requires-dist = [
     { name = "launart", specifier = ">=0.8.2" },
     { name = "loguru", specifier = ">=0.7.2" },
     { name = "python-multipart", specifier = ">=0.0.9" },
-    { name = "satori-python-core", specifier = ">=1.3.6,<1.4.0" },
+    { name = "satori-python-core", specifier = ">=1.3.11,<1.4.0" },
     { name = "starlette", specifier = ">=0.40.0" },
     { name = "websockets", specifier = ">=15.0.1" },
     { name = "yarl", specifier = ">=1.9.4" },

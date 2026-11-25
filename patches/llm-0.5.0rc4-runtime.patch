@@ -1069,3 +1069,45 @@
 -    return tools, executors
 +    return tools, executors
 \ No newline at end of file
+--- a/entari_plugin_llm/sessions.py
++++ b/entari_plugin_llm/sessions.py
+@@ -25,10 +25,18 @@
+ from .pricing import resolve_metrics_cost
+ 
+ 
++def group_session_owner(session: UserSession) -> str:
++    platform = session.platform
++    if platform == "qq-client" and session.internal.account.self_info.adapter == "onebot":
++        # Keep the existing Agno owner and JSON pointer, not the transport platform.
++        platform = "onebot"
++    return f"{platform}:{session.channel.id}"
++
++
+ def resolve_session_owner(session: UserSession) -> int | str:
+     """群聊按平台与频道共享会话，私聊仍然按用户隔离。"""
+     if session.channel_type == ChannelType.TEXT:
+-        return f"{session.platform}:{session.channel.id}"
++        return group_session_owner(session)
+     return session.user_id
+ 
+ 
+--- a/entari_plugin_llm/handlers/chat.py
++++ b/entari_plugin_llm/handlers/chat.py
+@@ -14,6 +14,7 @@
+ from ..context import group_context
+ from ..exception import ModelNotFoundError
+ from ..manager import LLMSessionManager
++from ..sessions import group_session_owner
+ from ..tools import load_tools
+ from .check import check_config
+ 
+@@ -49,7 +50,7 @@
+     )
+     sender = str(session.user_id) if not sender_name else f"{sender_name}({session.user_id})"
+     group_context.record(
+-        f"{session.platform}:{event.channel.id}",
++        group_session_owner(session),
+         message_id=event.message.id,
+         sender=sender,
+         text=session.session.content,
+

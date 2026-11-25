@@ -18,7 +18,7 @@ basic:
     - .
   nickname: Chtholly
   superusers:
-    onebot: []
+    qq-client: [] # OneBot V11; the official QQ adapter uses qq / qqguild.
     qq: []
   external_dirs:
     - ./plugins
@@ -262,10 +262,13 @@ plugins:
         access_token: ${{ env.ONEBOT_TOKEN }}
         path: onebot/v11
         endpoint: ws
+      # Remove this entry if you do not use official QQ. Select API and auth endpoints explicitly before enabling it.
+      # Legacy sandbox settings do not migrate to production; use confirmed test endpoints for testing.
       - $path: '@qq.websocket'
         app_id: ${{ env.QQ_APP_ID }}
         secret: ${{ env.QQ_APP_SECRET }}
-        is_sandbox: true
+        api_base: ${{ env.QQ_API_BASE }}
+        auth_base: ${{ env.QQ_AUTH_BASE }}
         intent:
           c2c_group_at_messages: true
     host: 127.0.0.1

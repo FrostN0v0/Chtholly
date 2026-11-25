@@ -11,7 +11,7 @@ from arclet.entari import MessageCreatedEvent, Session
 from arclet.entari.session import EntariProtocol
 from satori.client import Account, ApiInfo
 
-from plugins.llm_chat import protocol_compat, reaction_feedback
+from plugins.llm_chat import reaction_feedback
 
 pytest_plugins = ["native_chat_helpers"]
 
@@ -20,7 +20,6 @@ pytest_plugins = ["native_chat_helpers"]
 async def reaction_transport(native_transport, monkeypatch):
     """Replace external API IO only; keep native internal instrumentation intact."""
     monkeypatch.setattr(reaction_feedback, "_LLONEBOT_REACTION_BACKENDS", {})
-    restore = protocol_compat.install_entari_internal_bridge()
     account = Account(native_transport.account.self_info, ApiInfo(), [], EntariProtocol)
     account.connected.set()
     wire = []
@@ -62,7 +61,6 @@ async def reaction_transport(native_transport, monkeypatch):
     finally:
         gate.release.set()
         await account.protocol.session.close()
-        restore()
 
 
 def emoji(stage):

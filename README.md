@@ -55,17 +55,23 @@ uv run --locked main.py
 
 ## 运行内核
 
-本地聊天使用固定的 `Entari 0.19.2+chtholly.3`、`Launart 0.8.2+chtholly.1`、`entari-plugin-llm 0.5.0rc4` 与 `Agno 3.1.8`，由上游创建模型、注册工具和暂停／续跑 Agent。本地负责本轮授权、工具预算、输入归属、交付与审计。事实提取、图片理解、会话交接和问题分类共用严格无工具入口；该入口也隔离 Skills 和 provider 内建工具。
+本地聊天使用固定的 `Entari 0.19.4+chtholly.1`、`Launart 0.8.2+chtholly.1`、`entari-plugin-llm 0.5.0rc4+chtholly.2` 与 `Agno 3.1.8`，由上游创建模型、注册工具和暂停／续跑 Agent。本地负责本轮授权、工具预算、输入归属、交付与审计。事实提取、图片理解、会话交接和问题分类共用严格无工具入口；该入口也隔离 Skills 和 provider 内建工具。
 
 自定义 OpenAI 兼容服务应显式设置 `provider: openai-compatible`，`name` 使用服务实际接受的模型 ID，不额外添加旧 `openai/` 前缀；API 地址、密钥和额外参数仍由原生模型配置提供。独立 Images API、图片资源来源授权和显式 `send_msg` 不变，原生模型返回图片只准备资源，不自动发送。LiteLLM 仍用于 embedding／计数及上游可选后端，不作为本地备用 Agent 引擎。
 
-补丁 wheel 只通过 `scripts/build_patched_wheel.py` 从固定归档重建；源码 SHA256、Node/npm 和前端 lock 均由 builder 校验。WebUI 固定 `1.1.1+chtholly.4`，同时构建 Python 接缝与原生 Vue，不修改压缩产物。
+补丁 wheel 只通过 `scripts/build_patched_wheel.py` 从固定归档重建；源码 SHA256、Node/npm 和前端 lock 均由 builder 校验。WebUI 固定 `1.1.2+chtholly.1`，同时构建 Python 接缝与原生 Vue，不修改压缩产物。HTMLRender 的受管包仅声明与本项目验证过的 Entari 版本兼容，不全局覆盖其他插件的依赖约束。
 
 ```shell
 uv run --locked python scripts/build_patched_wheel.py --package entari
 uv run --locked python scripts/build_patched_wheel.py --package launart
 uv run --locked python scripts/build_patched_wheel.py --package llm
 uv run --locked python scripts/build_patched_wheel.py --package webui
+uv run --locked python scripts/build_patched_wheel.py --package server
+uv run --locked python scripts/build_patched_wheel.py --package satori
+uv run --locked python scripts/build_patched_wheel.py --package satori-server
+uv run --locked python scripts/build_patched_wheel.py --package satori-onebot11
+uv run --locked python scripts/build_patched_wheel.py --package satori-qq
+uv run --locked python scripts/build_patched_wheel.py --package htmlrender
 uv run --locked python -m scripts.probe_send_msg
 uv run --locked python -m scripts.probe_questions
 uv run --locked python scripts/smoke_startup.py
@@ -76,6 +82,12 @@ uv run --locked python scripts/smoke_startup.py
 启动 smoke 使用临时目录、自建无账号配置和独立数据库，不复制本地 `entari.yml` 或 `.env`；检查真实启动、重新安装后的数据保留以及无效配置在写盘前被拒绝。
 
 真实成员输入与问题答案进入同一启动初始化边界；范围策略和事实记忆迁移完成前，不创建新范围或认领答案。服务进入 `blocking` 阶段不等于迁移完成。
+
+### 升级已有适配器
+
+- **OneBot V11**：先停止所有共享数据库的旧实例，做好一致性备份，并同步升级远端 Satori／OneBot 适配器。平台从 `onebot` 改为 `qq-client`，适配器 `$path` 仍为 `@onebot11.reverse` 或 `@onebot11.forward`。将旧 `basic.superusers`、`llm.chance_of_full_chat` 和自定义 `$filter` 中的 OneBot 平台选择器改为 `qq-client`；保留官方 `qq`／`qqguild` 配置。
+- `main.py --check` 和 `--prepare` 不改数据库。正常启动在监听器和提醒工作器运行前事务迁移旧身份，保留成员绑定、会话、权限与提醒回执；旧原生 LLM 群会话继续使用原存储键。新旧绑定或频道冲突时回滚并停止，须核对归属后再启动，不要删除冲突记录强行合并。代码回退到旧适配器时应配套恢复升级前数据库，避免旧实例重新分配身份。
+- **官方 QQ**：新版不提供旧沙箱开关。原 `is_sandbox: true`、含义不明确的开关或 `sandbox_api_base` 会阻止启用；请停用该适配器，或先确认测试环境的 `api_base` **和** `auth_base` 再移除旧字段，不要直接删开关让测试流量进入正式环境。原正式环境的 `is_sandbox: false` 可移除。旧 `token` 须改为应用 ID 与密钥；Webhook 支持 `access` 列表，也保留原 `secrets` 映射。受管示例不会替你选择 QQ 环境；不用官方 QQ 可移除该适配器。
 
 ## 配置与 WebUI
 
@@ -106,6 +118,7 @@ WebUI 只保留原生设置编辑器。`llm_chat` 以配置模型生成的功能
 
 原生侧栏按 WebUI 的菜单顺序显示，包括「实时日志」`/logs`；会话记录是独立的 `llm_chat` 扩展页面，不取代原生日志。原生「聊天室」`/chat` 用于模型／消息链路测试，不等于 QQ 人格聊天、真实平台送达或本地会话归档验收。
 首页“连接平台”入口跟随实际适配器配置来源；“已配置”只描述配置状态，不代表协议账号已经在线。
+底部状态栏显示已安装的 Entari 与 WebUI 版本；展开账号可按平台、适配器查看在线状态与最近一分钟收发数。账号在线和本地发送计数不等于对方收到了消息。
 
 会话页左侧按会话序号、时间和角色分页，默认不为标题检索历史消息。需要按原话查找时，可组合正文、真实发言人和 UTC 日期筛选；点击结果定位到对应消息或旧事件。
 

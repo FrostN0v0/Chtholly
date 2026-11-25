@@ -21,6 +21,7 @@ _SENSITIVE_FIELDS = frozenset(
         "cookie",
         "cred",
         "role_token",
+        "app_secret",
         "secret",
         "authorization",
         "client_secret",
@@ -149,6 +150,71 @@ def validate_llm_chat_config(
         raise ConfigValidationError("Invalid llm_chat configuration", path=location) from None
 
 
+def _validate_secret(value: object, path: str) -> None:
+    if value in (None, ""):
+        return
+    if not isinstance(value, str):
+        raise ConfigValidationError("Sensitive fields must be strings or null", path=path)
+    matches = list(TEMPLATE.finditer(value))
+    references = [environment_reference(match.group("expression")) for match in matches]
+    if not references or any(reference is None for reference in references):
+        raise ConfigValidationError(
+            "Literal credentials cannot be saved; set an environment variable and use its reference",
+            code="literal_secret",
+            path=path,
+        )
+    # A reference with a literal fallback is itself a credential store.
+    if any(reference and (reference.default or reference.fallback) for reference in references):
+        raise ConfigValidationError(
+            "Sensitive environment references cannot contain literal defaults", code="literal_secret", path=path
+        )
+    if TEMPLATE.sub("", value).strip() not in ("", "Bearer", "Basic"):
+        raise ConfigValidationError(
+            "Sensitive values must contain only environment references", code="literal_secret", path=path
+        )
+
+
+def _validate_qq_adapters(adapters: object, env: Mapping[str, str], path: str) -> None:
+    if not isinstance(adapters, list) or not adapters:
+        return
+    from chtholly_qq_config import qq_adapter_mode, qq_config_issues
+
+    def resolve(value: str) -> object:
+        return interpolate_config_values(value, env)
+
+    for index, adapter in enumerate(adapters):
+        if not isinstance(adapter, Mapping):
+            continue
+        selector = adapter.get("$path")
+        if not isinstance(selector, str) or not (mode := qq_adapter_mode(resolve(selector))):
+            continue
+        location = f"{path}[{index}]"
+        if issue := next(qq_config_issues(adapter, mode, resolve), None):
+            field, message = issue
+            raise ConfigValidationError(message, path=f"{location}.{field}")
+        if mode == "webhook" and isinstance(secrets := adapter.get("secrets"), Mapping):
+            for secret in secrets.values():
+                _validate_secret(secret, f"{location}.secrets")
+
+
+def _validate_server_adapters(
+    body: Mapping[str, object], plugins: Mapping[str, object], env: Mapping[str, str]
+) -> None:
+    active = False
+    for key, plugin in plugins.items():
+        if not isinstance(key, str) or key.lstrip("~?") not in {"server", "entari_plugin_server", "plugins.server"}:
+            continue
+        if not isinstance(plugin, Mapping) or key.startswith("?") or plugin.get("$optional"):
+            continue
+        disabled = plugin.get("$disable", False)
+        if disabled is True or (key.startswith("~") and isinstance(disabled, bool)):
+            continue
+        active = True
+        _validate_qq_adapters(plugin.get("adapters"), env, f"{_path('config.plugins', key)}.adapters")
+    if active:
+        _validate_qq_adapters(body.get("adapters"), env, "config.adapters")
+
+
 def _validate_values(value: object, env: Mapping[str, str], path: str, active: set[int]) -> None:
     container = isinstance(value, (Mapping, list))
     if container:
@@ -161,31 +227,8 @@ def _validate_values(value: object, env: Mapping[str, str], path: str, active: s
             if not isinstance(key, str):
                 raise ConfigValidationError("Configuration keys must be strings", path=path)
             field = key.lower().replace("-", "_")
-            if (field in _SENSITIVE_FIELDS or field.endswith("_api_key")) and child not in (None, ""):
-                if not isinstance(child, str):
-                    raise ConfigValidationError("Sensitive fields must be strings or null", path=location)
-                matches = list(TEMPLATE.finditer(child))
-                references = [environment_reference(match.group("expression")) for match in matches]
-                if not references or any(reference is None for reference in references):
-                    raise ConfigValidationError(
-                        "Literal credentials cannot be saved; set an environment variable and use its reference",
-                        code="literal_secret",
-                        path=location,
-                    )
-                # A reference with a literal fallback is itself a credential store.
-                if any(reference and (reference.default or reference.fallback) for reference in references):
-                    raise ConfigValidationError(
-                        "Sensitive environment references cannot contain literal defaults",
-                        code="literal_secret",
-                        path=location,
-                    )
-                residue = TEMPLATE.sub("", child).strip()
-                if residue not in ("", "Bearer", "Basic"):
-                    raise ConfigValidationError(
-                        "Sensitive values must contain only environment references",
-                        code="literal_secret",
-                        path=location,
-                    )
+            if field in _SENSITIVE_FIELDS or field.endswith("_api_key"):
+                _validate_secret(child, location)
             _validate_values(child, env, location, active)
     elif isinstance(value, list):
         for index, child in enumerate(value):
@@ -224,6 +267,7 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
     for key, plugin in plugins.items():
         if _is_llm_chat(key) and isinstance(plugin, Mapping):
             _reject_legacy_chat_config(plugin, _path("config.plugins", key))
+    _validate_server_adapters(body, plugins, env)
     _validate_values(config, env, "config", set())
     for key, plugin in plugins.items():
         location = _path("config.plugins", key)

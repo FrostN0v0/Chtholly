@@ -1,0 +1,150 @@
+diff --git a/satori/adapters/onebot11/forward.py b/satori/adapters/onebot11/forward.py
+--- a/satori/adapters/onebot11/forward.py
++++ b/satori/adapters/onebot11/forward.py
+@@ -4,6 +4,7 @@
+ from contextlib import suppress
+ from dataclasses import dataclass
+ from datetime import datetime
++from itertools import count
+ from typing import cast
+ 
+ import aiohttp
+@@ -53,6 +54,7 @@
+         self.access_token = config.access_token
+         self.close_signal = asyncio.Event()
+         self.response_waiters: dict[str, asyncio.Future] = {}
++        self._login_serials = count()
+         self.logins: dict[str, Login] = {}
+ 
+         apply(self, lambda _: self, lambda _: self.logins[_])
+@@ -65,10 +67,7 @@
+         )
+ 
+     async def get_logins(self) -> list[Login]:
+-        logins = list(self.logins.values())
+-        for index, login in enumerate(logins):
+-            login.sn = index
+-        return logins
++        return list(self.logins.values())
+ 
+     @property
+     def required(self) -> set[str]:
+@@ -79,10 +78,11 @@
+         return {"preparing", "blocking", "cleanup"}
+ 
+     async def message_handle(self):
+-        async def _login_update(add=True):
++        async def _login_update(self_id: str):
+             self_info = await self.call_api("get_login_info")
++            previous = self.logins.get(self_id)
+             login = Login(
+-                sn=0,
++                sn=previous.sn if previous is not None else next(self._login_serials),
+                 status=LoginStatus.ONLINE,
+                 adapter="onebot",
+                 platform="qq-client",
+@@ -94,7 +94,7 @@
+                 features=["guild.plain"],
+             )
+             self.logins[self_id] = login
+-            if add:
++            if previous is None:
+                 await self.server.post(Event(EventType.LOGIN_ADDED, datetime.now(), login))
+             else:
+                 await self.server.post(Event(EventType.LOGIN_UPDATED, datetime.now(), login))
+@@ -108,10 +108,7 @@
+             event_type = onebot11_event_type(data)
+             if event_type == "meta_event.lifecycle.connect":
+                 self_id = str(data["self_id"])
+-                if self_id not in self.logins:
+-                    asyncio.create_task(_login_update())
+-                else:
+-                    asyncio.create_task(_login_update(add=False))
++                asyncio.create_task(_login_update(self_id))
+             elif event_type == "meta_event.lifecycle.enable":
+                 logger.warning(f"received lifecycle.enable event that is only supported in http adapter: {data}")
+                 continue
+@@ -121,7 +118,7 @@
+             elif event_type == "meta_event.heartbeat":
+                 self_id = str(data["self_id"])
+                 if self_id not in self.logins:
+-                    asyncio.create_task(_login_update())
++                    asyncio.create_task(_login_update(self_id))
+                 logger.trace(f"received heartbeat from {self_id}")
+             else:
+                 self_id = str(data["self_id"])
+diff --git a/satori/adapters/onebot11/reverse.py b/satori/adapters/onebot11/reverse.py
+--- a/satori/adapters/onebot11/reverse.py
++++ b/satori/adapters/onebot11/reverse.py
+@@ -3,6 +3,7 @@
+ import asyncio
+ from dataclasses import dataclass
+ from datetime import datetime
++from itertools import count
+ 
+ from launart import Launart, any_completed
+ from launart.status import Phase
+@@ -48,10 +49,11 @@
+         self.close_signal.set()
+ 
+     async def message_handle(self):
+-        async def _login_update(add=True):
++        async def _login_update(self_id: str):
+             self_info = await self.call_api("get_login_info")
++            previous = self.adapter.logins.get(self_id)
+             login = Login(
+-                sn=0,
++                sn=previous.sn if previous is not None else next(self.adapter._login_serials),
+                 status=LoginStatus.ONLINE,
+                 adapter="onebot",
+                 platform="qq-client",
+@@ -63,7 +65,7 @@
+                 features=["guild.plain"],
+             )
+             self.adapter.logins[self_id] = login
+-            if add:
++            if previous is None:
+                 await self.adapter.server.post(Event(EventType.LOGIN_ADDED, datetime.now(), login))
+             else:
+                 await self.adapter.server.post(Event(EventType.LOGIN_UPDATED, datetime.now(), login))
+@@ -77,10 +79,7 @@
+             event_type = onebot11_event_type(data)
+             if event_type == "meta_event.lifecycle.connect":
+                 self_id = str(data["self_id"])
+-                if self_id not in self.adapter.logins:
+-                    asyncio.create_task(_login_update())
+-                else:
+-                    asyncio.create_task(_login_update(add=False))
++                asyncio.create_task(_login_update(self_id))
+             elif event_type == "meta_event.lifecycle.enable":
+                 logger.warning(f"received lifecycle.enable event that is only supported in http adapter: {data}")
+                 continue
+@@ -90,7 +89,7 @@
+             elif event_type == "meta_event.heartbeat":
+                 self_id = str(data["self_id"])
+                 if self_id not in self.adapter.logins:
+-                    asyncio.create_task(_login_update())
++                    asyncio.create_task(_login_update(self_id))
+                 logger.trace(f"received heartbeat from {self_id}")
+             else:
+                 self_id = str(data["self_id"])
+@@ -165,6 +164,7 @@
+         self.config = config
+         self.endpoint = URL(config.prefix) / config.path / config.endpoint
+         self.access_token = config.access_token
++        self._login_serials = count()
+         self.logins: dict[str, Login] = {}
+         self.connections: dict[str, _Connection] = {}
+         self.offline_tasks: dict[str, asyncio.Task] = {}
+@@ -176,10 +176,7 @@
+         return platform == "qq-client" and self_id in self.connections
+ 
+     async def get_logins(self) -> list[Login]:
+-        logins = list(self.logins.values())
+-        for index, login in enumerate(logins):
+-            login.sn = index
+-        return logins
++        return list(self.logins.values())
+ 
+     @property
+     def required(self) -> set[str]:

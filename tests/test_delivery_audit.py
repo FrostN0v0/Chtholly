@@ -80,7 +80,7 @@ def _session(account, message_id="incoming-1", channel="group-1", user="actor-1"
 
 @pytest.fixture
 async def transport(monkeypatch):
-    login = Login(sn=0, platform="onebot", adapter="onebot", user=User("audit-bot"))
+    login = Login(sn=0, platform="qq-client", adapter="onebot", user=User("audit-bot"))
     account = Account(login, ApiInfo(), [], EntariProtocol)
     state = SimpleNamespace(outcome="success", wire=[], gate=None, entered=asyncio.Event(), receipt_body=str)
 

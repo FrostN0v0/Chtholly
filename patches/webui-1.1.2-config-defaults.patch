@@ -9,7 +9,26 @@ diff --git a/src/entari_webui_config_ops.py b/src/entari_webui_config_ops.py
  
  from ruamel.yaml import CommentedMap, CommentedSeq
  
-@@ -205,25 +206,106 @@
+@@ -35,8 +36,17 @@
+     return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
+ 
+ 
+ def _equal(left: Any, right: Any) -> bool:
+-    return left == right
++    if _is_mapping(left) and _is_mapping(right):
++        return left.keys() == right.keys() and all(_equal(value, right[key]) for key, value in left.items())
++    if _is_sequence(left) and _is_sequence(right):
++        return len(left) == len(right) and all(_equal(a, b) for a, b in zip(left, right))
++    if isinstance(left, bool) or isinstance(right, bool):
++        return type(left) is type(right) and left == right
++    for scalar_type in (str, int, float):
++        if isinstance(left, scalar_type) or isinstance(right, scalar_type):
++            return isinstance(left, scalar_type) and isinstance(right, scalar_type) and left == right
++    return type(left) is type(right) and left == right
+ 
+ 
+ def _wrap(value: Any) -> Any:
+@@ -205,25 +215,106 @@
              raise ValueError(f"unknown op: {op.kind}")
  
  
@@ -124,7 +143,7 @@ diff --git a/src/entari_webui_config_ops.py b/src/entari_webui_config_ops.py
                  continue
              out[key] = value
              continue
-@@ -233,15 +315,17 @@
+@@ -233,15 +324,17 @@
                  raw[key],
                  value,
                  nested_effective if _is_mapping(nested_effective) else {},

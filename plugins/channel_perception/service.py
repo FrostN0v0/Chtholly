@@ -10,8 +10,10 @@ from satori.model import Member, IterablePageResult
 from arclet.entari import Session, ChannelType
 from launart.status import Phase
 from arclet.entari.logger import log
+from graia.amnesia.builtins.sqla import SqlalchemyService
 
 from utils.sqlite_errors import sqlite_error_label
+from utils.startup.onebot_identity import require_migrated_onebot_identities
 
 from .core import clean_text, collect_image_sources
 from .config import ChannelPerceptionConfig
@@ -326,6 +328,10 @@ class ChannelPerceptionService(Service):
 
     async def launch(self, manager: Launart):
         async with self.stage("preparing"):
+            # Embedded Entari startup must not create a second set of identities.
+            database = manager.get_component(SqlalchemyService)
+            async with database.engines[""].connect() as connection:
+                await connection.run_sync(require_migrated_onebot_identities)
             await initialize_message_store()
             self._worker = asyncio.create_task(self._run_worker(), name="channel-perception-writer")
         async with self.stage("blocking"):

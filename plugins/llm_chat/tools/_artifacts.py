@@ -134,7 +134,7 @@ def build_source_file(artifact: Artifact, data: bytes) -> File:
     if not isinstance(data, bytes) or not data or len(data) > MAX_SOURCE_ZIP_BYTES:
         raise DeliveryError("source archive is empty or exceeds the delivery size limit")
     try:
-        return File.of(raw=data, mime="application/zip", title=_safe_title(artifact.title))
+        return File.of(raw=data, mime="application/zip", name=_safe_title(artifact.title))
     except (TypeError, ValueError):
         raise DeliveryError("source archive could not be prepared for delivery") from None
 

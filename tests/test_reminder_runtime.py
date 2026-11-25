@@ -9,7 +9,7 @@ import sqlite3
 from datetime import datetime, timezone, timedelta
 
 import pytest
-from satori import User, Login, Channel, ChannelType, MessageObject
+from satori import User, Login, Channel, ChannelType, LoginStatus, MessageObject
 from sqlalchemy import text, event
 from arclet.entari.config import EntariConfig
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -142,7 +142,12 @@ async def test_offline_account_online_wake_single_claim_and_group_has_no_quote(d
         await worker.start()
         await worker.claim_ready()
         assert await store.get_occurrence(store.ReminderClaim(goal.task_ref, "none", 0, 1, datetime.now(UTC))) is None
+        account.self_info.status = LoginStatus.CONNECT
         account.connected.set()
+        worker.account_update(account)
+        await worker.claim_ready()
+        assert (await store.get_task_for_service(goal.task_ref)).current_occurrence == 0
+        account.self_info.status = LoginStatus.ONLINE
         worker.account_update(account)
         await asyncio.gather(worker.claim_ready(), worker.claim_ready())
         await settled(worker)
@@ -160,13 +165,8 @@ async def test_offline_account_online_wake_single_claim_and_group_has_no_quote(d
 
 @pytest.mark.asyncio
 async def test_direct_adapter_account_discovered_after_start_without_account_update(db, fake_generation):
-    from satori import LoginStatus
-    from entari_plugin_server.patch import DirectAdapterServer
-
     accounts = []
-    account = Account()
-    account.protocol.server = object.__new__(DirectAdapterServer)
-    account.self_info.status = LoginStatus.ONLINE
+    account = Account(connected=True)
     due_task = await task()
 
     async def runner(session, ctx, prepared, **kwargs):

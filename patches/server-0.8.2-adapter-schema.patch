@@ -1,0 +1,212 @@
+diff --git a/entari_plugin_server/__init__.py b/entari_plugin_server/__init__.py
+--- a/entari_plugin_server/__init__.py
++++ b/entari_plugin_server/__init__.py
+@@ -91,6 +91,12 @@
+         annos = inspect.get_annotations(ext.__init__, globals=module.__dict__, locals=globals(), eval_str=True)
+         if len(annos) == 1 and "config" in annos:
+             config_cls = annos["config"]
++            if validate_raw := getattr(config_cls, "__entari_config_issues__", None):
++                # BasicConfModel discards unknown keys; adapter migration checks need the original fields.
++                issues = [f"{field}: {message}" for field, message in validate_raw(adapter_config)]
++                if issues:
++                    # Entari's rich plugin tracebacks include configuration locals.
++                    return "; ".join(issues)
+             dcls = make_dataclass(
+                 "AdapterConfig",
+                 [],
+@@ -98,10 +104,10 @@
+             )
+             _schema = config_model_schema(
+                 dcls,
+-                ref_root=f"/properties/plugins/properties/{_plg._config_key}/properties/adapters/items/oneOf/{len(_adapter_schemas)}/"
++                ref_root=f"/$defs/adapter_{len(_adapter_schemas)}/"
+             )
+             _schema["properties"]["$path"] = {"const": adapter_config["$path"]}
+-            _schema["required"] = ["$path"]
++            _schema.setdefault("required", []).append("$path")
+             _adapter_schemas.append(_schema)
+             dcls_instance = config_model_validate(dcls, args)
+             return ext(dcls_instance)  # type: ignore
+@@ -117,7 +123,7 @@
+         )
+         _schema = config_model_schema(
+             dcls,
+-            ref_root=f"/properties/plugins/properties/{_plg._config_key}/properties/adapters/items/oneOf/{len(_adapter_schemas)}/"
++            ref_root=f"/$defs/adapter_{len(_adapter_schemas)}/"
+         )
+         _schema["properties"]["$path"] = {"const": adapter_config["$path"]}
+         _schema["required"] = ["$path"]
+@@ -130,13 +136,31 @@
+     return None
+ 
+ 
+-adapters: list[Adapter] = [*filter(None, map(_load_adapter, conf.adapters + EntariConfig.instance.data.get("adapters", [])))]
++def _load_adapters() -> list[Adapter] | None:
++    loaded = []
++    for config in (*conf.adapters, *EntariConfig.instance.data.get("adapters", [])):
++        adapter = _load_adapter(config)
++        if isinstance(adapter, str):
++            logger.error(f"适配器配置无效，Satori 服务未启动：{adapter}")
++            _adapter_schemas.clear()
++            return None
++        if adapter is not None:
++            loaded.append(adapter)
++    return loaded
++
++
++_loaded_adapters = _load_adapters()
++adapters: list[Adapter] = [] if _loaded_adapters is None else _loaded_adapters
+ 
+ _plg.register_schema(
+     "properties.adapters",
+     {
+         "type": "array",
+-        "items": {"oneOf": _adapter_schemas} if _adapter_schemas else {"type": "object"},
++        "items": {
++            "oneOf": [{"$ref": f"#/$defs/adapter_{index}"} for index in range(len(_adapter_schemas))]
++        } if _adapter_schemas else {"type": "object"},
++        # Entari rebases fragment definitions for standalone and full-file schemas.
++        "$defs": {f"adapter_{index}": schema for index, schema in enumerate(_adapter_schemas)},
+         "title": "Adapters"
+     },
+     replace=True
+@@ -146,12 +170,13 @@
+     logger.debug(f"Applying adapter {adapter}")
+     server.apply(adapter)
+ 
+-if conf.transfer_client:
+-    logger.debug("Applying Client Event Transfer")
+-    server.apply(EntariAdapter())
+-
+-plugin.add_service(ASGI := server.asgi_service)
+-plugin.add_service(server)
++ASGI = server.asgi_service
++if _loaded_adapters is not None:
++    if conf.transfer_client:
++        logger.debug("Applying Client Event Transfer")
++        server.apply(EntariAdapter())
++    plugin.add_service(ASGI)
++    plugin.add_service(server)
+ 
+ 
+ def _remove_subsequence(seq, subseq):
+diff --git a/entari_plugin_server/patch.py b/entari_plugin_server/patch.py
+--- a/entari_plugin_server/patch.py
++++ b/entari_plugin_server/patch.py
+@@ -1,12 +1,10 @@
+ from io import BytesIO
+-from typing import TYPE_CHECKING
+ 
+ from arclet.entari import Entari
+ from arclet.entari.logger import log
+ from arclet.entari.session import EntariProtocol
+ from arclet.letoderea.utils import add_task
+ from satori import Api, Event, EventType, LoginStatus
+-from satori import event as events
+ from satori.client import Account, ApiInfo
+ from satori.exception import (
+     ActionFailed,
+@@ -94,71 +92,53 @@
+ class DirectAdapterServer(Server):
+     async def post(self, event: Event):
+         app = Entari.current()
+-        proxy_urls = []
+-        for provider in self.providers:
+-            proxy_urls.extend(provider.proxy_urls())
+         await super().post(event)
+-        config = ApiInfo(self.host, self.port, self.path, self.token)
+-        if event.type in (EventType.LOGIN_ADDED, EventType.LOGIN_UPDATED):
+-            if TYPE_CHECKING:
+-                assert isinstance(event, events.LoginEvent)
+-            login = event.login
+-            if not login.user:
+-                logger.warning(f"Received login-updated event without user info: {login}")
+-                return
+-            login_sn = login.identifier
+-            if login_sn not in app.accounts:
+-                account = Account(
+-                    login,
+-                    config,
+-                    proxy_urls,
+-                    DirectAdapterProtocol,
+-                )
++        login = event.login
++        registering = event.type in (EventType.LOGIN_ADDED, EventType.LOGIN_UPDATED)
++        removing = event.type == EventType.LOGIN_REMOVED
++        if not login.user:
++            logger.warning(f"Received {event.type} event without user info")
++            return
++        login_sn = login.identifier
++        previous = app.accounts.get(login_sn)
++        if previous is None and not registering:
++            logger.warning(f"Received {event.type} event for unknown account")
++            return
++        if (
++            previous is not None
++            and isinstance(previous.protocol, DirectAdapterProtocol)
++            and getattr(previous.protocol, "server", None) is self
++        ):
++            account = previous
++        else:
++            config = ApiInfo(self.host, self.port, self.path, self.token)
++            proxy_urls = [url for provider in self.providers for url in provider.proxy_urls()]
++            account = Account(login, config, proxy_urls, DirectAdapterProtocol)
++            if previous is None:
+                 logger.info(f"account added: {account}")
+-            else:
+-                account = app.accounts[login_sn].custom(protocol_cls=DirectAdapterProtocol)
+-                account.self_info = login
+-                account.config = config
++            elif previous.connected.is_set():
++                account.connected.set()
++            account.protocol.server = self
++            app.accounts[login_sn] = account
++
++        if registering:
++            account.self_info = login
++            if previous is not None:
+                 logger.info(f"account updated: {account} to {login.status.name}")
+-            app.accounts[login_sn] = account
+-            account.protocol.server = self
+             (
+                 account.connected.set()
+                 if login.status in (LoginStatus.ONLINE, LoginStatus.CONNECT)
+                 else account.connected.clear()
+             )
+             await app.account_update(account, login.status)
+-        elif event.type == EventType.LOGIN_REMOVED:
+-            if TYPE_CHECKING:
+-                assert isinstance(event, events.LoginEvent)
+-            login = event.login
+-            if not login.user:
+-                logger.warning(f"Received login-removed event without user info: {login}")
+-                return
+-            login_sn = login.identifier
+-            if login_sn not in app.accounts:
+-                logger.warning(f"Received event for unknown account: {event}")
+-                return
+-            account = app.accounts[login_sn].custom(protocol_cls=DirectAdapterProtocol)
+-            app.accounts[login_sn] = account
+-            account.protocol.server = self
+-            account.config = config
++        elif removing:
+             account.self_info = login
+-        else:
+-            login_sn = event.login.identifier
+-            if login_sn not in app.accounts:
+-                logger.warning(f"Received event for unknown account: {event}")
+-                return
+-            account = app.accounts[login_sn].custom(protocol_cls=DirectAdapterProtocol)
+-            app.accounts[login_sn] = account
+-            account.protocol.server = self
+-            account.config = config
+ 
+         if app.event_callbacks:
+             for callback in app.event_callbacks:
+                 add_task(callback(account, event))  # type: ignore
+ 
+-        if event.type == EventType.LOGIN_REMOVED:
++        if removing:
+             logger.info(f"account removed: {account}")
+             account.connected.clear()
+             await app.account_update(account, event.login.status)

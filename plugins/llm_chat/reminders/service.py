@@ -67,16 +67,8 @@ def _sqlite_lock_error(error: Exception) -> bool:
 
 
 def _online(account: Any) -> bool:
-    connected = getattr(account, "connected", None)
-    if connected is not None and connected.is_set():
-        return True
-    protocol = getattr(account, "protocol", None)
-    server = getattr(protocol, "server", None)
-    if server is None:
-        return False
-    from entari_plugin_server.patch import DirectAdapterServer
-
-    return isinstance(server, DirectAdapterServer) and getattr(account.self_info, "status", None) == LoginStatus.ONLINE
+    # Satori also sets the connection flag during the CONNECT handshake.
+    return account.self_info.status == LoginStatus.ONLINE and account.connected.is_set()
 
 
 def _account_key(account: Any) -> AccountKey:

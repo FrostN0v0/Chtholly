@@ -221,12 +221,13 @@ class _DeliveryToolSession(Session[Any]):
     def __init__(
         self,
         *,
-        platform: str = "onebot",
+        platform: str = "qq-client",
+        adapter: str = "onebot",
         fail_attempts: set[int] | None = None,
         cancel_attempts: set[int] | None = None,
         unavailable_attempts: set[int] | None = None,
     ) -> None:
-        self.account = cast(Any, SimpleNamespace(platform=platform, self_id="10001"))
+        self.account = cast(Any, SimpleNamespace(platform=platform, adapter=adapter, self_id="10001"))
         self.event = cast(
             Any,
             SimpleNamespace(
@@ -742,7 +743,7 @@ async def test_channel_perception_tools_use_current_session_and_hide_transport_i
         def __init__(self) -> None:
             self.channel = SimpleNamespace(id="channel-1")
             self.user = SimpleNamespace(id="user")
-            self.account = SimpleNamespace(platform="onebot", self_id="bot")
+            self.account = SimpleNamespace(platform="qq-client", adapter="onebot", self_id="bot")
             self.downloads: list[str] = []
             self.sent: list[object] = []
 
@@ -2090,7 +2091,7 @@ async def test_send_msg_preserves_inline_mentions_and_media_in_onebot_order(
         assert state.confirmed_deliveries == state.confirmed_media_deliveries == 1
         network = _FakeOneBotNetwork()
         encoder = OneBot11MessageEncoder(
-            Login(platform="onebot", user=User(id="10001", name="Bot")),
+            Login(platform="qq-client", adapter="onebot", user=User(id="10001", name="Bot")),
             cast(Any, network),
             "12345",
         )
@@ -2391,7 +2392,7 @@ async def test_merged_forward_handler_requires_an_exact_list_container(local_mod
 @pytest.mark.asyncio
 async def test_merged_forward_uses_public_satori_shape_and_onebot_encoder(local_modules: SimpleNamespace) -> None:
     baseline = _registry_snapshot()
-    session = _DeliveryToolSession(platform="onebot")
+    session = _DeliveryToolSession()
     state_module: ModuleType | None = None
 
     async with _temporary_plugin(
@@ -2421,7 +2422,7 @@ async def test_merged_forward_uses_public_satori_shape_and_onebot_encoder(local_
 
         network = _FakeOneBotNetwork()
         encoder = OneBot11MessageEncoder(
-            Login(platform="onebot", user=User(id="10001", name="Bot")),
+            Login(platform="qq-client", adapter="onebot", user=User(id="10001", name="Bot")),
             cast(Any, network),
             "12345",
         )
@@ -2456,11 +2457,11 @@ async def test_merged_forward_rejects_unsupported_composition_without_fallback(
         prepare = _tool_callable(runtime, "prepare_merged_forward")
         send = _tool_callable(runtime, "send_msg")
         messages = ["first node", "second node"]
-        for platform in ("satori", "onebot"):
-            session = _DeliveryToolSession(platform=platform)
+        for platform, adapter in (("qq", "qqbot"), ("qq-client", "milky"), ("qq-client", "onebot")):
+            session = _DeliveryToolSession(platform=platform, adapter=adapter)
             state = runtime.DeliveryState()
             async with _prepared_delivery_scope(state):
-                if platform != "onebot":
+                if adapter != "onebot":
                     with pytest.raises(runtime.DeliveryError):
                         await prepare(session, messages)
                     assert list_prepared_media() == []
@@ -2479,7 +2480,7 @@ async def test_merged_forward_rejects_unsupported_composition_without_fallback(
             assert (state.text_messages, state.media_messages, state.text_chars) == (0, 0, 0)
             assert (state.delivery_attempts, state.confirmed_deliveries, state.delivered_texts) == (0, 0, [])
         for failure in ({"unavailable_attempts": {1}}, {"fail_attempts": {1}}):
-            session = _DeliveryToolSession(platform="onebot", **failure)
+            session = _DeliveryToolSession(**failure)
             state = runtime.DeliveryState()
             async with _prepared_delivery_scope(state):
                 prepared = await prepare(session, messages)
@@ -2513,7 +2514,7 @@ async def test_cancelled_delivery_attempts_are_recorded_without_false_confirmati
                 await send(text_session, segments=[{"type": "text", "text": "possibly delivered"}])
         assert (text_state.delivery_attempts, text_state.confirmed_deliveries, text_state.delivered_texts) == (1, 0, [])
         forward_state = runtime.DeliveryState()
-        forward_session = _DeliveryToolSession(platform="onebot", cancel_attempts={1})
+        forward_session = _DeliveryToolSession(cancel_attempts={1})
         async with _prepared_delivery_scope(forward_state):
             prepared = await prepare_forward(forward_session, ["one", "two"])
             with pytest.raises(asyncio.CancelledError):
@@ -2966,7 +2967,7 @@ async def test_tts_catalog_selection_prepares_inline_audio_for_explicit_onebot_d
 
         network = _FakeOneBotNetwork()
         encoder = OneBot11MessageEncoder(
-            Login(platform="onebot", user=User(id="10001", name="Bot")),
+            Login(platform="qq-client", adapter="onebot", user=User(id="10001", name="Bot")),
             cast(Any, network),
             "12345",
         )
@@ -3083,7 +3084,7 @@ async def test_prepared_images_validate_atomically_and_compose_exact_repeated_or
         assert clock.sleeps == []
         network = _FakeOneBotNetwork()
         encoder = OneBot11MessageEncoder(
-            Login(platform="onebot", user=User(id="10001", name="Bot")),
+            Login(platform="qq-client", adapter="onebot", user=User(id="10001", name="Bot")),
             cast(Any, network),
             "12345",
         )

@@ -1,0 +1,22 @@
+--- a/src/entari_plugin_webui/__init__.py
++++ b/src/entari_plugin_webui/__init__.py
+@@ -2,6 +2,7 @@
+ 
+ from __future__ import annotations
+ 
++from importlib.metadata import PackageNotFoundError, version
+ from pathlib import Path
+ 
+ from arclet.entari import AccountUpdate, MessageCreatedEvent, metadata, plugin
+@@ -31,7 +32,10 @@
+ from .core.session import SessionStore
+ from .utils import logger
+ 
+-__version__ = "1.1.2"
++try:
++    __version__ = version("entari-plugin-webui")
++except PackageNotFoundError:
++    __version__ = "1.1.2"
+ _STATIC_DIR = Path(__file__).parent / "static"
+ _FRONTEND_DIR = _STATIC_DIR / "frontend"
+ 

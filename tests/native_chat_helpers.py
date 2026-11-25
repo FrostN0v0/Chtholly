@@ -128,7 +128,7 @@ async def chat_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 async def native_transport(monkeypatch):
     clock = Clock()
     account = Account(
-        Login(sn=0, platform="onebot", adapter="onebot", user=User(id="companion-bot", name="Bot")),
+        Login(sn=0, platform="qq-client", adapter="onebot", user=User(id="companion-bot", name="Bot")),
         ApiInfo(),
         [],
         EntariProtocol,
@@ -291,7 +291,7 @@ async def native_tools():
 
 async def scope(database, *, channel="companion-group", persona="alpha"):
     result = await session_manager.get_or_create_scope(
-        ScopeIdentity("onebot", "companion-bot", channel, channel, "Companion test channel"),
+        ScopeIdentity("qq-client", "companion-bot", channel, channel, "Companion test channel"),
     )
     async with database.factory() as db, db.begin():
         selection = await db.get(ScopePersonaSelection, result.id)

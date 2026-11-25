@@ -91,7 +91,7 @@ async def _worker() -> dict[str, object]:
     from plugins.llm_chat.tools.finish_turn import register_finish_turn
 
     account = Account(
-        Login(sn=0, platform="onebot", adapter="onebot", user=User("probe-bot", name="Bot")),
+        Login(sn=0, platform="qq-client", adapter="onebot", user=User("probe-bot", name="Bot")),
         ApiInfo(),
         [],
         EntariProtocol,

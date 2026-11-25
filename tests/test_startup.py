@@ -220,3 +220,57 @@ def test_nested_model_references_are_checked_against_real_catalog(startup_root):
     result = validate_configuration(load_configuration())
     assert any("llm_chat.memory.extraction.model" in issue for issue in result.issues)
     assert not any("chat.model must match" in issue or "svg_model" in issue for issue in result.issues)
+
+
+def test_onebot_identity_cutover_precedes_entari_and_skips_check_and_prepare(startup_root, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from types import SimpleNamespace
+
+    from arclet.entari import Entari
+
+    database = startup_root / "entari.db"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE entari_plugin_user_bind (platform TEXT, platform_id TEXT, "
+                   "bind_id INTEGER, original_id INTEGER, PRIMARY KEY (platform, platform_id))")
+        db.execute("INSERT INTO entari_plugin_user_bind VALUES ('onebot', '234567', 1, 1)")
+    write_config(startup_root, {"database": {"name": "entari.db"}})
+    before = database.read_bytes()
+    assert main(["--check"]) == 0
+    assert main(["--prepare"]) == 0
+    assert database.read_bytes() == before
+
+    seen = []
+
+    def observe_framework_construction(config):
+        with closing(sqlite3.connect(database)) as db:
+            seen.extend(db.execute("SELECT * FROM entari_plugin_user_bind"))
+        return SimpleNamespace(run=lambda: None)
+
+    monkeypatch.setattr(Entari, "from_config", staticmethod(observe_framework_construction))
+    assert main([]) == 0
+    assert seen == [("qq-client", "234567", 1, 1)]
+
+
+def test_check_rejects_old_onebot_privilege_and_channel_selectors_without_editing(startup_root, capsys):
+    from utils.startup.onebot_identity import onebot_selector_issues
+
+    source = startup_root / "entari.yml"
+    config = {
+        "basic": {"superusers": {"onebot": ["A-BEGIN-OLD-ACCOUNT"], "qq": ["official"]}},
+        "plugins": {"llm": {
+            "base_url": "http://127.0.0.1:11434/v1", "models": [{"name": "openai/local"}],
+            "chance_of_full_chat": [{"platform": "onebot11", "channel": ["group"]}],
+        }},
+    }
+    source.write_text(json.dumps(config), encoding="utf-8")
+    original = source.read_bytes()
+    assert main(["--check"]) == 1
+    output = capsys.readouterr().err
+    assert "basic.superusers.qq-client" in output and "llm.chance_of_full_chat" in output
+    assert "A-BEGIN-OLD-ACCOUNT" not in output
+    assert source.read_bytes() == original
+    config["basic"]["superusers"]["qq-client"] = config["basic"]["superusers"].pop("onebot")
+    config["plugins"]["llm"]["chance_of_full_chat"][0]["platform"] = "qq-client"
+    source.write_text(json.dumps(config), encoding="utf-8")
+    assert onebot_selector_issues(load_configuration()) == []

@@ -21,3 +21,14 @@
      env[_CONNECTION_TIMEOUT_VAR] = "300000"
  
      proxy = config.install_proxy
+--- a/entari_plugin_htmlrender-0.1.0+chtholly.2.dist-info/METADATA
++++ b/entari_plugin_htmlrender-0.1.0+chtholly.2.dist-info/METADATA
+@@ -29,7 +29,7 @@
+ License-File: LICENSE
+ Requires-Python: <4.0,>=3.10
+ Requires-Dist: anyio>=4.12.0
+-Requires-Dist: arclet-entari[pydantic]<0.19.0,>=0.18.6
++Requires-Dist: arclet-entari[pydantic]==0.19.4
+ Requires-Dist: exceptiongroup>=1.3.0
+ Requires-Dist: jinja2>=3.0.3
+ Requires-Dist: markdown>=3.10.0

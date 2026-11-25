@@ -32,6 +32,8 @@ from satori.element import Br
 from arclet.letoderea import Subscriber
 from arclet.entari.plugin.model import PluginDispatcher
 
+from utils.satori_accounts import is_onebot
+
 from ..steering import SteerPending, check_steer_boundary
 from ._delivery import send_with_delivery
 from ..core.media import has_meaningful_text
@@ -65,7 +67,6 @@ from ..core.prose_linebreaks import (
     prose_layout_error,
 )
 
-_ONEBOT_PLATFORMS = frozenset({"onebot", "onebot11"})
 _NATIVE_EMOJI_ID = re.compile(r"(?:0|[1-9][0-9]{0,9})\Z", re.ASCII)
 _STYLES = {
     "bold": Bold,
@@ -136,7 +137,7 @@ def _segment_validation_error(error: ValidationError) -> str:
     )
 
 
-def _clean_segments(segments: object, platform: str) -> list[MessageSegment]:
+def _clean_segments(segments: object, *, onebot: bool) -> list[MessageSegment]:
     """Validate the entire input before any resolver, reservation, or send."""
 
     try:
@@ -169,7 +170,7 @@ def _clean_segments(segments: object, platform: str) -> list[MessageSegment]:
                 raise DeliveryRejected("link.url must be a public HTTP(S) URL") from None
             segment = LinkSegment(type="link", url=url, text=clean_delivery_fragment(segment.text, field="link.text"))
         elif isinstance(segment, EmojiSegment):
-            if platform not in _ONEBOT_PLATFORMS or _NATIVE_EMOJI_ID.fullmatch(segment.id) is None:
+            if not onebot or _NATIVE_EMOJI_ID.fullmatch(segment.id) is None:
                 raise DeliveryRejected("Native emoji requires a canonical numeric OneBot face ID of at most 10 digits")
         cleaned.append(segment)
     flush_text()
@@ -198,7 +199,7 @@ def _clean_segments(segments: object, platform: str) -> list[MessageSegment]:
     return cleaned
 
 
-def _validate_media(item: PreparedMedia, platform: str) -> None:
+def _validate_media(item: PreparedMedia, *, onebot: bool) -> None:
     element = item.element
     if type(element) not in _MEDIA_MARKERS:
         raise DeliveryRejected("Prepared media contains an unsupported native element")
@@ -206,7 +207,7 @@ def _validate_media(item: PreparedMedia, platform: str) -> None:
         if element.children:
             raise DeliveryRejected("Prepared media must not contain nested native elements")
         return
-    if platform not in _ONEBOT_PLATFORMS:
+    if not onebot:
         raise DeliveryRejected("Merged forward delivery is unsupported on this platform")
     if (
         element.id is not None
@@ -277,7 +278,8 @@ def _compose(
     segments: list[MessageSegment],
     mentions: dict[str, tuple[str, str]],
     media: tuple[PreparedMedia, ...],
-    platform: str,
+    *,
+    onebot: bool,
 ) -> tuple[MessageChain, str]:
     elements: list[Element] = []
     visible: list[str] = []
@@ -292,9 +294,7 @@ def _compose(
             visible.append(f"@{name}")
         elif isinstance(segment, LinkSegment):
             elements.append(Link(segment.url)(Text(segment.text)))
-            visible.append(
-                f"{segment.text} ({segment.url})" if platform in _ONEBOT_PLATFORMS else segment.text or segment.url
-            )
+            visible.append(f"{segment.text} ({segment.url})" if onebot else segment.text or segment.url)
         elif isinstance(segment, EmojiSegment):
             elements.append(Emoji(segment.id))
             visible.append("[native emoji]")
@@ -363,15 +363,15 @@ def register_send_msg(
         delivery_state = require_llm_chat_delivery()
         if delivery_state.delivery_attempts > delivery_state.confirmed_deliveries:
             raise DeliveryRejected("A previous delivery outcome is unknown; do not send or resend")
-        platform = str(session.account.platform).casefold()
-        parsed = _clean_segments(segments, platform)
+        onebot = is_onebot(session.account)
+        parsed = _clean_segments(segments, onebot=onebot)
         delay = normalize_delivery_delay(delay_seconds)
         refs = [segment.media_ref for segment in parsed if isinstance(segment, MediaSegment)]
         media = resolve_media(session, refs) if refs else ()
         for item in media:
-            _validate_media(item, platform)
+            _validate_media(item, onebot=onebot)
         if (
-            platform in _ONEBOT_PLATFORMS
+            onebot
             and len(parsed) != 1
             and any(type(item.element) in {Audio, Video, File, Message} for item in media)
         ):
@@ -392,7 +392,7 @@ def register_send_msg(
             raise
         except Exception as exc:
             raise DeliveryError(f"send_msg mention resolution failed: {type(exc).__name__}") from None
-        payload, projection = _compose(parsed, mentions, media, platform)
+        payload, projection = _compose(parsed, mentions, media, onebot=onebot)
         text_message = any(not isinstance(segment, (MediaSegment, BreakSegment)) for segment in parsed)
         check_steer_boundary()
         state = reserve_message(

@@ -12,6 +12,8 @@ from collections.abc import Mapping, Callable, Iterator, Awaitable
 
 from arclet.entari import Session
 
+from utils.satori_accounts import is_onebot
+
 ReactionStage = Literal[
     "processing",
     "thinking",
@@ -366,10 +368,9 @@ class MessageReactionFeedback:
         await self.session.reaction_delete(emoji_id)
 
     async def _uses_llonebot_reactions(self) -> bool:
-        platform = str(self.session.account.platform)
-        if platform.casefold() not in {"onebot", "onebot11"}:
+        if not is_onebot(self.session.account):
             return False
-        key = (platform, str(self.session.account.self_id))
+        key = (self.session.account.platform, str(self.session.account.self_id))
         cached = _LLONEBOT_REACTION_BACKENDS.get(key)
         if cached is not None:
             return cached

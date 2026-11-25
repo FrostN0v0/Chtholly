@@ -153,15 +153,18 @@ def test_native_activation_requires_current_framework_exact_hash_and_pinned_repo
 def build_inputs(root: Path, *, with_llm: bool) -> dict[str, bytes]:
     wheels = {
         "entari": f"vendor/entari/arclet_entari-{FRAMEWORK}-py3-none-any.whl",
-        "webui": "vendor/webui/entari_plugin_webui-1.0.3+chtholly.5-py3-none-any.whl",
-        "htmlrender": "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.1-py3-none-any.whl",
-        "server": "vendor/server/entari_plugin_server-0.8.0+chtholly.1-py3-none-any.whl",
+        "launart": "vendor/launart/launart-0.8.2+chtholly.1-py3-none-any.whl",
+        "webui": "vendor/webui/entari_plugin_webui-1.1.2+chtholly.1-py3-none-any.whl",
+        "htmlrender": "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.2-py3-none-any.whl",
+        "server": "vendor/server/entari_plugin_server-0.8.2+chtholly.1-py3-none-any.whl",
         "permission": "vendor/permission/entari_plugin_permission-0.2.0+chtholly.1-py3-none-any.whl",
-        "satori": "vendor/satori/satori_python-1.3.9.post1+chtholly.1-py3-none-any.whl",
-        "satori-server": "vendor/satori/satori_python_server-1.3.7+chtholly.1-py3-none-any.whl",
+        "satori": "vendor/satori/satori_python-1.3.11+chtholly.1-py3-none-any.whl",
+        "satori-server": "vendor/satori/satori_python_server-1.3.11+chtholly.1-py3-none-any.whl",
+        "satori-onebot11": "vendor/satori/satori_python_adapter_onebot11-0.6.0+chtholly.1-py3-none-any.whl",
+        "satori-qq": "vendor/satori/satori_python_adapter_qq-0.6.2+chtholly.1-py3-none-any.whl",
     }
     if with_llm:
-        wheels["llm"] = "vendor/llm/entari_plugin_llm-0.2.2+chtholly.3-py3-none-any.whl"
+        wheels["llm"] = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.2-py3-none-any.whl"
     for wheel in wheels.values():
         target = root / wheel
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -210,9 +213,11 @@ def test_builder_rejects_missing_vendored_llm(tmp_path):
         collect_inputs(tmp_path)
 
 
-@pytest.mark.parametrize("distribution", ["satori_python", "satori_python_server"])
+@pytest.mark.parametrize(
+    "distribution", ["satori_python", "satori_python_server", "satori_python_adapter_qq", "satori_python_adapter_onebot11"]
+)
 @pytest.mark.parametrize("missing_from", ["pyproject.toml", "uv.lock", "wheel"])
-def test_builder_requires_both_patched_satori_wheels(tmp_path, distribution, missing_from):
+def test_builder_requires_patched_satori_wheels(tmp_path, distribution, missing_from):
     expected = build_inputs(tmp_path, with_llm=True)
     wheel_path = next(path for path in expected if path.startswith(f"vendor/satori/{distribution}-"))
     if missing_from == "wheel":

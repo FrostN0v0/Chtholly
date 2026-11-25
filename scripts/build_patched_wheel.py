@@ -42,13 +42,13 @@ class WheelSpec:
 PACKAGES = {
     "entari": WheelSpec(
         "arclet_entari",
-        "0.19.2",
-        "0.19.2+chtholly.3",
-        "https://files.pythonhosted.org/packages/4f/e2/"
-        "0427e71958084aa10cc794ebb54533246bd6b97bfb202cb6224466def1c7/"
-        "arclet_entari-0.19.2-py3-none-any.whl",
-        "98d3f1ed053c4264186cb0513827caaae7f74fc2067e2547f5aebd0fe3712fd1",
-        "entari-0.19.2-native-reload.patch",
+        "0.19.4",
+        "0.19.4+chtholly.1",
+        "https://files.pythonhosted.org/packages/a0/52/"
+        "a125a2063e032d942c6ab4d3b0a3b148469c8af1899bb6efea1c2ee64923/"
+        "arclet_entari-0.19.4-py3-none-any.whl",
+        "65284c26d5c1a5a441aac3f658c581578f89e97e861e5a7c2b646092303f0e62",
+        "entari-0.19.4-native-reload.patch",
         "entari",
     ),
     "launart": WheelSpec(
@@ -65,7 +65,7 @@ PACKAGES = {
     "htmlrender": WheelSpec(
         "entari_plugin_htmlrender",
         "0.1.0",
-        "0.1.0+chtholly.1",
+        "0.1.0+chtholly.2",
         "https://files.pythonhosted.org/packages/0d/d1/"
         "229c5569dc41eb5ab82ae94b2ca98803f266c6f2390712dd094173024694/"
         "entari_plugin_htmlrender-0.1.0-py3-none-any.whl",
@@ -76,7 +76,7 @@ PACKAGES = {
     "llm": WheelSpec(
         "entari_plugin_llm",
         "0.5.0rc4",
-        "0.5.0rc4+chtholly.1",
+        "0.5.0rc4+chtholly.2",
         "https://codeload.github.com/ArcletProject/entari-plugin-llm/tar.gz/8f2df13399070bce00c64a86f695fa1840dfb056",
         "205951974c1d314a1909ad23a04fe02adfd92934e2d4af8f9c99bc331b23cdd1",
         "llm-0.5.0rc4-runtime.patch",
@@ -96,47 +96,69 @@ PACKAGES = {
     ),
     "server": WheelSpec(
         "entari_plugin_server",
-        "0.8.0",
-        "0.8.0+chtholly.1",
-        "https://files.pythonhosted.org/packages/63/c2/"
-        "ddcd9cd6fa8e85d6f3db23777bd7dd7f2fd829799341ccccf5c531e07d16/"
-        "entari_plugin_server-0.8.0-py3-none-any.whl",
-        "faff99d66dd09baecc780333f7cf34df67d05ace3a1acfbbeff5a0f5c326bf7a",
-        "server-0.8.0-adapter-schema.patch",
+        "0.8.2",
+        "0.8.2+chtholly.1",
+        "https://files.pythonhosted.org/packages/4a/e3/"
+        "d707e2c509e1baa46ed58f6e6c12f192b39a03ebba848eb0355c383fdb03/"
+        "entari_plugin_server-0.8.2-py3-none-any.whl",
+        "1cbb7297d03609bc09ac56e397868910af85c3d0b44cded5b1b4ed4981651039",
+        "server-0.8.2-adapter-schema.patch",
         "server",
     ),
     # Both distributions ship the server module; either installation order must be safe.
     "satori": WheelSpec(
         "satori_python",
-        "1.3.9.post1",
-        "1.3.9.post1+chtholly.1",
-        "https://files.pythonhosted.org/packages/13/51/"
-        "ec481725cd23b9ee9b131cf9f2052b30117fa71658ac636ddf245fdeb471/"
-        "satori_python-1.3.9.post1-py3-none-any.whl",
-        "1b6a6f8d504a1f07b1c29c4186a554dd111c2e7541b1e5f624338ac410091af2",
-        "satori-1.3.7-server-lifecycle.patch",
+        "1.3.11",
+        "1.3.11+chtholly.1",
+        "https://files.pythonhosted.org/packages/55/0c/"
+        "f550fd59ac9c63937cbdc6d87e4ce440ab75a8ede034e28230f64aec37a7/"
+        "satori_python-1.3.11-py3-none-any.whl",
+        "df9e34e6a7a8db0b8a27019cbe44699c685d2f5b96667f472e7a83d58b877006",
+        "satori-1.3.11-server-lifecycle.patch",
         "satori",
     ),
     "satori-server": WheelSpec(
         "satori_python_server",
-        "1.3.7",
-        "1.3.7+chtholly.1",
-        "https://files.pythonhosted.org/packages/d0/c7/"
-        "2d0997754e55e278ca4517bf899995d19e50d1f63f8a7c85f02b30bda359/"
-        "satori_python_server-1.3.7-py3-none-any.whl",
-        "a5fc16320c673120cb4d6a985ffaf84ba228a30eff00d221af7ef22af568d6de",
-        "satori-1.3.7-server-lifecycle.patch",
+        "1.3.11",
+        "1.3.11+chtholly.1",
+        "https://files.pythonhosted.org/packages/9c/f6/"
+        "d616ed4a380bf8f67b26eeeb87979bf9672860eaa43c87b7f11f84f8b583/"
+        "satori_python_server-1.3.11-py3-none-any.whl",
+        "b9d9b60525e0641f3a227ef10632d4901bcf4b23227d9200abe08593921e841c",
+        "satori-1.3.11-server-lifecycle.patch",
+        "satori",
+    ),
+    "satori-onebot11": WheelSpec(
+        "satori_python_adapter_onebot11",
+        "0.6.0",
+        "0.6.0+chtholly.1",
+        "https://files.pythonhosted.org/packages/3b/73/"
+        "cfb7cb5c3200a9553d3924a6284885e3620517d89941f55ac0745ebf30a2/"
+        "satori_python_adapter_onebot11-0.6.0-py3-none-any.whl",
+        "6432ce7ff1355e71b233ecdf06e1895e297f72e4bfe3bbef8bf357c23277c2d0",
+        "onebot11-0.6.0-login-identity.patch",
+        "satori",
+    ),
+    "satori-qq": WheelSpec(
+        "satori_python_adapter_qq",
+        "0.6.2",
+        "0.6.2+chtholly.1",
+        "https://files.pythonhosted.org/packages/fa/a9/"
+        "3f7d6f09530ff92c3c3e38b57d244c2bfde2af9ec2e2abaf7f8536c81db2/"
+        "satori_python_adapter_qq-0.6.2-py3-none-any.whl",
+        "9f0fec6bbf88f593dafa244da405eb9aeb523fea9e123a0ad5c8052fa2d88970",
+        "qq-0.6.2-message-privacy.patch",
         "satori",
     ),
     "webui": WheelSpec(
         "entari_plugin_webui",
-        "1.1.1",
-        "1.1.1+chtholly.4",
-        "https://files.pythonhosted.org/packages/72/7d/"
-        "bd7d87ea82eeb120b8e448fae13b3f8a1788b5a0fae0bc6973dbdec7d9d8/"
-        "entari_plugin_webui-1.1.1-py3-none-any.whl",
-        "94e61c23485dbe4d1f7d880bc7fa7fd0d7e16b4041e8962d582b0b38dc23210f",
-        "webui-1.1.1-connection-lifecycle.patch",
+        "1.1.2",
+        "1.1.2+chtholly.1",
+        "https://files.pythonhosted.org/packages/41/28/"
+        "7bc37b679f6e93adebf6239ce7da07957c2e792862bae6c6d80b56e2a5c0/"
+        "entari_plugin_webui-1.1.2-py3-none-any.whl",
+        "ca087fa285e3888e6cf02a41d63a6987c0999d61bfb647e5702906eb14122920",
+        "webui-1.1.2-connection-lifecycle.patch",
         "webui",
     ),
 }
@@ -145,20 +167,21 @@ MAX_WHEEL_BYTES = 16 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 30
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 BUILD_BACKEND = "pdm-backend==2.5.0"
-WEBUI_SOURCE_URL = "https://codeload.github.com/ArcletProject/entari-plugin-webui/tar.gz/0b9dbd0e5d1d42ead19b9a7e3a52d16405fb77c7"
-WEBUI_SOURCE_SHA256 = "71d8046043105272c0167ae9fff1e1775ebb101ef1efdd506c9fafe346690c6c"
+WEBUI_SOURCE_URL = "https://codeload.github.com/ArcletProject/entari-plugin-webui/tar.gz/427762c3b3b4b3795a611fdd96a326150588e4eb"
+WEBUI_SOURCE_SHA256 = "55cd9a341045b0fea674f25f20687e0ecc46a33d5ace29234ad863eed4f9054e"
 WEBUI_LOCK_SHA256 = "7d20ca283e2405241995db377b4dce493f81707d3fb1830376a2eef99e8f432c"
 WEBUI_NODE_VERSION = "v24.15.0"
 WEBUI_NPM_VERSION = "11.12.1"
 WEBUI_PRODUCT_PATCHES = (
-    "webui-1.1.1-product-navigation.patch",
-    "webui-1.1.1-product-schema.patch",
-    "webui-1.1.1-config-etag.patch",
-    "webui-1.1.1-config-ops.patch",
-    "webui-1.1.1-config-status.patch",
-    "webui-1.1.1-config-defaults.patch",
-    "webui-1.1.1-config-source-view.patch",
-    "webui-1.1.1-ui-experience.patch",
+    "webui-1.1.2-product-navigation.patch",
+    "webui-1.1.2-product-schema.patch",
+    "webui-1.1.2-config-etag.patch",
+    "webui-1.1.2-config-ops.patch",
+    "webui-1.1.2-config-status.patch",
+    "webui-1.1.2-config-defaults.patch",
+    "webui-1.1.2-config-source-view.patch",
+    "webui-1.1.2-ui-experience.patch",
+    "webui-1.1.2-system-version.patch",
 )
 
 
@@ -418,7 +441,7 @@ def build_webui_frontend(spec: WheelSpec, workspace: Path, wheel: Path, archive:
         spec,
         url=WEBUI_SOURCE_URL,
         sha256=WEBUI_SOURCE_SHA256,
-        patch="webui-1.1.1-auth-init.patch",
+        patch="webui-1.1.2-auth-init.patch",
     )
     source = extract_source(read_upstream(source_spec, archive), workspace / "frontend-source")
     frontend = source / "frontend"

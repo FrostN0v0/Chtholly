@@ -11,7 +11,7 @@ from datetime import datetime
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
 
 import pytest
-from satori import User, Event, Login, Channel, EventType, ChannelType
+from satori import User, Event, Login, Channel, EventType, ChannelType, LoginStatus
 from satori.model import MessageObject
 from arclet.entari import Session, MessageCreatedEvent
 from satori.client import Account, ApiInfo
@@ -22,7 +22,7 @@ from satori.exception import ActionFailed
 from arclet.entari.event.api import APIRequest, APIResponse
 from satori.adapters.onebot11.forward import OneBot11ForwardConfig, OneBot11ForwardAdapter
 
-from plugins.llm_chat import protocol_compat, reaction_feedback
+from plugins.llm_chat import reaction_feedback
 
 
 @pytest.fixture
@@ -44,7 +44,6 @@ def boundary_modules(monkeypatch):
     assert server_spec.origin is not None
     # Import the real direct transport without executing the server plugin entry.
     return SimpleNamespace(
-        compat=protocol_compat,
         reaction=reaction_feedback,
         direct=load(Path(server_spec.origin).with_name("patch.py")),
     )
@@ -53,10 +52,15 @@ def boundary_modules(monkeypatch):
 @pytest.fixture
 def direct_transport(boundary_modules):
     async def build():
-        restore = boundary_modules.compat.install_entari_internal_bridge()
         server = Server()
         adapter = OneBot11ForwardAdapter(OneBot11ForwardConfig("ws://127.0.0.1:1"))
-        login = Login(sn=0, platform="onebot", adapter="onebot", user=User("protocol-boundary-bot"))
+        login = Login(
+            sn=0,
+            platform="qq-client",
+            adapter="onebot",
+            status=LoginStatus.ONLINE,
+            user=User("protocol-boundary-bot"),
+        )
         adapter.logins[login.user.id] = login
         server.apply(adapter)
         wire = []
@@ -124,7 +128,6 @@ def direct_transport(boundary_modules):
             methods=methods,
             rejected=rejected,
             reactions=reactions,
-            restore=restore,
         )
 
     return build
@@ -136,7 +139,6 @@ async def transport(direct_transport):
     try:
         yield harness
     finally:
-        harness.restore()
         await harness.account.protocol.session.close()
         harness.server._tempdir.cleanup()
 
@@ -195,14 +197,22 @@ async def test_internal_errors_notify_observers_and_reaction_feedback_fails_open
             ("internal", False),
         ]
         assert isinstance(responses[-1].result, ActionFailed)
-        with pytest.raises(ActionFailed):
+        with pytest.raises(ActionFailed) as failure:
             await transport.session.internal("set_msg_emoji_like", message_id=12345, emoji_id=125, set=False)
+        assert [(response.name, response.success) for response in responses[2:]] == [("internal", False)]
+        assert responses[-1].account is transport.account
+        assert responses[-1].params == {
+            "action": "set_msg_emoji_like",
+            "method": "POST",
+            "kwargs": {"message_id": 12345, "emoji_id": 125, "set": False},
+        }
+        assert responses[-1].result is failure.value
     finally:
         scope.dispose()
 
 
 @pytest.mark.asyncio
-async def test_internal_request_override_and_reload_ownership(boundary_modules, transport):
+async def test_internal_request_override_on_custom_account(transport):
     scope = Scope.of()
     responses = []
 
@@ -215,18 +225,17 @@ async def test_internal_request_override_and_reload_ownership(boundary_modules, 
 
     scope.register(override, event=APIRequest)
     scope.register(observed, event=APIResponse)
-    second_restore = boundary_modules.compat.install_entari_internal_bridge()
     custom = transport.account.custom(protocol_cls=type(transport.account.protocol))
     custom.protocol.server = transport.server
     try:
-        transport.restore()
         assert await custom.protocol.internal("get_version_info") == {"app_name": "intercepted"}
         assert transport.wire == []
+        assert responses[-1].account is custom
+        assert responses[-1].name == "internal"
         assert responses[-1].success
         assert responses[-1].result == {"app_name": "intercepted"}
         await custom.protocol.internal("set_msg_emoji_like", message_id=12345, emoji_id=125, set=False)
         assert transport.wire == [("set_msg_emoji_like", {"message_id": 12345, "emoji_id": 125, "set": False})]
     finally:
-        second_restore()
         scope.dispose()
         await custom.protocol.session.close()

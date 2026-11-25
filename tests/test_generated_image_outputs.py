@@ -54,7 +54,7 @@ def _provider_source(data: bytes) -> str:
 
 class _Session:
     def __init__(self, *, user: str = "user") -> None:
-        self.account = SimpleNamespace(platform="onebot11", self_id="bot")
+        self.account = SimpleNamespace(platform="qq-client", adapter="onebot", self_id="bot")
         self.channel = SimpleNamespace(id="room")
         self.user = SimpleNamespace(id=user)
         self.event = SimpleNamespace(message=SimpleNamespace(id="request"))

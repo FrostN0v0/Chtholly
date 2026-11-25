@@ -72,7 +72,7 @@ async def transport(monkeypatch, tmp_path):
         config.write_text("basic: {}\nplugins: {}\n", encoding="utf-8")
         EntariConfig.instance = EntariConfig.load(config)
     clock = Clock()
-    login = Login(sn=0, platform="onebot", adapter="onebot", user=User("10", name="Bot"))
+    login = Login(sn=0, platform="qq-client", adapter="onebot", user=User("10", name="Bot"))
     account = Account(login, ApiInfo(), [], EntariProtocol)
     network = SimpleNamespace(wire=[], hold="", entered=asyncio.Event(), gate=asyncio.Event(), outcome="success")
     prepared = {}
@@ -320,7 +320,7 @@ async def test_special_media_completes_without_quotes_or_synthetic_text(transpor
         expected_action = "send_group_msg"
     elif kind == "file":
         raw = b"archive"
-        payload = MessageChain([File.of(raw=raw, mime="application/zip", title="source.zip")])
+        payload = MessageChain([File.of(raw=raw, mime="application/zip", name="source.zip")])
         expected_action = "upload_group_file"
     else:
         payload = MessageChain(

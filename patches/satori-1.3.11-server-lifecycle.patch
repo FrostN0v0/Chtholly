@@ -1,7 +1,7 @@
 diff --git a/satori/server/__init__.py b/satori/server/__init__.py
 --- a/satori/server/__init__.py
 +++ b/satori/server/__init__.py
-@@ -540,10 +540,10 @@ class Server(Service, RouterMixin):
+@@ -542,10 +542,10 @@ class Server(Service, RouterMixin):
                      timeout=ClientTimeout(hook.timeout or 300),
                  ) as resp:
                      resp.raise_for_status()

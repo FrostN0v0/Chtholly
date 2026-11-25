@@ -174,7 +174,7 @@ async def send_group_delivery(
         async with turn.channel.queue.slot(turn.token, not_before=not_before, interval=interval) as permit:
             if turn.closed or turn.runtime.closed:
                 raise asyncio.CancelledError
-            quotable = supports_reply(content, turn.key[0])
+            quotable = supports_reply(content, session.account)
             automatic = not turn.scheduled_reminder
             quoted = automatic and quotable and bool(turn.message_id) and (permit.reply or turn.pending_attribution)
             outgoing = quote_request(content, turn.message_id) if quoted else content

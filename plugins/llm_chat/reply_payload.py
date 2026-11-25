@@ -5,11 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from satori import Quote, Element
+from satori.client import Account
 from arclet.entari import MessageChain
 
+from utils.satori_accounts import is_onebot
 
-def supports_reply(payload: str | MessageChain, platform: str) -> bool:
-    if platform not in {"onebot", "onebot11"} or isinstance(payload, str):
+
+def supports_reply(payload: str | MessageChain, account: Account) -> bool:
+    if isinstance(payload, str) or not is_onebot(account):
         return True
 
     def composable(elements: Sequence[Element]) -> bool:

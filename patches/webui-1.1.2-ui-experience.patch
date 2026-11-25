@@ -1968,7 +1968,7 @@
 +});
 --- a/src/entari_plugin_webui/api/router.py
 +++ b/src/entari_plugin_webui/api/router.py
-@@ -54,6 +54,8 @@
+@@ -56,6 +56,8 @@
          )
      except AppError as e:
          payload = {"success": False, "code": e.code, "message": e.message}

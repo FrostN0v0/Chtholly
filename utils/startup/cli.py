@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import asyncio
 from pathlib import Path
 import argparse
 from collections.abc import Sequence
@@ -52,10 +53,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )):
             raise ConfigSetError("Configuration changed while native sources were loading", code="source_changed")
         from utils.webui_config_core.native_save import BASELINE_ATTRIBUTE
+        from .onebot_identity import migrate_onebot_identities, onebot_selector_issues
 
         setattr(config.native, BASELINE_ATTRIBUTE, loaded)
         result = validate_configuration(config)
         issues = list(result.issues)
+        issues.extend(onebot_selector_issues(config))
         from .resources import resource_issues, prepare_resources, configure_resources
 
         try:
@@ -81,6 +84,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         initialize_directories(result)
         prepare_runtime_config(config)
+        # Complete the cutover before Entari starts native user listeners or workers.
+        asyncio.run(migrate_onebot_identities(config))
         from arclet.entari import Entari
 
         from utils.webui_config_core.native_save import install_save_guard

@@ -26,6 +26,10 @@ def validate_schemas(schema: dict, value: dict, server_key: str, *, full: bool) 
     validator.validate(document)
     for index, changes in (
         (0, {"intent": {"c2c_group_at_messages": "not-a-boolean"}}),
+        (0, {"is_sandbox": True}),
+        (1, {"access": {"isolated-app": "not-a-list"}}),
+        (1, {"access": [{"app_id": "isolated-app"}]}),
+        (1, {"access": [{"app_id": "isolated-app", "app_secret": 42}]}),
         (1, {"secrets": {"isolated-app": 42}}),
         (1, {"certfile": 42}),
         (2, {"path": 42}),
@@ -47,14 +51,34 @@ async def main() -> None:
     root_scope = Scope.root()
     manager = it(Launart)
     server_key = sys.argv[1]
+    mode = sys.argv[2] if len(sys.argv) > 2 else "schemas"
     try:
         app = Entari.load("entari.json")
         manager.add_component(AiohttpClientService())
         manager.add_component(app)
         server = find_plugin("entari_plugin_server")
+        if mode == "rejected":
+            if server is not None:
+                assert not getattr(server.module, "adapters", ()), "Invalid QQ config constructed a live adapter"
+                assert not server._services, "Invalid QQ config scheduled server services"
+                if component := getattr(server.module, "server", None):
+                    assert not component.providers, "Invalid QQ config mounted an adapter"
+                    assert component.id not in manager.components, "Invalid QQ config registered the server"
+                    assert component.asgi_service.id not in manager.components, "Invalid QQ config registered ASGI"
+            return
         assert server is not None
+        websocket, webhook, *_ = server.module.adapters
+        assert websocket.intent.c2c_group_at_messages is True
+        assert str(websocket.api_base) == "http://127.0.0.1:18/qq-api"
+        assert str(websocket.auth_base) == "http://127.0.0.1:19/qq-auth"
+        if mode == "legacy-online":
+            assert len(server.module.adapters) == 2
+            assert webhook.accesses == {"isolated-app": "old-secret"}
+            return
+        assert webhook.accesses == {"isolated-app": "new-secret", "other-app": "unchanged-secret"}
+        webhook.bot_id_mapping["test-self"] = "isolated-app"
+        assert webhook._get_network("test-self", False).secret == "new-secret"
         assert len(server.module.adapters) == 3
-        assert server.module.adapters[0].intent.c2c_group_at_messages is True
         transport = httpx.ASGITransport(app=server.module.get_asgi())
         async with httpx.AsyncClient(transport=transport, base_url="http://localhost") as client:
             response = await client.get(f"/api/config/plugins:{server_key}/schema")
