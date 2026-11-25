@@ -894,3 +894,34 @@ async def test_native_reply_record_lookup_respects_scope_and_readability(percept
     limited = ChannelPerceptionConfig(retention_days=7, max_messages_per_channel=1)
     assert await queries_module.get_replied_message(scope, "older-record", config=limited) is None
     assert await queries_module.get_replied_message(scope, "current-record", config=limited) is not None
+
+
+@pytest.mark.asyncio
+async def test_recent_messages_honors_configured_windows_larger_than_fifty(perception_store) -> None:
+    scope = _scope()
+    started = datetime.utcnow() - timedelta(minutes=2)
+    config = ChannelPerceptionConfig()
+    for index in range(61):
+        observed_at = started + timedelta(seconds=index)
+        await message_store_module.store_observation(
+            MessageObservation(
+                kind="message",
+                participant=_participant(scope, card="History", observed_at=observed_at),
+                message_id=f"message-{index}",
+                message=_message(f"content-{index}"),
+                display_name="History",
+                directed_to_bot=False,
+                is_command=False,
+                is_bot=False,
+                observed_at=observed_at,
+            ),
+            config,
+        )
+
+    recent, cursor = await queries_module.get_recent_messages(scope, limit=60)
+    assert [message["content"] for message in recent] == [f"content-{index}" for index in range(1, 61)]
+    older, previous_cursor = await queries_module.get_recent_messages(scope, limit=60, before_cursor=cursor)
+    assert [message["content"] for message in older] == ["content-0"]
+    assert previous_cursor == ""
+    disabled, _ = await queries_module.get_recent_messages(scope, limit=0)
+    assert disabled == []

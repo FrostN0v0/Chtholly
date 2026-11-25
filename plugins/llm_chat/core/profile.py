@@ -37,12 +37,16 @@ class ProfilePatch:
     value: str
     confidence: float
     evidence: str
+    temporal_kind: str = "unknown"
+    source_refs: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
 class MemoryItem:
     text: str
     importance: float
+    temporal_kind: str = "unknown"
+    source_refs: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -60,6 +64,18 @@ def _clamp01(value: float) -> float:
     return max(0.0, min(1.0, value))
 
 
+def _temporal_fields(raw: Mapping[str, object]) -> tuple[str, tuple[str, ...]] | None:
+    kind = raw.get("temporal_kind", "unknown")
+    references = raw.get("source_refs", [])
+    if kind not in ("fact", "plan", "occurred", "unknown"):
+        return None
+    if not isinstance(references, list) or len(references) > 64 or any(
+        not isinstance(value, str) or not value or len(value) > 200 for value in references
+    ):
+        return None
+    return str(kind), tuple(dict.fromkeys(references))
+
+
 def normalize_profile_patch(raw: object, *, min_confidence: float) -> ProfilePatch | None:
     if not isinstance(raw, Mapping):
         return None
@@ -70,6 +86,9 @@ def normalize_profile_patch(raw: object, *, min_confidence: float) -> ProfilePat
     value = raw_map.get("value")
     confidence = raw_map.get("confidence")
     evidence = raw_map.get("evidence", "")
+    temporal = _temporal_fields(raw_map)
+    if temporal is None:
+        return None
 
     if not isinstance(category, str) or category not in ALLOWED_PROFILE_CATEGORIES:
         return None
@@ -96,6 +115,8 @@ def normalize_profile_patch(raw: object, *, min_confidence: float) -> ProfilePat
         value=value[:PROFILE_VALUE_MAX_LEN],
         confidence=normalized_confidence,
         evidence=evidence[:PROFILE_EVIDENCE_MAX_LEN],
+        temporal_kind=temporal[0],
+        source_refs=temporal[1],
     )
 
 
@@ -105,6 +126,9 @@ def normalize_memory_item(raw: object, *, min_importance: float = 0.0) -> Memory
 
     raw_map = cast(Mapping[str, object], raw)
     text = raw_map.get("text")
+    temporal = _temporal_fields(raw_map)
+    if temporal is None:
+        return None
     if not isinstance(text, str):
         return None
     text = text.strip()
@@ -121,7 +145,8 @@ def normalize_memory_item(raw: object, *, min_importance: float = 0.0) -> Memory
     if normalized_importance < min_importance:
         return None
 
-    return MemoryItem(text=text[:MEMORY_TEXT_MAX_LEN], importance=normalized_importance)
+    return MemoryItem(text=text[:MEMORY_TEXT_MAX_LEN], importance=normalized_importance,
+                      temporal_kind=temporal[0], source_refs=temporal[1])
 
 
 def merge_profile_snapshot(

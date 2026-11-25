@@ -6,19 +6,18 @@ No production configuration, credentials, adapters or accounts are used.
 
 from __future__ import annotations
 
-import os
 import sys
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
 
+from scripts.native_probe_transport import probe_environment
+
 
 def run_probe(directory: Path) -> list[dict[str, object]]:
     root = Path(__file__).resolve().parents[1]
-    environment = os.environ.copy()
-    environment.pop("PYTHONHOME", None)
-    environment.update(PYTHONPATH=str(root), LITELLM_LOCAL_MODEL_COST_MAP="True")
+    environment = probe_environment(root, directory)
     summaries = []
     for phase in ("prepare", "resume"):
         result = subprocess.run(

@@ -12,7 +12,6 @@ from satori.element import Custom
 
 from .config import LLMChatConfig
 from .core.forward import (
-    MAX_FORWARD_IMAGES,
     ForwardNode,
     ForwardSource,
     ForwardedMessage,
@@ -72,14 +71,10 @@ def collect_merged_forward_references(session: Session) -> list[ForwardReference
     return _select_references(MessageChain(quote.children), "quoted")
 
 
-def _normalized_limit(value: int, *, minimum: int, maximum: int) -> int:
-    return min(maximum, max(minimum, value))
-
-
 async def _fetch_forward_payload(session: Session, message_id: str, timeout: float) -> object:
     return await asyncio.wait_for(
         session.internal("get_forward_msg", message_id=message_id),
-        timeout=min(30.0, max(1.0, timeout)),
+        timeout=timeout,
     )
 
 
@@ -87,7 +82,7 @@ def _limit_total_chars(
     messages: Sequence[ForwardedMessage],
     max_total_chars: int,
 ) -> tuple[list[ForwardedMessage], bool]:
-    remaining = _normalized_limit(max_total_chars, minimum=128, maximum=128_000)
+    remaining = max_total_chars
     bounded: list[ForwardedMessage] = []
     truncated = False
     for message in messages:
@@ -96,7 +91,7 @@ def _limit_total_chars(
             break
         content = message["content"]
         if len(content) > remaining:
-            content = f"{content[: max(1, remaining - 1)]}…"
+            content = f"{content[:remaining - 1]}…"
             truncated = True
         bounded.append({**message, "content": content})
         remaining -= len(content)
@@ -114,8 +109,8 @@ async def resolve_merged_forward_messages(
     if not initial:
         return []
 
-    max_messages = _normalized_limit(config.merged_forward_max_messages, minimum=1, maximum=500)
-    max_chars = _normalized_limit(config.merged_forward_max_chars_per_message, minimum=64, maximum=8000)
+    max_messages = config.context.forward.max_messages
+    max_chars = config.context.forward.max_chars_per_message
     seen: set[str] = set()
     resolved: list[ResolvedEntry] = []
     bundles = 0
@@ -138,7 +133,7 @@ async def resolve_merged_forward_messages(
             payload = await _fetch_forward_payload(
                 session,
                 reference.message_id,
-                config.merged_forward_fetch_timeout,
+                config.context.forward.fetch_timeout,
             )
             nodes = parse_forward_payload(payload)
         except Exception as exc:
@@ -204,7 +199,7 @@ async def resolve_merged_forward_messages(
             break
         await resolve_reference(reference)
 
-    image_limit = _normalized_limit(config.merged_forward_max_images, minimum=0, maximum=MAX_FORWARD_IMAGES)
+    image_limit = config.context.forward.max_images
     inputs = current_image_inputs()
     registered_images = 0
     omitted_images = 0
@@ -257,7 +252,7 @@ async def resolve_merged_forward_messages(
         if images:
             message["images"] = images
         rendered.append(message)
-    rendered, chars_truncated = _limit_total_chars(rendered, config.merged_forward_max_total_chars)
+    rendered, chars_truncated = _limit_total_chars(rendered, config.context.forward.max_total_chars)
     if omitted_nested:
         warn("merged forward nested content unavailable or exceeded recursion limits")
     if omitted_nodes or chars_truncated:

@@ -42,7 +42,7 @@ def register_read_agent_event(
             event_ref=event_ref,
             path=path,
             offset=offset if type(offset) is int else 0,
-            max_chars=max(256, maximum_chars),
+            max_chars=maximum_chars,
         )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 

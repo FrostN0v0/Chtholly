@@ -8,7 +8,7 @@ import argparse
 from collections.abc import Sequence
 
 from .validation import python_issues, initialize_directories, validate_configuration
-from .configuration import StartupError, load_configuration, prepare_runtime_config
+from .configuration import StartupError, load_configuration, prepare_runtime_config, select_config_path
 
 
 def _failure(issues: Sequence[str]) -> int:
@@ -35,7 +35,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Checks must not create bytecode files when importing the native parser.
     sys.dont_write_bytecode = True
     try:
+        from arclet.entari.config.env import load_env_with_environment
+        from utils.webui_config_core.file_set import ConfigSetError, capture_config_set, recover_config_set
+
+        environment = load_env_with_environment()
+        selected = select_config_path(args.config, Path.cwd(), environment)
+        # --check remains read-only and capture refuses any unresolved intent.
+        # Real startup must settle an interrupted set before Entari can read it.
+        if not args.check:
+            recover_config_set(selected, env_vars=environment)
+        before_load = capture_config_set(selected, readonly=args.check, env_vars=environment)
         config = load_configuration(args.config)
+        loaded = capture_config_set(selected, readonly=args.check, env_vars=config.native.env_vars)
+        if (loaded.digest != before_load.digest or any(
+            loaded.files[path].metadata != source.metadata for path, source in before_load.files.items()
+        )):
+            raise ConfigSetError("Configuration changed while native sources were loading", code="source_changed")
+        from utils.webui_config_core.native_save import BASELINE_ATTRIBUTE
+
+        setattr(config.native, BASELINE_ATTRIBUTE, loaded)
         result = validate_configuration(config)
         issues = list(result.issues)
         from .resources import resource_issues, prepare_resources, configure_resources
@@ -65,8 +83,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         prepare_runtime_config(config)
         from arclet.entari import Entari
 
-        Entari.from_config(config.native).run()
+        from utils.webui_config_core.native_save import install_save_guard
+
+        # Entari.run saves after plugin cleanup; this owner must outlive it.
+        dispose_save = install_save_guard()
+        try:
+            Entari.from_config(config.native).run()
+        finally:
+            dispose_save()
         return 0
+    except ConfigSetError:
+        return _failure(["Configuration-set recovery or source validation failed; resolve the pending transaction or conflicting source before startup."])
     except StartupError as error:
         return _failure([str(error)])
     except KeyboardInterrupt:

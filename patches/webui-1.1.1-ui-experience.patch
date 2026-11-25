@@ -1,0 +1,1997 @@
+--- a/frontend/src/components/config/DualConfigEditor.vue
++++ b/frontend/src/components/config/DualConfigEditor.vue
+@@ -11,13 +11,24 @@
+     <el-alert
+       v-if="codeInvalid"
+       type="warning"
+-      :title="t('config.code_invalid_note')"
++      :title="codeError || t('config.code_invalid_note')"
+       :closable="false"
+     />
++    <el-alert v-if="!formValid" type="error" title="表单中有未完成或无效的输入，草稿仍保留。请返回表单按字段路径修正后保存。" :closable="false" />
++    <div v-if="draftIssues.length" class="draft-issues" role="alert">
++      <strong>配置校验未通过；请修正后保存，草稿仍保留。</strong>
++      <ul><li v-for="issue in draftIssues" :key="`${issue.path}:${issue.message}`"><button type="button" @click="selectIssue(issue)">{{ issue.path }}：{{ issue.message }}</button></li></ul>
++    </div>
+     <SchemaForm
++      ref="schemaForm"
+       v-show="view==='form'"
+       v-model="formData"
+       :schema="schema"
++      :root-schema="rootSchema || schema"
++      :field-keys="fieldKeys"
++      :compact="compact"
++      @validity-change="formValid = $event"
++      @issue-selected="emit('issueSelected', $event)"
+       :default-value="defaultValue"
+     />
+     <div
+@@ -28,22 +39,42 @@
+   </div>
+ </template>
+ <script setup lang="ts">
+-import { ref, watch, onMounted, onBeforeUnmount, nextTick } from "vue";
++import { ref, watch, computed, onMounted, onBeforeUnmount, nextTick } from "vue";
+ import * as monaco from "monaco-editor";
+ import SchemaForm from "@/components/schema-form/SchemaForm.vue";
+ import { useI18n } from "vue-i18n";
++import type { FormIssue } from "@/components/schema-form/form-state";
++import { validateConfig } from "@/components/schema-form/schema-validation";
+ 
+ type ConfigData = Record<string, unknown> | unknown[];
+-const props = defineProps<{ schema: Record<string, unknown>; modelValue: ConfigData; defaultValue?: ConfigData; lang?: "json" }>();
++const props = defineProps<{ schema: Record<string, unknown>; rootSchema?: Record<string, unknown>; modelValue: ConfigData; defaultValue?: ConfigData; lang?: "json"; fieldKeys?: string[]; compact?: boolean }>();
+ const emit = defineEmits<{
+   "update:modelValue": [v: ConfigData];
+   validityChange: [valid: boolean];
+   dirtyChange: [dirty: boolean];
++  issueSelected: [issue: FormIssue];
+ }>();
+ const { t } = useI18n();
+ const view = ref<"form" | "code">("form");
+ const formData = ref<ConfigData>(props.modelValue ?? (props.schema.type === "array" ? [] : {}));
+ const codeInvalid = ref(false);
++const codeError = ref("");
++const formValid = ref(true);
++const draftIssues = computed(() => props.compact ? validateConfig(formData.value, props.schema, props.rootSchema ?? props.schema) : []);
++const valid = computed(() => !codeInvalid.value && formValid.value && !draftIssues.value.length);
++watch(valid, value => emit("validityChange", value), { immediate: true });
++let lastCodeValue = "";
++const schemaForm = ref<{ revealIssue: (issue: FormIssue) => Promise<void> }>();
++async function showForm(): Promise<boolean> {
++  if (codeInvalid.value) return false;
++  view.value = "form";
++  await nextTick();
++  return view.value === "form";
++}
++defineExpose({ showForm });
++async function selectIssue(issue: FormIssue) {
++  if (await showForm()) await schemaForm.value?.revealIssue(issue);
++}
+ const monacoHost = ref<HTMLElement>();
+ let editor: monaco.editor.IStandaloneCodeEditor | null = null;
+ let syncingCode = false;
+@@ -51,12 +82,13 @@
+ 
+ watch(formData, (v) => emit("update:modelValue", v), { deep: true });
+ 
+-// 外部加载/保存后同步表单；代码视图下不覆盖用户正在编辑的文本
++// Keep the complete draft, including fields outside the selected group.
+ watch(() => props.modelValue, (v) => {
+-  if (view.value === "code") return;
+   const next = v ?? (props.schema.type === "array" ? [] : {});
+-  if (JSON.stringify(next) !== JSON.stringify(formData.value)) {
++  const serialized = JSON.stringify(next);
++  if (serialized !== JSON.stringify(formData.value)) {
+     formData.value = next;
++    if (view.value === "code" && !codeInvalid.value && serialized !== lastCodeValue) syncMonaco();
+   }
+ }, { deep: true });
+ 
+@@ -68,13 +100,14 @@
+       throw new TypeError("配置根节点类型与 schema 不符");
+     }
+     formData.value = parsed as ConfigData;
++    lastCodeValue = JSON.stringify(parsed);
+     codeInvalid.value = false;
+-    emit("validityChange", true);
++    codeError.value = "";
+     emit("dirtyChange", false);
+     return true;
+-  } catch {
++  } catch (cause) {
+     codeInvalid.value = true;
+-    emit("validityChange", false);
++    codeError.value = `完整 JSON 无效，尚未写入草稿：${cause instanceof Error ? cause.message : String(cause)}`;
+     emit("dirtyChange", true);
+     return false;
+   }
+@@ -97,7 +130,8 @@
+     syncingCode = false;
+   }
+   codeInvalid.value = false;
+-  emit("validityChange", true);
++  codeError.value = "";
++  lastCodeValue = JSON.stringify(formData.value);
+   emit("dirtyChange", false);
+ }
+ 
+@@ -120,4 +154,7 @@
+ </script>
+ <style scoped>
+ .dual-editor { display: flex; flex-direction: column; gap: 12px; }
++.draft-issues { padding: 12px; background: var(--el-color-danger-light-9); color: var(--el-color-danger); font-size: 12px; line-height: 1.6; }
++.draft-issues ul { padding-left: 18px; margin-bottom: 0; }
++.draft-issues button { font: inherit; color: inherit; background: none; border: 0; text-decoration: underline; text-align: left; cursor: pointer; }
+ </style>
+--- a/frontend/src/components/plugins/PluginManagerSidebar.vue
++++ b/frontend/src/components/plugins/PluginManagerSidebar.vue
+@@ -113,6 +113,7 @@
+   type PluginType,
+   type PluginTreeNode,
+ } from "@/utils/plugin-tree";
++import { llmChatRoot, withoutInternalChatOwners } from "@/utils/settings-groups";
+ 
+ const props = defineProps<{
+   plugins: ManagedPlugin[];
+@@ -138,9 +139,10 @@
+ const keyword = ref("");
+ const collapsed = ref<Set<string>>(new Set());
+ 
+-const loadedPlugins = computed(() =>
+-  props.plugins.filter((p): p is TreePlugin => !p.unloaded && typeof p.id === "string"),
+-);
++const loadedPlugins = computed(() => {
++  const loaded = props.plugins.filter((p): p is TreePlugin => !p.unloaded && typeof p.id === "string");
++  return withoutInternalChatOwners(loaded, llmChatRoot(loaded));
++});
+ 
+ const unloadedItems = computed(() => {
+   const q = keyword.value.trim().toLowerCase();
+--- a/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
++++ b/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
+@@ -18,10 +18,13 @@
+           <el-input
+             v-model="renameMap[String(k)]"
+             :aria-label="`${String(k)}：属性名`"
++            :aria-invalid="!!renameErrors[String(k)]"
++            :aria-describedby="renameErrors[String(k)] ? `${errorId}-${String(k)}` : undefined"
+             placeholder="属性名"
+             style="width: 180px"
+             size="small"
+             @blur="rename(String(k), renameMap[String(k)])"
++            @keyup.enter="rename(String(k), renameMap[String(k)])"
+           />
+           <el-button
+             text
+@@ -34,13 +37,14 @@
+           </el-button>
+         </div>
+       </template>
++      <p v-if="renameErrors[String(k)]" :id="`${errorId}-${String(k)}`" class="key-error" role="alert">{{ renameErrors[String(k)] }}</p>
+       <SchemaField
+         v-if="hasValueSchema"
+         :model-value="modelValue?.[String(k)]"
+         :default-value="defaultValue?.[String(k)]"
+         :field-schema="valueSchema!"
+         :root-schema="rootSchema"
+-        :field-key="String(k)"
++        :field-key="`${fieldKey || 'root'}.${String(k)}`"
+         @update:model-value="setValue(String(k), $event)"
+       />
+       <el-input
+@@ -55,24 +59,32 @@
+         v-model="newKey"
+         aria-label="新属性名"
+         placeholder="新属性名"
++        :aria-invalid="!!addError"
++        :aria-describedby="addError ? `${errorId}-new` : undefined"
++        @keyup.enter="add"
++        @input="addError = ''"
+       />
+       <el-button @click="add">
+         添加属性
+       </el-button>
+     </div>
++    <p v-if="addError" :id="`${errorId}-new`" class="key-error" role="alert">{{ addError }}</p>
+   </div>
+ </template>
+ 
+ <script setup lang="ts">
+-import { computed, ref, watch } from "vue";
++import { computed, ref, watch, useId } from "vue";
+ import SchemaField from "./SchemaField.vue";
+ import { materializeEntry, resolveRef } from "./resolve-ref";
++import { dictionaryKeyError } from "./dictionary-keys";
++import { useFormIssue } from "./form-state";
+ 
+ const props = defineProps<{
+   valueSchema?: Record<string, unknown>;
+   rootSchema?: Record<string, unknown>;
+   excludedKeys?: string[];
+   modelValue?: Record<string, unknown>;
++  fieldKey?: string;
+   defaultValue?: Record<string, unknown>;
+ }>();
+ const emit = defineEmits<{ "update:modelValue": [v: Record<string, unknown>] }>();
+@@ -87,11 +99,19 @@
+ );
+ const hasValueSchema = computed(() => props.valueSchema && Object.keys(props.valueSchema).length > 0);
+ 
+-const renameMap = ref<Record<string, string>>({});
++const renameMap = ref<Record<string, string>>(Object.create(null));
+ const newKey = ref("");
++const errorId = useId();
++const addError = ref("");
++const renameErrors = ref<Record<string, string>>(Object.create(null));
++const issue = useFormIssue(() => props.fieldKey ?? "root");
++watch([addError, renameErrors], () => {
++  issue.value = [addError.value, ...Object.values(renameErrors.value)].filter(Boolean).join(" ");
++}, { deep: true });
+ 
+-watch(extra, (val) => {
+-  renameMap.value = Object.fromEntries(Object.keys(val).map(k => [k, k]));
++watch(() => Object.keys(extra.value).join("\u0000"), () => {
++  renameMap.value = Object.fromEntries(Object.keys(extra.value).map(k => [k, Object.hasOwn(renameMap.value, k) ? renameMap.value[k] : k]));
++  renameErrors.value = Object.assign(Object.create(null), Object.fromEntries(Object.entries(renameErrors.value).filter(([key]) => Object.hasOwn(extra.value, key))));
+ }, { immediate: true });
+ 
+ function emptyFor(schema: Record<string, unknown>): unknown {
+@@ -113,7 +133,8 @@
+   emit("update:modelValue", next);
+ }
+ function add() {
+-  if (!newKey.value) return;
++  addError.value = dictionaryKeyError(model.value, newKey.value, undefined, excluded.value);
++  if (addError.value) return;
+   const vs = resolveRef(props.valueSchema ?? {}, props.rootSchema ?? {});
+   const next = { ...model.value, [newKey.value]: emptyFor(vs) };
+   emit("update:modelValue", next);
+@@ -123,11 +144,14 @@
+   const next = { ...model.value };
+   delete next[k];
+   emit("update:modelValue", next);
++  delete renameErrors.value[k];
+ }
+ function rename(oldKey: string, newKeyName: string) {
+-  if (!newKeyName || newKeyName === oldKey) return;
+-  const next = { ...model.value };
+-  next[newKeyName] = next[oldKey];
++  const keyError = dictionaryKeyError(model.value, newKeyName, oldKey, excluded.value);
++  if (keyError) { renameErrors.value[oldKey] = keyError; return; }
++  delete renameErrors.value[oldKey];
++  if (newKeyName === oldKey) return;
++  const next = { ...model.value, [newKeyName]: model.value[oldKey] };
+   delete next[oldKey];
+   emit("update:modelValue", next);
+ }
+@@ -146,4 +170,5 @@
+   display: flex;
+   gap: 8px;
+ }
++.key-error { color: var(--el-color-danger); font-size: 12px; line-height: 1.5; margin: 6px 0; overflow-wrap: anywhere; }
+ </style>
+--- a/frontend/src/components/schema-form/ArrayField.vue
++++ b/frontend/src/components/schema-form/ArrayField.vue
+@@ -21,6 +21,7 @@
+           :placeholder="`添加 ${itemType}`"
+           style="width: 180px"
+           @keyup.enter="addPrimitive"
++          @input="primitiveError = ''"
+         />
+         <el-button :aria-label="`${fieldKey}：添加项目`" @click="addPrimitive">
+           添加
+@@ -98,13 +99,14 @@
+       </el-button>
+     </div>
+     <!-- fallback -->
+-    <el-input
++    <JsonValueEditor
+       v-else
+-      v-model="jsonText"
+-      :aria-label="`${fieldKey}：JSON 数组`"
+-      type="textarea"
+-      :rows="4"
++      :model-value="modelValue"
++      :field-key="fieldKey"
++      kind="array"
++      @update:model-value="emit('update:modelValue', $event as unknown[])"
+     />
++    <p v-if="primitiveError" class="array-error" role="alert">{{ fieldKey }}：{{ primitiveError }}</p>
+   </div>
+ </template>
+ 
+@@ -113,6 +115,8 @@
+ import ObjectField from "./ObjectField.vue";
+ import OneOfField from "./OneOfField.vue";
+ import { resolveRef } from "./resolve-ref";
++import JsonValueEditor from "./JsonValueEditor.vue";
++import { useFormIssue } from "./form-state";
+ 
+ const props = defineProps<{ itemsSchema?: Record<string, unknown>; rootSchema?: Record<string, unknown>; fieldKey: string; modelValue?: unknown[] }>();
+ const emit = defineEmits<{ "update:modelValue": [v: unknown[]] }>();
+@@ -132,7 +136,7 @@
+   return (items || []).map((o) => resolveRef(o, props.rootSchema ?? {}));
+ });
+ 
+-const jsonText = ref(JSON.stringify(props.modelValue ?? [], null, 2));
++const primitiveError = useFormIssue(() => props.fieldKey);
+ const newValue = ref("");
+ 
+ function remove(i: number) {
+@@ -147,8 +151,13 @@
+   emit("update:modelValue", next);
+ }
+ function addPrimitive() {
+-  if (newValue.value === "") return;
+-  const val = itemType.value === "integer" ? parseInt(newValue.value, 10) : itemType.value === "number" ? parseFloat(newValue.value) : newValue.value;
++  if (newValue.value === "") { primitiveError.value = ""; return; }
++  const val = itemType.value === "string" ? newValue.value : Number(newValue.value);
++  if (typeof val === "number" && (!Number.isFinite(val) || itemType.value === "integer" && !Number.isInteger(val))) {
++    primitiveError.value = itemType.value === "integer" ? "请输入有效整数。" : "请输入有效数字。";
++    return;
++  }
++  primitiveError.value = "";
+   emit("update:modelValue", [...model.value, val]);
+   newValue.value = "";
+ }
+@@ -187,4 +196,5 @@
+   justify-content: space-between;
+   align-items: center;
+ }
++.array-error { color: var(--el-color-danger); font-size: 12px; margin: 6px 0; }
+ </style>
+--- /dev/null
++++ b/frontend/src/components/schema-form/JsonValueEditor.vue
+@@ -0,0 +1,49 @@
++<template>
++  <div>
++    <el-input
++      v-model="text"
++      type="textarea"
++      :rows="4"
++      :aria-label="`${fieldKey}：JSON ${kind === 'array' ? '数组' : '对象'}`"
++      :aria-invalid="!!error"
++      :aria-describedby="error ? errorId : undefined"
++      @input="parse"
++    />
++    <p v-if="error" :id="errorId" class="json-error" role="alert">{{ fieldKey }}：{{ error }}</p>
++  </div>
++</template>
++<script setup lang="ts">
++import { ref, useId, watch } from "vue";
++import { useFormIssue } from "./form-state";
++
++const props = defineProps<{ modelValue?: unknown; kind: "array" | "object"; fieldKey: string }>();
++const emit = defineEmits<{ "update:modelValue": [value: unknown] }>();
++const text = ref(JSON.stringify(props.modelValue ?? (props.kind === "array" ? [] : {}), null, 2));
++const error = useFormIssue(() => props.fieldKey);
++const errorId = useId();
++let lastParsed = JSON.stringify(props.modelValue ?? (props.kind === "array" ? [] : {}));
++watch(() => props.modelValue, (value, previous) => {
++  const serialized = JSON.stringify(value ?? (props.kind === "array" ? [] : {}));
++  if (serialized !== lastParsed || error.value && value !== previous) {
++    error.value = "";
++    text.value = JSON.stringify(value ?? (props.kind === "array" ? [] : {}), null, 2);
++    lastParsed = serialized;
++  }
++}, { deep: true });
++function parse() {
++  try {
++    const value: unknown = JSON.parse(text.value);
++    if (!value || typeof value !== "object" || Array.isArray(value) !== (props.kind === "array")) {
++      throw new TypeError(`需要 JSON ${props.kind === "array" ? "数组" : "对象"}`);
++    }
++    error.value = "";
++    emit("update:modelValue", value);
++    lastParsed = JSON.stringify(value);
++  } catch (cause) {
++    error.value = `JSON 无效，尚未写入草稿：${cause instanceof Error ? cause.message : String(cause)}`;
++  }
++}
++</script>
++<style scoped>
++.json-error { color: var(--el-color-danger); font-size: 12px; line-height: 1.5; margin: 6px 0 0; overflow-wrap: anywhere; }
++</style>
+--- a/frontend/src/components/schema-form/ObjectField.vue
++++ b/frontend/src/components/schema-form/ObjectField.vue
+@@ -1,56 +1,56 @@
+ <template>
+   <div class="object-field">
+     <template v-if="objectSchema.properties">
+-      <el-collapse
+-        v-if="collapsible"
+-        v-model="activeNames"
+-      >
+-        <el-collapse-item
+-          :title="collapseTitle"
+-          :name="fieldKey"
+-        >
++      <el-collapse v-if="collapsible && !compact" v-model="activeNames">
++        <el-collapse-item :title="collapseTitle" :name="fieldKey">
++          <div class="object-fields">
++            <SchemaField
++              v-for="(p, k) in properties"
++              :key="k"
++              :model-value="model[k]"
++              :default-value="defaults[k]"
++              :field-schema="p"
++              :root-schema="rootSchema"
++              :field-key="fieldKey === 'root' ? String(k) : `${fieldKey}.${String(k)}`"
++              :required="(objectSchema.required as string[])?.includes(String(k))"
++              @update:model-value="setKey(String(k), $event)"
++            />
++          </div>
++          <AdditionalPropertiesEditor
++            v-if="objectSchema.additionalProperties"
++            :model-value="rawModel"
++            @update:model-value="model = $event"
++            :default-value="defaults"
++            :excluded-keys="Object.keys(properties)"
++            :value-schema="additionalSchema"
++            :root-schema="rootSchema"
++            :field-key="fieldKey"
++          />
++        </el-collapse-item>
++      </el-collapse>
++      <template v-else>
++        <div :class="['object-fields', { compact }]">
+           <SchemaField
+-            v-for="(p, k) in objectSchema.properties"
++            v-for="(p, k) in properties"
+             :key="k"
+             :model-value="model[k]"
+             :default-value="defaults[k]"
+             :field-schema="p"
+             :root-schema="rootSchema"
+-            :field-key="String(k)"
++            :field-key="fieldKey === 'root' ? String(k) : `${fieldKey}.${String(k)}`"
+             :required="(objectSchema.required as string[])?.includes(String(k))"
+             @update:model-value="setKey(String(k), $event)"
+           />
+-          <AdditionalPropertiesEditor
+-            v-if="objectSchema.additionalProperties"
+-            :model-value="rawModel"
+-            @update:model-value="model = $event"
+-            :default-value="defaults"
+-            :excluded-keys="Object.keys(objectSchema.properties!)"
+-            :value-schema="typeof objectSchema.additionalProperties === 'object' ? (objectSchema.additionalProperties as Record<string, unknown>) : {}"
+-            :root-schema="rootSchema"
+-          />
+-        </el-collapse-item>
+-      </el-collapse>
+-      <template v-else>
+-        <SchemaField
+-          v-for="(p, k) in objectSchema.properties"
+-          :key="k"
+-          :model-value="model[k]"
+-          :default-value="defaults[k]"
+-          :field-schema="p"
+-          :root-schema="rootSchema"
+-          :field-key="String(k)"
+-          :required="(objectSchema.required as string[])?.includes(String(k))"
+-          @update:model-value="setKey(String(k), $event)"
+-        />
++        </div>
+         <AdditionalPropertiesEditor
+           v-if="objectSchema.additionalProperties"
+           :model-value="rawModel"
+           @update:model-value="model = $event"
+           :default-value="defaults"
+-          :excluded-keys="Object.keys(objectSchema.properties!)"
+-          :value-schema="typeof objectSchema.additionalProperties === 'object' ? (objectSchema.additionalProperties as Record<string, unknown>) : {}"
++          :excluded-keys="Object.keys(properties)"
++          :value-schema="additionalSchema"
+           :root-schema="rootSchema"
++          :field-key="fieldKey"
+         />
+       </template>
+     </template>
+@@ -58,56 +58,49 @@
+       v-else-if="objectSchema.additionalProperties"
+       :model-value="rawModel"
+       @update:model-value="model = $event"
+-      :value-schema="typeof objectSchema.additionalProperties === 'object' ? (objectSchema.additionalProperties as Record<string, unknown>) : {}"
++      :value-schema="additionalSchema"
+       :default-value="defaults"
+       :root-schema="rootSchema"
++      :field-key="fieldKey"
+     />
+-    <el-input
+-      v-else
+-      v-model="jsonText"
+-      :aria-label="`${objectSchema.title || fieldKey}：JSON 对象`"
+-      type="textarea"
+-      :rows="4"
+-    />
++    <JsonValueEditor v-else :model-value="modelValue" kind="object" :field-key="fieldKey" @update:model-value="emit('update:modelValue', $event)" />
+   </div>
+ </template>
+-
+ <script setup lang="ts">
+-import { computed, ref } from "vue";
++import { computed, inject, ref } from "vue";
+ import SchemaField from "./SchemaField.vue";
+ import AdditionalPropertiesEditor from "./AdditionalPropertiesEditor.vue";
++import JsonValueEditor from "./JsonValueEditor.vue";
++import { formStateKey } from "./form-state";
+ 
+ const props = defineProps<{ objectSchema: Record<string, unknown>; rootSchema?: Record<string, unknown>; fieldKey: string; modelValue?: unknown; defaultValue?: unknown }>();
+ const emit = defineEmits<{ "update:modelValue": [v: unknown] }>();
++const form = inject(formStateKey, undefined);
++const compact = computed(() => form?.compact.value ?? false);
++const properties = computed(() => (props.objectSchema.properties ?? {}) as Record<string, Record<string, unknown>>);
++const additionalSchema = computed(() => typeof props.objectSchema.additionalProperties === "object" ? props.objectSchema.additionalProperties as Record<string, unknown> : {});
+ const defaults = computed(() => (props.defaultValue && typeof props.defaultValue === "object" && !Array.isArray(props.defaultValue)
+   ? props.defaultValue : {}) as Record<string, unknown>);
+-
+ const model = computed({
+   get: () => (props.modelValue ?? {}) as Record<string, unknown>,
+   set: (v) => emit("update:modelValue", v),
+ });
+ const rawModel = computed(() => props.modelValue === undefined ? undefined : model.value);
+-
+ function setKey(key: string, value: unknown) {
+   const wasPresent = props.modelValue !== undefined;
+   const next = { ...((props.modelValue ?? {}) as Record<string, unknown>) };
+   if (value === undefined) delete next[key];
+   else next[key] = value;
+-  // 原本不存在的对象被清空后，回退成 undefined，让父级删除这个 key
+-  if (!wasPresent && Object.keys(next).length === 0) {
+-    emit("update:modelValue", undefined);
+-    return;
+-  }
++  if (!wasPresent && Object.keys(next).length === 0) { emit("update:modelValue", undefined); return; }
+   emit("update:modelValue", next);
+ }
+-const jsonText = ref(JSON.stringify(props.modelValue ?? {}, null, 2));
+ const collapsible = computed(() => props.objectSchema.collapsible ?? false);
+-const collapseTitle = computed(() => props.objectSchema.title || "对象");
++const collapseTitle = computed(() => String(props.objectSchema.title || "对象"));
+ const activeNames = ref<string[]>([props.fieldKey]);
+ </script>
+-
+ <style scoped>
+-.object-field {
+-  width: 100%;
+-}
++.object-field { width: 100%; min-width: 0; }
++.object-fields.compact { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; }
++.object-fields.compact > .full-row { grid-column: 1 / -1; }
++@media (max-width: 760px) { .object-fields.compact { grid-template-columns: minmax(0, 1fr); } }
+ </style>
+--- a/frontend/src/components/schema-form/SchemaField.vue
++++ b/frontend/src/components/schema-form/SchemaField.vue
+@@ -1,5 +1,5 @@
+ <template>
+-  <el-collapse v-if="resolved['x-ui-collapsed'] === true" class="schema-field">
++  <el-collapse v-if="resolved['x-ui-collapsed'] === true && !compact" class="schema-field" :data-field-path="fieldKey">
+     <el-collapse-item :title="String(displayTitle)" :name="fieldKey">
+       <SchemaField
+         :field-schema="expandedSchema"
+@@ -12,7 +12,7 @@
+       />
+     </el-collapse-item>
+   </el-collapse>
+-  <div v-else class="schema-field">
++  <div v-else :class="['schema-field', { 'is-compact': compact, 'full-row': fullRow }]" :data-field-path="fieldKey">
+     <div class="field-header">
+       <div class="field-title-row">
+         <label :id="labelId" :for="controlId" class="field-label">
+@@ -23,8 +23,16 @@
+             aria-hidden="true"
+           >*</span>
+         </label>
+-        <span v-if="modelValue === undefined" class="default-hint">
+-          {{ inheritedValue === undefined ? '未设置' : '未设置（使用默认值）' }}
++        <el-popover v-if="compact && resolved.description" :visible="helpVisible" :width="320" placement="bottom-start">
++          <template #reference>
++            <span class="field-help" @mouseenter="helpHover = true" @mouseleave="helpHover = false" @keydown.esc="closeHelp">
++              <button type="button" class="help-button" :aria-label="`${displayTitle}：说明`" :aria-expanded="helpVisible" :aria-controls="descriptionId" @click="helpOpen = !helpOpen" @focus="helpFocused = true" @blur="closeHelp">?</button>
++            </span>
++          </template>
++          <div :id="descriptionId" class="help-content" role="note">{{ resolved.description }}</div>
++        </el-popover>
++        <span v-if="modelValue === undefined" class="default-hint" :title="inheritedValue === undefined ? '尚未配置此项' : '使用默认值；编辑后会保存为显式配置'">
++          {{ inheritedValue === undefined ? '未设置' : compact ? '默认' : '未设置（使用默认值）' }}
+         </span>
+         <div class="field-actions">
+           <el-select v-if="nullable" v-model="valueState" :aria-label="`${displayTitle}：值状态`" style="width:150px">
+@@ -58,7 +66,7 @@
+         </div>
+       </div>
+       <div
+-        v-if="resolved.description"
++        v-if="!compact && resolved.description"
+         :id="descriptionId"
+         class="field-desc"
+       >
+@@ -234,6 +242,7 @@
+         type="textarea"
+         :rows="10"
+       />
++      <p v-if="jsonError" class="field-json-error" role="alert">{{ fieldKey }}：{{ jsonError }}</p>
+       <template #footer>
+         <el-button @click="jsonEditing = false">
+           取消
+@@ -250,12 +259,13 @@
+ </template>
+ 
+ <script setup lang="ts">
+-import { computed, ref, useId } from "vue";
++import { computed, ref, useId, inject, watch } from "vue";
+ import { MoreFilled } from "@element-plus/icons-vue";
+ import ArrayField from "./ArrayField.vue";
+ import ObjectField from "./ObjectField.vue";
+ import OneOfField from "./OneOfField.vue";
+ import { fieldShape, resolveRef, type Schema } from "./resolve-ref";
++import { formStateKey, useFormIssue } from "./form-state";
+ 
+ const props = defineProps<{
+   fieldSchema: Record<string, unknown>;
+@@ -270,6 +280,13 @@
+ const controlId = `${fieldId}-control`;
+ const labelId = `${fieldId}-label`;
+ const descriptionId = `${fieldId}-description`;
++const form = inject(formStateKey, undefined);
++const compact = computed(() => form?.compact.value ?? false);
++const helpOpen = ref(false);
++const helpFocused = ref(false);
++const helpHover = ref(false);
++const helpVisible = computed(() => helpOpen.value || helpFocused.value || helpHover.value);
++function closeHelp() { helpOpen.value = false; helpFocused.value = false; helpHover.value = false; }
+ 
+ const shape = computed(() => fieldShape(props.fieldSchema, props.rootSchema ?? {}));
+ const resolved = computed(() => shape.value.schema);
+@@ -280,6 +297,7 @@
+   : resolved.value.type === "object" || resolved.value.type === "array" ? undefined : resolved.value.default);
+ const expandedSchema = computed(() => ({ ...props.fieldSchema, "x-ui-collapsed": false }));
+ const displayTitle = computed(() => resolved.value.title || props.fieldKey);
++const fullRow = computed(() => resolved.value.type === "object" || resolved.value.type === "array" || !!resolved.value.oneOf || !!resolved.value.anyOf || resolved.value.format === "textarea" || resolved.value["x-ui-widget"] === "textarea" || Number(resolved.value.maxLength) > 200);
+ const controlA11y = computed(() => ({
+   id: controlId,
+   "aria-label": String(displayTitle.value),
+@@ -365,9 +383,12 @@
+ 
+ const jsonEditing = ref(false);
+ const jsonText = ref("");
++const jsonError = useFormIssue(() => props.fieldKey);
++watch(jsonEditing, open => { if (!open) jsonError.value = ""; });
+ function onCmd(cmd: string) {
+   if (cmd === "json") {
+     jsonText.value = JSON.stringify(props.modelValue ?? null, null, 2);
++    jsonError.value = "";
+     jsonEditing.value = true;
+   }
+   if (cmd === "reset") {
+@@ -379,8 +400,8 @@
+   try {
+     emit("update:modelValue", JSON.parse(jsonText.value));
+     jsonEditing.value = false;
+-  } catch {
+-    // ignore invalid
++  } catch (cause) {
++    jsonError.value = `JSON 无效，尚未写入草稿：${cause instanceof Error ? cause.message : String(cause)}`;
+   }
+ }
+ </script>
+@@ -430,4 +451,12 @@
+   font-size: 12px;
+   color: var(--el-text-color-secondary);
+ }
++.schema-field.is-compact { margin-bottom: 0; min-width: 0; }
++.is-compact .field-title-row { gap: 4px; flex-wrap: wrap; }
++.is-compact .field-actions { display: flex; gap: 2px; align-items: center; }
++.is-compact .field-actions :deep(.el-button) { padding: 3px; min-height: 24px; }
++.field-help { display: inline-flex; }
++.help-button { width: 20px; height: 20px; padding: 0; border: 1px solid var(--el-border-color); border-radius: 50%; background: transparent; color: var(--el-text-color-secondary); font: inherit; cursor: pointer; }
++.help-content { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; }
++.field-json-error { font-size: 12px; line-height: 1.5; color: var(--el-color-danger); overflow-wrap: anywhere; }
+ </style>
+--- a/frontend/src/components/schema-form/SchemaForm.vue
++++ b/frontend/src/components/schema-form/SchemaForm.vue
+@@ -1,5 +1,9 @@
+ <template>
+-  <div class="schema-form">
++  <div :class="['schema-form', { 'schema-form-compact': compact }]">
++    <div v-if="issueList.length" class="form-issues" role="alert">
++      <strong>请先修正以下项目；未保存的内容仍保留。</strong>
++      <ul><li v-for="issue in issueList" :key="`${issue.path}:${issue.message}`"><button type="button" @click="revealIssue(issue)">{{ issue.path }}：{{ issue.message }}</button></li></ul>
++    </div>
+     <ArrayField
+       v-if="schema?.type === 'array'"
+       :model-value="arrayModel"
+@@ -10,8 +14,10 @@
+     />
+     <template v-else-if="schema?.properties">
+       <SchemaField
+-        v-for="(prop, key) in (schema.properties as Record<string, unknown>)"
++        v-for="(prop, key) in properties"
++        v-show="!fieldKeys || fieldKeys.includes(String(key))"
+         :key="key"
++        :class="{ 'full-row': fullRow(prop), 'selected-group': compact && fieldKeys?.length === 1 && fieldKeys[0] === key && fullRow(prop) }"
+         :model-value="objectModel[key]"
+         :default-value="objectDefaults[key]"
+         :field-schema="prop as Record<string, unknown>"
+@@ -36,6 +42,7 @@
+       :value-schema="typeof schema.additionalProperties === 'object' ? (schema.additionalProperties as Record<string, unknown>) : {}"
+       :default-value="objectDefaults"
+       :root-schema="rootSchema"
++      field-key="root"
+       @update:model-value="setRoot($event)"
+     />
+     <el-empty
+@@ -46,16 +53,35 @@
+ </template>
+ 
+ <script setup lang="ts" generic="T extends Record<string, unknown> | unknown[] = Record<string, unknown>">
+-import { ref, watch, computed } from "vue";
++import { ref, watch, computed, provide, nextTick } from "vue";
+ import SchemaField from "./SchemaField.vue";
+ import ObjectField from "./ObjectField.vue";
+ import AdditionalPropertiesEditor from "./AdditionalPropertiesEditor.vue";
+ import ArrayField from "./ArrayField.vue";
++import { fieldShape } from "./resolve-ref";
++import { formStateKey, type FormIssue } from "./form-state";
+ 
+-const props = defineProps<{ schema?: Record<string, unknown>; modelValue?: T; defaultValue?: Record<string, unknown> | unknown[] }>();
+-const emit = defineEmits<{ "update:modelValue": [v: T] }>();
++const props = withDefaults(defineProps<{ schema?: Record<string, unknown>; rootSchema?: Record<string, unknown>; modelValue?: T; defaultValue?: Record<string, unknown> | unknown[]; fieldKeys?: string[]; compact?: boolean }>(), { compact: false });
++const emit = defineEmits<{ "update:modelValue": [v: T]; validityChange: [valid: boolean]; issueSelected: [issue: FormIssue] }>();
+ 
+-const rootSchema = computed(() => props.schema ?? {});
++const rootSchema = computed(() => props.rootSchema ?? props.schema ?? {});
++const properties = computed(() => (props.schema?.properties ?? {}) as Record<string, Record<string, unknown>>);
++const issues = ref<Record<string, FormIssue>>({});
++const issueList = computed(() => Object.values(issues.value));
++provide(formStateKey, { compact: computed(() => props.compact === true), issues });
++watch(issueList, list => emit("validityChange", !list.length), { immediate: true });
++function fullRow(schema: Record<string, unknown>) {
++  const resolved = fieldShape(schema, rootSchema.value).schema;
++  return resolved.type === "object" || resolved.type === "array" || !!resolved.oneOf || !!resolved.anyOf || resolved.format === "textarea" || resolved["x-ui-widget"] === "textarea" || Number(resolved.maxLength) > 200;
++}
++async function revealIssue(issue: FormIssue) {
++  emit("issueSelected", issue);
++  await nextTick();
++  const field = Array.from(document.querySelectorAll<HTMLElement>("[data-field-path]")).find(node => node.dataset.fieldPath === issue.path);
++  field?.scrollIntoView({ block: "center", behavior: "smooth" });
++  field?.querySelector<HTMLElement>("input, textarea, button, select")?.focus();
++}
++defineExpose({ revealIssue });
+ const model = ref<Record<string, unknown> | unknown[]>(Array.isArray(props.modelValue) ? [...props.modelValue] : { ...(props.modelValue ?? {}) });
+ const objectModel = computed(() => Array.isArray(model.value) ? {} : model.value);
+ const arrayModel = computed(() => Array.isArray(model.value) ? model.value : []);
+@@ -89,4 +115,13 @@
+ .schema-form {
+   padding: 8px 0;
+ }
++.schema-form-compact { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px 20px; }
++.schema-form-compact > .full-row, .form-issues { grid-column: 1 / -1; min-width: 0; }
++.schema-form-compact :deep(.selected-group > .field-header .field-label), .schema-form-compact :deep(.selected-group > .field-header .default-hint) { display: none; }
++.schema-form-compact :deep(.selected-group) { position: relative; }
++.schema-form-compact :deep(.selected-group > .field-header) { position: absolute; top: -42px; right: 0; margin: 0; }
++.form-issues { padding: 12px; background: var(--el-color-danger-light-9); color: var(--el-color-danger); font-size: 12px; }
++.form-issues ul { padding-left: 18px; margin-bottom: 0; }
++.form-issues button { border: 0; background: none; text-align: left; color: inherit; font: inherit; cursor: pointer; text-decoration: underline; }
++@media (max-width: 760px) { .schema-form-compact { grid-template-columns: minmax(0, 1fr); } }
+ </style>
+--- /dev/null
++++ b/frontend/src/components/schema-form/dictionary-keys.ts
+@@ -0,0 +1,5 @@
++export function dictionaryKeyError(model: Record<string, unknown>, key: string, oldKey?: string, excluded: string[] = []): string {
++  if (!key.trim()) return "属性名不能为空。";
++  if (key !== oldKey && (Object.hasOwn(model, key) || excluded.includes(key))) return `属性“${key}”已存在，请使用不同名称；原值未被覆盖。`;
++  return "";
++}
+--- /dev/null
++++ b/frontend/src/components/schema-form/form-state.ts
+@@ -0,0 +1,21 @@
++import { inject, onBeforeUnmount, ref, useId, watch, type InjectionKey, type Ref } from "vue";
++
++export interface FormIssue { path: string; message: string }
++export interface FormState {
++  compact: Ref<boolean>;
++  issues: Ref<Record<string, FormIssue>>;
++}
++export const formStateKey: InjectionKey<FormState> = Symbol("schema-form-state");
++
++export function useFormIssue(path: () => string) {
++  const state = inject(formStateKey, undefined);
++  const id = useId();
++  const message = ref("");
++  watch([message, path], () => {
++    if (!state) return;
++    if (message.value) state.issues.value[id] = { path: path(), message: message.value };
++    else delete state.issues.value[id];
++  }, { immediate: true });
++  onBeforeUnmount(() => { if (state) delete state.issues.value[id]; });
++  return message;
++}
+--- /dev/null
++++ b/frontend/src/components/schema-form/schema-validation.ts
+@@ -0,0 +1,85 @@
++import { resolveRef, type Schema } from "./resolve-ref";
++
++export interface ValidationIssue { path: string; message: string }
++
++/** Validate structural constraints without materializing defaults or evaluating templates. */
++export function validateConfig(value: unknown, schema: Schema, root: Schema = schema): ValidationIssue[] {
++  const issues: ValidationIssue[] = [];
++  const add = (path: string, message: string) => { if (issues.length < 100) issues.push({ path: path || "root", message }); };
++  const walk = (input: unknown, field: Schema, path: string, depth: number) => {
++    if (depth > 64 || issues.length >= 100 || input === undefined) return;
++    if (typeof input === "string" && /^\$\{\{[\s\S]*\}\}$/.test(input.trim())) return;
++    const resolved = resolveRef(field, root);
++    const matchesType = (type: unknown) => type === "null" ? input === null
++      : type === "array" ? Array.isArray(input)
++      : type === "object" ? input !== null && typeof input === "object" && !Array.isArray(input)
++      : type === "integer" ? typeof input === "number" && Number.isInteger(input)
++      : type === "number" ? typeof input === "number" && Number.isFinite(input)
++      : typeof type !== "string" || typeof input === type;
++    if (resolved.type && !(Array.isArray(resolved.type) ? resolved.type : [resolved.type]).some(matchesType)) {
++      const names: Record<string, string> = { object: "对象", array: "数组", string: "文本", boolean: "布尔值", integer: "整数", number: "数字", null: "null" };
++      add(path, `需要${(Array.isArray(resolved.type) ? resolved.type : [resolved.type]).map(type => names[String(type)] ?? String(type)).join("或")}。`);
++      return;
++    }
++    if (Object.hasOwn(resolved, "const") || Array.isArray(resolved.enum)) {
++      const serialized = JSON.stringify(input);
++      if (Object.hasOwn(resolved, "const") && serialized !== JSON.stringify(resolved.const)) add(path, "值与此字段的固定值不符。");
++      if (Array.isArray(resolved.enum) && !resolved.enum.some(option => JSON.stringify(option) === serialized)) add(path, "请选择此字段允许的值。");
++    }
++    for (const unionName of ["anyOf", "oneOf"] as const) {
++      const options = resolved[unionName];
++      if (!Array.isArray(options)) continue;
++      const alternatives = options.map(option => {
++        const start = issues.length;
++        walk(input, option as Schema, path, depth + 1);
++        return issues.splice(start);
++      });
++      const valid = alternatives.filter(errors => !errors.length).length;
++      if (!valid) {
++        const best = alternatives.slice().sort((a, b) => a.length - b.length)[0];
++        if (best?.length) for (const issue of best) add(issue.path, issue.message);
++        else add(path, "不符合此字段允许的结构。");
++      } else if (unionName === "oneOf" && valid !== 1) add(path, "同时匹配多个结构，请明确选择一种类型。");
++    }
++    if (Array.isArray(resolved.allOf)) for (const option of resolved.allOf) walk(input, option as Schema, path, depth + 1);
++    if (typeof input === "number") {
++      for (const [key, fails, label] of [
++        ["minimum", (bound: number) => input < bound, "不得小于"],
++        ["maximum", (bound: number) => input > bound, "不得大于"],
++        ["exclusiveMinimum", (bound: number) => input <= bound, "必须大于"],
++        ["exclusiveMaximum", (bound: number) => input >= bound, "必须小于"],
++      ] as const) if (typeof resolved[key] === "number" && fails(resolved[key] as number)) add(path, `${label} ${resolved[key]}。`);
++    }
++    if (typeof input === "string") {
++      if (typeof resolved.minLength === "number" || typeof resolved.maxLength === "number") {
++        let length = 0;
++        for (const _character of input) length++;
++        if (typeof resolved.minLength === "number" && length < resolved.minLength) add(path, `至少需要 ${resolved.minLength} 个字符。`);
++        if (typeof resolved.maxLength === "number" && length > resolved.maxLength) add(path, `最多允许 ${resolved.maxLength} 个字符。`);
++      }
++      if (typeof resolved.pattern === "string") {
++        try { if (!new RegExp(resolved.pattern, "u").test(input)) add(path, "文本不符合此字段要求的格式。"); } catch { /* Server remains authoritative for non-JavaScript patterns. */ }
++      }
++    }
++    if (Array.isArray(input)) {
++      if (typeof resolved.minItems === "number" && input.length < resolved.minItems) add(path, `至少需要 ${resolved.minItems} 个项目。`);
++      if (typeof resolved.maxItems === "number" && input.length > resolved.maxItems) add(path, `最多允许 ${resolved.maxItems} 个项目。`);
++      if (resolved.uniqueItems === true && new Set(input.map(item => JSON.stringify(item))).size !== input.length) add(path, "项目不能重复。");
++      if (resolved.items && typeof resolved.items === "object" && !Array.isArray(resolved.items)) input.forEach((item, index) => walk(item, resolved.items as Schema, `${path}[${index}]`, depth + 1));
++    } else if (input !== null && typeof input === "object") {
++      const object = input as Record<string, unknown>;
++      const properties = (resolved.properties ?? {}) as Record<string, Schema>;
++      const childPath = (key: string) => path ? `${path}.${key}` : key;
++      if (Array.isArray(resolved.required)) for (const key of resolved.required) {
++        if (typeof key === "string" && (!Object.hasOwn(object, key) || object[key] === undefined)) add(childPath(key), "此字段为必填项。");
++      }
++      for (const [key, item] of Object.entries(object)) {
++        if (Object.hasOwn(properties, key)) walk(item, properties[key], childPath(key), depth + 1);
++        else if (resolved.additionalProperties === false) add(childPath(key), "此处不允许额外的属性；请检查属性名。");
++        else if (resolved.additionalProperties && typeof resolved.additionalProperties === "object") walk(item, resolved.additionalProperties as Schema, childPath(key), depth + 1);
++      }
++    }
++  };
++  walk(value, schema, "", 0);
++  return issues;
++}
+--- a/frontend/src/components/settings/MetaSettings.vue
++++ b/frontend/src/components/settings/MetaSettings.vue
+@@ -21,6 +21,7 @@
+         v-if="patchedSchema"
+         v-model="model"
+         :schema="patchedSchema"
++        @validity-change="onValidityChange"
+         :default-value="defaultValue"
+       />
+     </div>
+@@ -35,8 +36,9 @@
+ 
+ const props = defineProps<{ schema: Record<string, unknown> | null; modelValue: Record<string, unknown>; defaultValue?: Record<string, unknown> }>();
+ const open = ref(false);
+-const emit = defineEmits<{ "update:modelValue": [value: Record<string, unknown>] }>();
++const emit = defineEmits<{ "update:modelValue": [value: Record<string, unknown>]; validityChange: [valid: boolean] }>();
+ const { t } = useI18n();
++function onValidityChange(valid: boolean) { if (!valid) open.value = true; emit("validityChange", valid); }
+ 
+ const patchedSchema = computed(() => {
+   if (!props.schema) return null;
+--- a/frontend/src/components/settings/SettingsSidebar.vue
++++ b/frontend/src/components/settings/SettingsSidebar.vue
+@@ -1,18 +1,27 @@
+ <template>
+-  <nav class="settings-sidebar" aria-label="配置分类与全部插件">
++  <nav ref="sidebar" :class="['settings-sidebar', { 'compact-chat-nav': store.isLlmChatSection }]" aria-label="配置与插件">
++    <button
++      v-if="store.isLlmChatSection"
++      type="button"
++      class="sidebar-toggle"
++      :aria-expanded="mobileOpen"
++      aria-controls="settings-sections"
++      @click="mobileOpen = !mobileOpen"
++    >选择配置<el-icon><ArrowRight /></el-icon></button>
++    <div id="settings-sections" :class="['sidebar-sections', { 'is-open': mobileOpen }]">
+     <el-input
+       v-model="keyword"
+-      placeholder="搜索全部插件（名称、标识或配置键）"
+-      aria-label="搜索全部插件"
++      placeholder="搜索插件、配置分组或字段"
++      aria-label="搜索插件与配置"
+       clearable
+     />
+     <PluginDisplayFilter v-model="mode" class="display-filter" />
+-    <p v-if="keyword.trim()" class="search-note">搜索包含所有插件，不受上方显示筛选限制。</p>
++    <p v-if="keyword.trim()" class="search-note">搜索包含全部可见插件及聊天配置字段。</p>
+     <el-scrollbar class="menu-scroll">
+-      <div class="group">
+-        <div class="group-title">原生配置</div>
++      <div v-for="group in nativeGroups" :key="group.title" class="group">
++        <div class="group-title">{{ group.title }}</div>
+         <button
+-          v-for="item in nativeSections"
++          v-for="item in group.items"
+           :key="item.section"
+           type="button"
+           :class="['menu-item', { active: store.currentSection === item.section }]"
+@@ -23,14 +32,13 @@
+       </div>
+       <div v-for="group in pluginGroups" :key="group.type" class="group">
+         <div v-if="group.items.length" class="group-title">{{ group.title }}</div>
++        <template v-for="item in group.items" :key="item.plugin.id">
+         <div
+-          v-for="item in group.items"
+-          :key="item.plugin.id"
+           class="plugin-item"
+           :style="{ paddingLeft: `${item.depth * 16}px` }"
+         >
+           <button
+-            v-if="item.hasChildren"
++            v-if="item.hasChildren || isChatRoot(item.plugin) && store.llmChatGroups.length"
+             type="button"
+             class="toggle"
+             :class="{ expanded: isExpanded(item.plugin.id) }"
+@@ -41,8 +49,8 @@
+           <span v-else class="toggle-placeholder" />
+           <button
+             type="button"
+-            :class="['menu-item', { active: store.currentSection === `plugins:${item.plugin.id}` }]"
+-            :aria-current="store.currentSection === `plugins:${item.plugin.id}` ? 'page' : undefined"
++            :class="['menu-item', { active: store.currentSection === `plugins:${item.plugin.id}` && (!isChatRoot(item.plugin) || !currentGroup) }]"
++            :aria-current="store.currentSection === `plugins:${item.plugin.id}` && (!isChatRoot(item.plugin) || !currentGroup) ? 'page' : undefined"
+             :disabled="store.savePending"
+             :title="`${item.plugin.name} (${item.plugin.id})`"
+             @click="select(`plugins:${item.plugin.id}`)"
+@@ -51,14 +59,27 @@
+             <el-tag v-if="!item.plugin.enabled" type="info" size="small" class="status">已停用</el-tag>
+           </button>
+         </div>
++        <template v-if="isChatRoot(item.plugin) && isExpanded(item.plugin.id)">
++          <button
++            v-for="configGroup in visibleChatGroups"
++            :key="configGroup.key"
++            type="button"
++            :class="['menu-item', 'config-group-item', { active: store.currentSection === `plugins:${item.plugin.id}` && currentGroup === configGroup.key }]"
++            :aria-current="store.currentSection === `plugins:${item.plugin.id}` && currentGroup === configGroup.key ? 'page' : undefined"
++            :disabled="store.savePending"
++            @click="select(`plugins:${item.plugin.id}`, configGroup.key)"
++          >{{ configGroup.title }}</button>
++        </template>
++        </template>
+       </div>
+       <el-empty v-if="keyword.trim() && !pluginGroups.some(group => group.items.length)" description="没有匹配的插件" :image-size="48" />
+     </el-scrollbar>
++    </div>
+   </nav>
+ </template>
+ 
+ <script setup lang="ts">
+-import { ref, computed, watch } from "vue";
++import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from "vue";
+ import { useRoute, useRouter } from "vue-router";
+ import { ArrowRight } from "@element-plus/icons-vue";
+ import { useSettingsStore, type PluginInfo } from "@/stores/settings";
+@@ -71,18 +92,42 @@
+   matchesPluginSearch,
+   type PluginTreeNode,
+ } from "@/utils/plugin-tree";
++import { withoutInternalChatOwners } from "@/utils/settings-groups";
+ 
+ const store = useSettingsStore();
+ const route = useRoute();
+ const router = useRouter();
+-const nativeSections = [
+-  { section: "basic", label: "基础配置" },
+-  { section: "adapters", label: "平台连接" },
+-  { section: "plugins", label: "插件全局（高级）" },
++const nativeGroups = [
++  { title: "基础配置", items: [{ section: "basic", label: "基础配置" }, { section: "plugins", label: "插件全局" }] },
++  { title: "适配器", items: [{ section: "adapters", label: "适配器" }] },
+ ];
+ const { mode } = usePluginDisplayMode();
+ const keyword = ref("");
+ const collapsed = ref<Set<string>>(new Set());
++const currentGroup = computed(() => store.llmChatGroups.some(group => group.key === route.query.group) ? String(route.query.group) : "");
++const sidebar = ref<HTMLElement>();
++const mobileOpen = ref(false);
++let sidebarSize: ResizeObserver | undefined;
++function revealSelection() {
++  const selected = sidebar.value?.querySelector<HTMLElement>('[aria-current="page"]');
++  if (selected?.getClientRects().length) selected.scrollIntoView({ block: "nearest" });
++}
++onMounted(() => {
++  sidebarSize = new ResizeObserver(revealSelection);
++  if (sidebar.value) sidebarSize.observe(sidebar.value);
++});
++onBeforeUnmount(() => sidebarSize?.disconnect());
++watch(() => route.fullPath, () => { mobileOpen.value = false; });
++watch(() => [store.currentSection, currentGroup.value, store.llmChatGroups.length], async () => {
++  await nextTick();
++  revealSelection();
++}, { flush: "post" });
++function isChatRoot(plugin: PluginInfo) { return plugin.id === store.llmChatPlugin?.id; }
++const visibleChatGroups = computed(() => {
++  const q = keyword.value.trim().toLowerCase();
++  if (!q || store.llmChatPlugin && matchesPluginSearch(store.llmChatPlugin, q)) return store.llmChatGroups;
++  return store.llmChatGroups.filter(group => group.searchText.includes(q));
++});
+ 
+ const TYPE_GROUPS = [
+   { type: "rootless", title: "根基插件" },
+@@ -109,14 +154,14 @@
+ 
+ const pluginTrees = computed(() => {
+   const pinnedId = store.isPluginSection ? store.pluginId : undefined;
+-  const trees = buildPluginTree<PluginInfo>(store.pluginList);
++  const trees = buildPluginTree<PluginInfo>(withoutInternalChatOwners(store.pluginList, store.llmChatPlugin));
+   return keyword.value.trim() ? trees : filterPluginTree(trees, mode.value, pinnedId);
+ });
+ 
+ function filterTree(nodes: PluginTreeNode<PluginInfo>[], q: string, ancestorMatched = false): PluginTreeNode<PluginInfo>[] {
+   const out: PluginTreeNode<PluginInfo>[] = [];
+   for (const node of nodes) {
+-    const matched = ancestorMatched || matchesPluginSearch(node.plugin, q);
++    const matched = ancestorMatched || matchesPluginSearch(node.plugin, q) || isChatRoot(node.plugin) && visibleChatGroups.value.length > 0;
+     const children = filterTree(node.children, q, matched);
+     if (matched || children.length) out.push({ plugin: node.plugin, children });
+   }
+@@ -132,13 +177,13 @@
+   });
+ });
+ 
+-function select(section: string) {
++function select(section: string, group?: string) {
+   if (store.savePending) return;
+-  if (section === store.currentSection) {
+-    if (!store.etag && !store.loading) store.loadSection(section);
+-    return;
+-  }
+-  router.push({ path: "/settings", query: { ...route.query, section } });
++  if (mobileOpen.value) sidebar.value?.querySelector<HTMLButtonElement>('.sidebar-toggle')?.focus();
++  mobileOpen.value = false;
++  if (section === store.currentSection && !store.etag && !store.loading) store.loadSection(section);
++  const { group: _group, ...query } = route.query;
++  router.push({ path: "/settings", query: { ...query, section, ...(group ? { group } : {}) } });
+ }
+ </script>
+ 
+@@ -152,6 +197,10 @@
+   flex-shrink: 0;
+   min-height: 0;
+ }
++.sidebar-sections { display: flex; flex: 1; flex-direction: column; min-height: 0; }
++.sidebar-toggle { display: none; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; border: 1px solid var(--el-border-color); border-radius: 6px; padding: 4px 10px; background: var(--el-bg-color); color: var(--el-text-color-primary); font: inherit; cursor: pointer; }
++.sidebar-toggle:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 2px; }
++.sidebar-toggle[aria-expanded="true"] .el-icon { transform: rotate(90deg); }
+ .menu-scroll {
+   flex: 1;
+   margin-top: 12px;
+@@ -234,11 +283,15 @@
+   margin-left: 8px;
+   flex-shrink: 0;
+ }
++.config-group-item { padding-left: 30px; font-size: 12px; }
+ @media (max-width: 1000px) {
+   .settings-sidebar { width: 210px; padding: 12px; }
+ }
+ @media (max-width: 680px) {
+   .settings-sidebar { width: auto; max-height: 280px; border-right: 0; border-bottom: 1px solid var(--el-border-color); }
+   .menu-scroll { min-height: 100px; }
++  .compact-chat-nav .sidebar-toggle { display: flex; }
++  .compact-chat-nav .sidebar-sections:not(.is-open) { display: none; }
++  .compact-chat-nav .sidebar-sections.is-open { margin-top: 12px; }
+ }
+ </style>
+--- a/frontend/src/extension-runtime/ExtensionPanelHost.vue
++++ b/frontend/src/extension-runtime/ExtensionPanelHost.vue
+@@ -9,45 +9,84 @@
+   </div>
+ </template>
+ <script setup lang="ts">
+-import { ref, onMounted, onUnmounted } from "vue";
++import { ref, watch, onMounted, onUnmounted } from "vue";
+ import api from "@/api/client";
++import { extensionApiUrl, SessionUpdatesBridge, type ExtensionPage } from "./sessionUpdates";
+ 
+-defineProps<{ page: { component_url: string } }>();
++const props = defineProps<{ page: ExtensionPage }>();
+ const frame = ref<HTMLIFrameElement>();
++const flights = new Set<AbortController>();
++let generation = 0;
+ let handler: ((e: MessageEvent) => void) | null = null;
+ 
+ function postToChild(msg: unknown) {
+   frame.value?.contentWindow?.postMessage(msg, "*");
+ }
+ 
++const updates = new SessionUpdatesBridge(window.location.origin, () => props.page, postToChild);
++
++function resetTransport() {
++  generation += 1;
++  updates.close();
++  for (const controller of flights) controller.abort();
++  flights.clear();
++}
++
++watch(() => [props.page.key, props.page.component_url], resetTransport);
++
++function onVisibilityChange() {
++  if (document.hidden) updates.close();
++}
++
+ onMounted(() => {
+   handler = async (e: MessageEvent) => {
+-    if (e.source !== frame.value?.contentWindow) return;
++    if (e.source !== frame.value?.contentWindow || (e.origin !== "null" && e.origin !== window.location.origin)) return;
+     const { id, method, payload } = e.data || {};
+-    if (!id || !method) return;
++    if (typeof id !== "string" || !id || id.length > 128 || typeof method !== "string") return;
++    if (updates.handle(id, method, payload)) return;
++    const requestGeneration = generation;
++    let controller: AbortController | null = null;
+     try {
+       let result: unknown;
+       if (method === "api") {
+-        const r = await api.request(payload);
++        if (!payload || typeof payload !== "object" || flights.size >= 64) throw new Error("扩展读取请求过多或无效");
++        const url = extensionApiUrl(payload.url, props.page, window.location.origin);
++        const requestMethod = String(payload.method || "GET").toUpperCase();
++        if (!["GET", "PUT", "POST", "DELETE", "PATCH"].includes(requestMethod)) throw new Error("请求方法不受支持");
++        controller = new AbortController();
++        flights.add(controller);
++        const r = await api.request({
++          url, method: requestMethod, data: payload.data, headers: payload.headers,
++          responseType: payload.responseType === "blob" ? "blob" : "json",
++          timeout: typeof payload.timeout === "number" && Number.isFinite(payload.timeout)
++            ? Math.max(1, Math.min(320000, payload.timeout)) : 15000,
++          signal: controller.signal,
++        });
+         result = r.data;
+       } else if (method === "user") {
+         result = { user: "admin" };
+-      } else if (method === "ws") {
+-        result = { url: payload.url };
+       } else {
+-        result = { error: "unknown_method" };
++        throw new Error("扩展请求方法不受支持");
+       }
+-      postToChild({ id, result });
++      if (requestGeneration === generation) postToChild({ id, result });
+     } catch (err: unknown) {
+-      postToChild({ id, error: err instanceof Error ? err.message : "error" });
++      if (requestGeneration === generation) postToChild({ id, error: err instanceof Error ? err.message : "请求失败" });
++    } finally {
++      if (controller) flights.delete(controller);
+     }
+   };
+   window.addEventListener("message", handler);
++  window.addEventListener("pagehide", resetTransport);
++  document.addEventListener("visibilitychange", onVisibilityChange);
+ });
+ onUnmounted(() => {
++  resetTransport();
+   if (handler) window.removeEventListener("message", handler);
++  window.removeEventListener("pagehide", resetTransport);
++  document.removeEventListener("visibilitychange", onVisibilityChange);
+ });
+ function onLoad() {
++  resetTransport();
+   postToChild({ type: "webui.ready" });
+ }
+ </script>
+--- /dev/null
++++ b/frontend/src/extension-runtime/sessionUpdates.ts
+@@ -0,0 +1,125 @@
++export interface ExtensionPage {
++  key?: string;
++  component_url: string;
++}
++
++type Reply = { id: string; ok: boolean; data?: unknown; error?: string };
++type SocketFactory = (url: string) => WebSocket;
++
++const sessionsBase = "/api/llm-chat/sessions";
++
++function localUrl(value: unknown, origin: string): URL {
++  if (typeof value !== "string" || !value || value.length > 2048) throw new Error("请求地址无效");
++  const url = new URL(value, origin);
++  if (url.protocol === "ws:") url.protocol = "http:";
++  if (url.protocol === "wss:") url.protocol = "https:";
++  if (url.origin !== origin || url.username || url.password || url.hash) throw new Error("仅允许同源请求");
++  return url;
++}
++
++function sessionsPage(page: ExtensionPage, origin: string): boolean {
++  if (page.key !== "llm-chat-sessions") return false;
++  try {
++    const url = localUrl(page.component_url, origin);
++    return url.pathname === `${sessionsBase}/page` && !url.search;
++  } catch {
++    return false;
++  }
++}
++
++export function extensionApiUrl(value: unknown, page: ExtensionPage, origin: string): string {
++  const url = localUrl(value, origin);
++  const prefix = sessionsPage(page, origin) ? `${sessionsBase}/` : "/api/";
++  const path = decodeURIComponent(url.pathname);
++  if (!path.startsWith(prefix) || path.includes("\\") || /%2f|%5c/i.test(url.pathname)
++      || path.split("/").some((part) => part === "." || part === "..")) throw new Error("扩展请求地址不受支持");
++  return url.pathname + url.search;
++}
++
++export class SessionUpdatesBridge {
++  private active: { id: string; socket: WebSocket } | null = null;
++
++  private origin: string;
++  private page: () => ExtensionPage;
++  private post: (reply: Reply) => void;
++  private createSocket: SocketFactory;
++  constructor(
++    origin: string, page: () => ExtensionPage, post: (reply: Reply) => void,
++    createSocket: SocketFactory = (url) => new WebSocket(url),
++  ) {
++    this.origin = origin;
++    this.page = page;
++    this.post = post;
++    this.createSocket = createSocket;
++  }
++  handle(id: string, method: string, payload: unknown): boolean {
++    if (method !== "subscribe" && method !== "unsubscribe") return false;
++    try {
++      if (method === "unsubscribe") {
++        if (!payload || typeof payload !== "object" || !("subscription_id" in payload)
++            || typeof payload.subscription_id !== "string" || payload.subscription_id === id) {
++          throw new Error("取消订阅请求无效");
++        }
++        if (this.active?.id === payload.subscription_id) this.close();
++        this.post({ id, ok: true, data: null });
++        return true;
++      }
++      if (!sessionsPage(this.page(), this.origin)) throw new Error("此扩展不支持会话订阅");
++      if (this.active) throw new Error("当前页面已有会话订阅");
++      if (!payload || typeof payload !== "object" || !("url" in payload)) throw new Error("订阅请求无效");
++      const url = localUrl(payload.url, this.origin);
++      const scopes = url.searchParams.getAll("scope_ref");
++      if (url.pathname !== `${sessionsBase}/updates` || [...url.searchParams.keys()].some((key) => key !== "scope_ref")
++          || scopes.length !== 1 || !scopes[0] || scopes[0].length > 200 || scopes[0] !== scopes[0].trim()
++          || /[\u0000-\u001f]/.test(scopes[0])) throw new Error("订阅地址无效");
++      const scopeRef = scopes[0];
++      url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
++      const socket = this.createSocket(url.href);
++      const active = { id, socket };
++      this.active = active;
++      socket.onopen = () => {
++        if (this.active === active) this.post({ id, ok: true, data: { type: "open" } });
++      };
++      socket.onmessage = (event) => {
++        if (this.active !== active) return;
++        try {
++          if (typeof event.data !== "string" || event.data.length > 1024) throw new Error();
++          const notice = JSON.parse(event.data);
++          if (!notice || (notice.type !== "ready" && notice.type !== "changed") || notice.scope_ref !== scopeRef
++              || typeof notice.epoch !== "string" || !notice.epoch || notice.epoch.length > 80
++              || !Number.isSafeInteger(notice.revision) || notice.revision < 0) throw new Error();
++          this.post({ id, ok: true, data: { type: "message", data: {
++            type: notice.type, scope_ref: scopeRef, epoch: notice.epoch, revision: notice.revision,
++          } } });
++        } catch {
++          this.close(1008);
++          this.post({ id, ok: false, error: "会话订阅响应无效" });
++        }
++      };
++      socket.onclose = (event) => {
++        if (this.active !== active) return;
++        this.close();
++        this.post({ id, ok: true, data: { type: "close", code: event.code } });
++      };
++      socket.onerror = () => {
++        if (this.active !== active) return;
++        this.close();
++        this.post({ id, ok: false, error: "会话订阅连接失败" });
++      };
++    } catch (error) {
++      this.post({ id, ok: false, error: error instanceof Error ? error.message : "会话订阅失败" });
++    }
++    return true;
++  }
++
++  close(code = 1000): void {
++    const active = this.active;
++    this.active = null;
++    if (!active) return;
++    active.socket.onopen = null;
++    active.socket.onmessage = null;
++    active.socket.onclose = null;
++    active.socket.onerror = null;
++    active.socket.close(code);
++  }
++}
+--- a/frontend/src/stores/settings.ts
++++ b/frontend/src/stores/settings.ts
+@@ -1,6 +1,7 @@
+ import { defineStore } from "pinia";
+ import { ref, computed } from "vue";
+ import api from "@/api/client";
++import { llmChatRoot, schemaSettingsGroups } from "@/utils/settings-groups";
+ 
+ export const META_KEYS = ["$prefix", "$files", "$prelude", "$disable", "$priority", "$filter", "$optional"];
+ 
+@@ -96,13 +97,29 @@
+   const isDirty = ref(false);
+   const savePending = ref(false);
+   const error = ref<string>("");
++  const errorPath = ref<string | null>(null);
+   const etag = ref<string>("");
+ 
++  const llmChatSchema = ref<Record<string, unknown> | null>(null);
++  const llmChatPlugin = computed(() => llmChatRoot(pluginList.value));
++  const llmChatGroups = computed(() => schemaSettingsGroups(llmChatSchema.value));
+   let loadRevision = 0;
+ 
+   const isPluginSection = computed(() => currentSection.value.startsWith("plugins:"));
+   const pluginId = computed(() => (isPluginSection.value ? currentSection.value.slice(8) : ""));
+   const currentPlugin = computed(() => pluginList.value.find((p) => p.id === pluginId.value));
++  const isLlmChatSection = computed(() => !!llmChatPlugin.value && pluginId.value === llmChatPlugin.value.id);
++  const editorSchema = computed(() => isLlmChatSection.value && rawSchema.value ? { ...rawSchema.value, properties: patchTitles((rawSchema.value.properties ?? {}) as Record<string, unknown>) } : configSchema.value);
++  const editorData = computed<ConfigData>({
++    get: () => isLlmChatSection.value ? { ...metaData.value, ...configData.value } : configData.value,
++    set: value => {
++      if (isLlmChatSection.value) {
++        const split = splitData(value, true);
++        metaData.value = split.metaData;
++        configData.value = split.configData;
++      } else configData.value = value;
++    },
++  });
+ 
+   async function loadPlugins() {
+     try {
+@@ -130,6 +147,13 @@
+       for (const p of raw) {
+         pluginRawMap.value[p.id] = p;
+       }
++      const chat = llmChatPlugin.value;
++      if (chat) {
++        try {
++          const schema = await api.get(`/api/config/${encodeURIComponent(`plugins:${chat.id}`)}/schema`);
++          llmChatSchema.value = schema.data.schema;
++        } catch { llmChatSchema.value = null; }
++      } else llmChatSchema.value = null;
+     } catch {
+       error.value = "加载插件列表失败";
+     }
+@@ -139,6 +163,7 @@
+     const revision = ++loadRevision;
+     loading.value = true;
+     error.value = "";
++    errorPath.value = null;
+     currentSection.value = section;
+     etag.value = "";
+     rawSchema.value = null;
+@@ -162,6 +187,7 @@
+       const { metaData: md, configData: cd } = splitData(dataR.data.data, split);
+       const { metaData: defaultsMeta, configData: defaultsConfig } = splitData(dataR.data.defaults, split);
+       rawSchema.value = schemaR.data.schema;
++      if (isLlmChatSection.value) llmChatSchema.value = schemaR.data.schema;
+       metaSchema.value = ms;
+       configSchema.value = cs;
+       metaData.value = md;
+@@ -188,6 +214,7 @@
+   async function save(): Promise<{ success: boolean; message: string }> {
+     savePending.value = true;
+     error.value = "";
++    errorPath.value = null;
+     if (!etag.value) {
+       savePending.value = false;
+       error.value = "配置尚未加载完成，请刷新后重试";
+@@ -214,8 +241,9 @@
+       await loadPlugins();
+       return { success: true, message: payload.message || "设置已保存" };
+     } catch (e) {
+-      const err = e as { response?: { status?: number; data?: { message?: string; etag?: string } } };
++      const err = e as { response?: { status?: number; data?: { message?: string; etag?: string; config_path?: string | null } } };
+       const status = err.response?.status;
++      errorPath.value = typeof err.response?.data?.config_path === "string" ? err.response.data.config_path : null;
+       if (status === 409) {
+         // 不要更新 etag：保留旧版本，避免用户再次保存时用旧数据覆盖外部修改
+         error.value = "配置已被外部修改，请刷新后重试";
+@@ -246,6 +274,12 @@
+     pluginList,
+     pluginRawMap,
+     currentSection,
++    rawSchema,
++    llmChatPlugin,
++    llmChatGroups,
++    isLlmChatSection,
++    editorSchema,
++    editorData,
+     metaSchema,
+     configSchema,
+     metaData,
+@@ -256,6 +290,7 @@
+     isDirty,
+     savePending,
+     error,
++    errorPath,
+     etag,
+     isPluginSection,
+     pluginId,
+--- /dev/null
++++ b/frontend/src/utils/settings-groups.ts
+@@ -0,0 +1,65 @@
++import { resolveRef, type Schema } from "../components/schema-form/resolve-ref";
++
++export interface SettingsPlugin {
++  id: string;
++  parent?: string | null;
++  config_key?: string;
++}
++
++export interface SettingsGroup {
++  key: string;
++  title: string;
++  searchText: string;
++}
++
++export function llmChatRoot<T extends SettingsPlugin>(plugins: T[]): T | undefined {
++  return plugins.find(plugin => !plugin.parent && (plugin.config_key === "llm_chat" || plugin.id === "llm_chat" || plugin.id === "plugins.llm_chat"));
++}
++
++/** Presentation only: runtime owners remain registered and addressable. */
++export function withoutInternalChatOwners<T extends SettingsPlugin>(plugins: T[], root: SettingsPlugin | undefined): T[] {
++  if (!root) return plugins;
++  const byId = new Map(plugins.map(plugin => [plugin.id, plugin]));
++  return plugins.filter(plugin => {
++    if (plugin.id === root.id) return true;
++    if (plugin.id.startsWith(`${root.id}.`)) return false;
++    const seen = new Set<string>([plugin.id]);
++    let parent = plugin.parent;
++    while (parent && !seen.has(parent)) {
++      if (parent === root.id) return false;
++      seen.add(parent);
++      parent = byId.get(parent)?.parent;
++    }
++    return true;
++  });
++}
++
++function schemaSearch(schema: Schema, root: Schema, seen = new Set<string>()): string[] {
++  const ref = typeof schema.$ref === "string" ? schema.$ref : undefined;
++  if (ref && seen.has(ref)) return [];
++  const next = new Set(seen);
++  if (ref) next.add(ref);
++  const resolved = resolveRef(schema, root);
++  const words = [resolved.title, resolved.description].filter((value): value is string => typeof value === "string");
++  for (const [key, value] of Object.entries((resolved.properties ?? {}) as Record<string, Schema>)) {
++    words.push(key, ...schemaSearch(value, root, next));
++  }
++  if (resolved.items && typeof resolved.items === "object") words.push(...schemaSearch(resolved.items as Schema, root, next));
++  if (resolved.additionalProperties && typeof resolved.additionalProperties === "object") words.push(...schemaSearch(resolved.additionalProperties as Schema, root, next));
++  for (const union of [resolved.anyOf, resolved.oneOf]) {
++    if (Array.isArray(union)) for (const option of union) words.push(...schemaSearch(option as Schema, root, next));
++  }
++  return words;
++}
++
++export function schemaSettingsGroups(schema: Schema | null | undefined): SettingsGroup[] {
++  if (!schema) return [];
++  const root = resolveRef(schema, schema);
++  return Object.entries((root.properties ?? {}) as Record<string, Schema>)
++    .filter(([key]) => !key.startsWith("$") && !key.startsWith("."))
++    .map(([key, field]) => ({
++      key,
++      title: String(resolveRef(field, schema).title || key),
++      searchText: [key, ...schemaSearch(field, schema)].join(" ").toLowerCase(),
++    }));
++}
+--- /dev/null
++++ b/frontend/src/utils/settings-path.ts
+@@ -0,0 +1,9 @@
++/** Normalize only the authoritative server path, never parse error messages. */
++export function chatSettingsPath(path: string | null | undefined): string | null {
++  if (!path) return null;
++  for (const prefix of ["config.plugins.llm_chat", "entari.plugins.llm_chat", "plugins.llm_chat", "llm_chat"]) {
++    if (path === prefix) return "";
++    if (path.startsWith(`${prefix}.`)) return path.slice(prefix.length + 1);
++  }
++  return null;
++}
+--- a/frontend/src/views/Chat.vue
++++ b/frontend/src/views/Chat.vue
+@@ -1,7 +1,7 @@
+ <template>
+   <div class="chat-page">
+     <div class="chat-header">
+-      <h3>模型／消息链路测试</h3>
++      <h3>{{ t('menu.chat') }}</h3>
+       <el-tag
+         :type="chat.connected ? 'success' : 'danger'"
+         size="small"
+--- a/frontend/src/views/Settings.vue
++++ b/frontend/src/views/Settings.vue
+@@ -1,16 +1,5 @@
+ <template>
+-  <div class="settings-page">
+-    <nav class="settings-shortcuts" aria-label="常用设置">
+-      <el-button
+-        v-for="item in shortcuts"
+-        :key="item.label"
+-        :type="store.currentSection === item.section ? 'primary' : 'default'"
+-        :disabled="!item.section || store.savePending"
+-        :title="item.section ? item.label : '请先在维护的插件管理中启用对应插件'"
+-        @click="selectSection(item.section)"
+-      >{{ item.label }}</el-button>
+-      <span v-if="store.isDirty" class="dirty-indicator" role="status">有未保存修改</span>
+-    </nav>
++  <div :class="['settings-page', { 'chat-settings': store.isLlmChatSection }]">
+     <div class="settings-body">
+     <SettingsSidebar />
+     <div class="settings-main">
+@@ -41,8 +30,15 @@
+           type="error"
+           :closable="false"
+           class="mb-4"
+-        />
+-
++        >
++          <template #default>
++            <p v-if="store.etag" class="save-error-note">草稿仍保留。请按字段路径修正表单或完整 JSON 后重试；版本冲突时请先复制草稿，再重新读取配置。</p>
++            <p v-else class="save-error-note">配置尚未完整载入，请重新打开此配置项后重试。</p>
++            <el-button v-if="serverIssue" text type="danger" @click="revealIssue(serverIssue)">定位字段：{{ store.errorPath }}</el-button>
++          </template>
++        </el-alert>
++
++        <div class="save-toolbar">
+         <ConfigApplyStatus
+           v-if="managedApply"
+           ref="applyStatus"
+@@ -50,6 +46,7 @@
+         />
+ 
+         <div class="actions">
++          <span v-if="store.isDirty" class="dirty-indicator" role="status">有未保存修改</span>
+           <el-button
+             type="primary"
+             :loading="store.savePending"
+@@ -63,40 +60,49 @@
+             保存
+           </el-button>
+         </div>
++        </div>
+ 
+         <div :inert="store.savePending">
+         <MetaSettings
+-          v-if="store.metaSchema"
++          v-if="store.metaSchema && !store.isLlmChatSection"
+           v-model="store.metaData"
+           :schema="store.metaSchema"
+           :default-value="store.metaDefaults"
+           @update:model-value="store.markDirty"
++          @validity-change="metaValid = $event; if (!$event) store.markDirty()"
+         />
+ 
+         <el-card v-if="store.configSchema">
+           <template #header>
+             <button
++              v-if="!store.isLlmChatSection"
+               type="button"
+               class="card-header collapsible"
+               :aria-expanded="configOpen"
+               @click="configOpen = !configOpen"
+             >
+-              <span>配置</span>
++              <span>{{ activeGroup?.title || '配置' }}</span>
+               <el-icon :class="{ 'is-reverse': configOpen }">
+                 <ArrowUpBold />
+               </el-icon>
+             </button>
++            <h3 v-if="store.isLlmChatSection" class="group-heading">{{ activeGroup?.title || '聊天配置' }}</h3>
+           </template>
+           <div v-show="configOpen">
+             <DualConfigEditor
++              ref="configEditor"
+               :key="store.currentSection"
+-              v-model="store.configData"
+-              :schema="store.configSchema"
++              v-model="store.editorData"
++              :schema="store.editorSchema || store.configSchema"
++              :root-schema="store.rawSchema || undefined"
++              :field-keys="formFieldKeys"
++              :compact="store.isLlmChatSection"
+               :default-value="store.configDefaults"
+               lang="json"
+               @update:model-value="store.markDirty"
+               @validity-change="onEditorValidityChange"
+               @dirty-change="onEditorDirtyChange"
++              @issue-selected="revealIssue"
+             />
+           </div>
+         </el-card>
+@@ -124,7 +130,7 @@
+ </template>
+ 
+ <script setup lang="ts">
+-import { computed, ref, onMounted, onBeforeUnmount, watch } from "vue";
++import { computed, ref, onMounted, onBeforeUnmount, watch, nextTick } from "vue";
+ import { useRoute, useRouter } from "vue-router";
+ import { ElMessage } from "element-plus";
+ import { useSettingsStore, settingsSection } from "@/stores/settings";
+@@ -136,6 +142,8 @@
+ import PluginDetailModal from "@/components/plugins/PluginDetailModal.vue";
+ import AppIcon from "@/components/AppIcon.vue";
+ import { ArrowUpBold } from "@element-plus/icons-vue";
++import type { FormIssue } from "@/components/schema-form/form-state";
++import { chatSettingsPath } from "@/utils/settings-path";
+ 
+ defineOptions({ name: "Settings" });
+ 
+@@ -157,13 +165,16 @@
+ const detailPlugin = ref<PluginDetail | null>(null);
+ const detailVisible = computed({ get: () => !!detailPlugin.value, set: (v) => { if (!v) detailPlugin.value = null; } });
+ const configOpen = ref(true);
+-const editorValid = ref(true);
++const configEditor = ref<{ showForm: () => Promise<boolean> } | null>(null);
++const configValid = ref(true);
++const metaValid = ref(true);
++const editorValid = computed(() => configValid.value && metaValid.value);
+ const applyStatus = ref<{ refresh: () => Promise<void> } | null>(null);
+ const managedApply = computed(() => store.pluginList.some((plugin) =>
+   (plugin.config_key || plugin.id).split(".").at(-1) === "webui_config_apply"));
+ 
+ function onEditorValidityChange(valid: boolean) {
+-  editorValid.value = valid;
++  configValid.value = valid;
+   if (!valid) store.markDirty();
+ }
+ 
+@@ -172,31 +183,35 @@
+ }
+ 
+ const pluginsReady = store.loadPlugins();
+-const shortcuts = computed(() => {
+-  const pluginSection = (key: string) => {
+-    const plug = store.pluginList.find((item) => item.config_key === key && !item.parent);
+-    return plug ? `plugins:${plug.id}` : undefined;
+-  };
+-  return [
+-    { label: "基础", section: "basic" },
+-    { label: "平台连接", section: "adapters" },
+-    { label: "模型服务", section: pluginSection("llm") },
+-    { label: "角色与聊天", section: pluginSection("llm_chat") },
+-  ];
++const activeGroup = computed(() => store.isLlmChatSection ? store.llmChatGroups.find(group => group.key === route.query.group) : undefined);
++const formFieldKeys = computed(() => store.isLlmChatSection ? activeGroup.value ? [activeGroup.value.key] : Object.keys(store.rawSchema?.properties ?? {}).filter(key => !key.startsWith('.')) : undefined);
++const serverIssue = computed<FormIssue | null>(() => {
++  if (!store.isLlmChatSection) return null;
++  const path = chatSettingsPath(store.errorPath);
++  return path === null ? null : { path: path || "root", message: store.error };
+ });
+-
+-function selectSection(section?: string) {
+-  if (!section || store.savePending) return;
+-  router.push({ path: "/settings", query: { ...route.query, section } });
++watch(serverIssue, issue => { if (issue) void revealIssue(issue); });
++async function revealIssue(issue: FormIssue) {
++  if (!store.isLlmChatSection) return;
++  configOpen.value = true;
++  if (configEditor.value && !await configEditor.value.showForm()) return;
++  const group = store.llmChatGroups.find(item => issue.path === item.key || issue.path.startsWith(`${item.key}.`) || issue.path.startsWith(`${item.key}[`));
++  const { group: _group, ...query } = route.query;
++  await router.replace({ path: "/settings", query: group ? { ...query, group: group.key } : query });
++  await nextTick();
++  const candidates = Array.from(document.querySelectorAll<HTMLElement>("[data-field-path]"));
++  const field = candidates.find(node => node.dataset.fieldPath === issue.path) ?? candidates.filter(node => node.dataset.fieldPath && (issue.path.startsWith(`${node.dataset.fieldPath}.`) || issue.path.startsWith(`${node.dataset.fieldPath}[`))).sort((a, b) => (b.dataset.fieldPath?.length ?? 0) - (a.dataset.fieldPath?.length ?? 0))[0];
++  (field ?? document.querySelector<HTMLElement>(".dual-editor"))?.scrollIntoView({ block: "center", behavior: "smooth" });
++  field?.querySelector<HTMLElement>(".field-control input, .field-control textarea, .field-control select, .field-control button")?.focus();
+ }
+ 
+ const sectionTitle = computed(() => {
+-  const map: Record<string, string> = { basic: "基础配置", adapters: "平台连接", plugins: "插件全局（高级）" };
++  const map: Record<string, string> = { basic: "基础配置", adapters: "适配器", plugins: "插件全局" };
+   return map[store.currentSection] || store.currentSection;
+ });
+ 
+ async function save() {
+-  if (!editorValid.value) { ElMessage.error("JSON 格式无效，请修正后保存。"); return; }
++  if (!editorValid.value) { ElMessage.error("请先修正表单或 JSON 中标出的错误；草稿仍保留。"); return; }
+   const result = await store.save();
+   if (result.success) ElMessage.success(result.message);
+   else ElMessage.error(result.message);
+@@ -227,7 +242,8 @@
+   onCleanup(() => { active = false; });
+   await pluginsReady;
+   if (active) {
+-    editorValid.value = true;
++    configValid.value = true;
++    metaValid.value = true;
+     await store.loadSection(section);
+   }
+ }, { immediate: true });
+@@ -252,10 +268,11 @@
+   min-height: 0;
+   height: 100%;
+ }
+-.settings-shortcuts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--el-border-color); }
+-.settings-shortcuts .el-button + .el-button { margin-left: 0; }
+ .settings-body { display: flex; flex: 1; min-height: 0; }
+-.dirty-indicator { font-size: 13px; color: var(--el-color-warning-dark-2); }
++.dirty-indicator { font-size: 13px; color: var(--el-color-warning-dark-2); margin-right: auto; }
++.group-note, .save-error-note { font-size: 12px; line-height: 1.6; margin: 0 0 12px; color: var(--el-text-color-secondary); }
++.save-error-note { margin: 8px 0 0; }
++.settings-main :deep(.el-alert__title) { white-space: pre-wrap; overflow-wrap: anywhere; }
+ .settings-main {
+   flex: 1;
+   min-width: 0;
+@@ -295,9 +312,16 @@
+ .el-icon.is-reverse {
+   transform: rotate(180deg);
+ }
++.chat-settings .save-toolbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
++.chat-settings .save-toolbar .apply-status, .chat-settings .save-toolbar .actions { margin-bottom: 0; }
++.chat-settings .save-toolbar .actions { margin-left: auto; flex-shrink: 0; }
++.group-heading { margin: 0; font-size: 16px; }
++.chat-settings :deep(.plugin-header) { border: 0; padding: 0; margin-bottom: 12px; gap: 12px; flex-direction: row; align-items: center; flex-wrap: wrap; }
++.chat-settings :deep(.plugin-header .meta) { display: none; }
++.chat-settings :deep(.plugin-header .info h3) { margin: 0; font-size: 16px; }
++.chat-settings :deep(.apply-status details:not([open])) { width: auto; }
+ @media (max-width: 680px) {
+   .settings-body { flex-direction: column; }
+-  .settings-shortcuts { padding: 12px; }
+   .settings-main { padding: 12px; }
+ }
+ </style>
+--- /dev/null
++++ b/frontend/tests/dictionary-keys.test.ts
+@@ -0,0 +1,31 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { dictionaryKeyError } from "../src/components/schema-form/dictionary-keys.ts";
++
++test("rejects duplicate additions without treating falsy values as absent", () => {
++  for (const value of [false, 0, "", null, undefined]) {
++    const draft = { existing: value };
++    assert.match(dictionaryKeyError(draft, "existing"), /已存在/);
++    assert.deepEqual(draft, { existing: value });
++  }
++});
++
++test("rejects a rename onto an existing or schema-reserved key", () => {
++  assert.match(dictionaryKeyError({ first: 1, second: 2 }, "second", "first"), /已存在/);
++  assert.match(dictionaryKeyError({ first: 1 }, "reserved", "first", ["reserved"]), /已存在/);
++});
++
++test("accepts retaining a name and renaming to a fresh name", () => {
++  assert.equal(dictionaryKeyError({ first: 1 }, "first", "first"), "");
++  assert.equal(dictionaryKeyError({ first: 1 }, "fresh", "first"), "");
++});
++
++test("rejects empty and whitespace-only names", () => {
++  assert.match(dictionaryKeyError({}, ""), /不能为空/);
++  assert.match(dictionaryKeyError({}, "  \t"), /不能为空/);
++});
++
++test("distinguishes own dictionary keys from inherited object members", () => {
++  assert.equal(dictionaryKeyError({}, "toString"), "");
++  assert.match(dictionaryKeyError(JSON.parse('{"__proto__":1}'), "__proto__"), /已存在/);
++});
+--- /dev/null
++++ b/frontend/tests/session-updates.test.ts
+@@ -0,0 +1,124 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { extensionApiUrl, SessionUpdatesBridge, type ExtensionPage } from "../src/extension-runtime/sessionUpdates.ts";
++
++class Socket {
++  onopen: ((event: unknown) => void) | null = null;
++  onmessage: ((event: { data: unknown }) => void) | null = null;
++  onclose: ((event: { code: number }) => void) | null = null;
++  onerror: (() => void) | null = null;
++  closes: number[] = [];
++  url: string;
++
++  constructor(url: string) { this.url = url; }
++  close(code = 1000) { this.closes.push(code); }
++}
++
++function harness(initial: ExtensionPage = { key: "llm-chat-sessions", component_url: "/api/llm-chat/sessions/page" }) {
++  let page = initial;
++  const replies: Array<{ id: string; ok: boolean; data?: unknown; error?: string }> = [];
++  const sockets: Socket[] = [];
++  const bridge = new SessionUpdatesBridge("https://console.test", () => page, (reply) => replies.push(reply), (url) => {
++    const socket = new Socket(url);
++    sockets.push(socket);
++    return socket as unknown as WebSocket;
++  });
++  return { bridge, replies, sockets, replace(next: ExtensionPage) { bridge.close(); page = next; } };
++}
++
++const endpoint = "/api/llm-chat/sessions/updates?scope_ref=scope_one";
++
++test("subscription exposes only exact ready/changed invalidations and the parent protocol", () => {
++  const { bridge, replies, sockets } = harness();
++  assert.equal(bridge.handle("subscription-one", "subscribe", { url: endpoint }), true);
++  assert.equal(sockets[0].url, `wss://console.test${endpoint}`);
++  sockets[0].onopen?.({});
++  sockets[0].onmessage?.({ data: JSON.stringify({
++    type: "ready", scope_ref: "scope_one", epoch: "epoch-one", revision: 12,
++    private_payload: "must-not-cross-the-bridge",
++  }) });
++  sockets[0].onmessage?.({ data: JSON.stringify({ type: "changed", scope_ref: "scope_one", epoch: "epoch-one", revision: 13 }) });
++  assert.deepEqual(replies, [
++    { id: "subscription-one", ok: true, data: { type: "open" } },
++    { id: "subscription-one", ok: true, data: { type: "message", data: { type: "ready", scope_ref: "scope_one", epoch: "epoch-one", revision: 12 } } },
++    { id: "subscription-one", ok: true, data: { type: "message", data: { type: "changed", scope_ref: "scope_one", epoch: "epoch-one", revision: 13 } } },
++  ]);
++  sockets[0].onclose?.({ code: 1001 });
++  assert.deepEqual(replies.at(-1), { id: "subscription-one", ok: true, data: { type: "close", code: 1001 } });
++  assert.equal(sockets[0].onmessage, null);
++});
++
++test("arbitrary endpoints, credentials, duplicate scopes and foreign extension identity are rejected", () => {
++  for (const url of [
++    "wss://other.test/api/llm-chat/sessions/updates?scope_ref=scope_one",
++    "/ws/logs?scope_ref=scope_one", "/api/llm-chat/sessions/updates",
++    `${endpoint}&token=private`, `${endpoint}&scope_ref=scope_two`, `${endpoint}#fragment`,
++    "wss://user:password@console.test/api/llm-chat/sessions/updates?scope_ref=scope_one",
++    "/api/llm-chat/sessions/updates?scope_ref=%00", "/api/llm-chat/sessions/updates?scope_ref=%20scope_one",
++  ]) {
++    const { bridge, replies, sockets } = harness();
++    bridge.handle("subscription", "subscribe", { url });
++    assert.equal(sockets.length, 0, url);
++    assert.equal(replies[0].ok, false);
++  }
++  for (const page of [
++    { key: "another-extension", component_url: "/api/llm-chat/sessions/page" },
++    { key: "llm-chat-sessions", component_url: "https://other.test/api/llm-chat/sessions/page" },
++    { key: "llm-chat-sessions", component_url: "/api/other/page" },
++  ]) {
++    const { bridge, replies, sockets } = harness(page);
++    bridge.handle("subscription", "subscribe", { url: endpoint });
++    assert.equal(sockets.length, 0);
++    assert.equal(replies[0].ok, false);
++  }
++});
++
++test("one subscription per frame, unsubscribe and replacement release every socket listener", () => {
++  const { bridge, replies, sockets, replace } = harness();
++  bridge.handle("one", "subscribe", { url: endpoint });
++  const lateMessage = sockets[0].onmessage;
++  bridge.handle("two", "subscribe", { url: endpoint });
++  assert.equal(sockets.length, 1);
++  assert.equal(replies.at(-1)?.ok, false);
++  bridge.handle("unsubscribe-one", "unsubscribe", { subscription_id: "one" });
++  assert.deepEqual(replies.at(-1), { id: "unsubscribe-one", ok: true, data: null });
++  assert.deepEqual(sockets[0].closes, [1000]);
++  assert.equal(sockets[0].onopen, null);
++  assert.equal(sockets[0].onmessage, null);
++  assert.equal(sockets[0].onclose, null);
++  assert.equal(sockets[0].onerror, null);
++  const before = replies.length;
++  lateMessage?.({ data: JSON.stringify({ type: "changed", scope_ref: "scope_one", epoch: "epoch", revision: 42 }) });
++  assert.equal(replies.length, before);
++  bridge.handle("two", "subscribe", { url: endpoint });
++  replace({ key: "different-page", component_url: "/api/different/page" });
++  assert.deepEqual(sockets[1].closes, [1000]);
++  bridge.close();
++  assert.deepEqual(sockets[1].closes, [1000]);
++});
++
++test("malformed or cross-scope notices and transport errors never leak raw content", () => {
++  for (const data of ["private malformed payload", JSON.stringify({
++    type: "changed", scope_ref: "scope_two", epoch: "epoch", revision: 1,
++  }), JSON.stringify({ type: "model-token", private_payload: "private" }), "x".repeat(1025)]) {
++    const { bridge, replies, sockets } = harness();
++    bridge.handle("one", "subscribe", { url: endpoint });
++    sockets[0].onmessage?.({ data });
++    assert.deepEqual(replies, [{ id: "one", ok: false, error: "会话订阅响应无效" }]);
++    assert.deepEqual(sockets[0].closes, [1008]);
++    assert.equal(sockets[0].onmessage, null);
++  }
++  const { bridge, replies, sockets } = harness();
++  bridge.handle("one", "subscribe", { url: endpoint });
++  sockets[0].onerror?.();
++  assert.deepEqual(replies, [{ id: "one", ok: false, error: "会话订阅连接失败" }]);
++  assert.deepEqual(sockets[0].closes, [1000]);
++});
++
++test("legacy API requests stay same-origin and within the sessions extension namespace", () => {
++  const page = { key: "llm-chat-sessions", component_url: "/api/llm-chat/sessions/page" };
++  assert.equal(extensionApiUrl("/api/llm-chat/sessions/scopes?search=test", page, "https://console.test"),
++    "/api/llm-chat/sessions/scopes?search=test");
++  for (const url of ["https://other.test/api/llm-chat/sessions/scopes", "/api/config", "//other.test/api/config"])
++    assert.throws(() => extensionApiUrl(url, page, "https://console.test"));
++});
+--- /dev/null
++++ b/frontend/tests/settings-path.test.ts
+@@ -0,0 +1,22 @@
++import assert from "node:assert/strict";
++import test from "node:test";
++import { chatSettingsPath } from "../src/utils/settings-path.ts";
++
++test("normalizes supported authoritative llm_chat path prefixes", () => {
++  for (const prefix of ["config.plugins.llm_chat", "entari.plugins.llm_chat", "plugins.llm_chat", "llm_chat"]) {
++    assert.equal(chatSettingsPath(`${prefix}.memory.extraction.batch_size`), "memory.extraction.batch_size");
++    assert.equal(chatSettingsPath(prefix), "");
++  }
++});
++
++test("retains safe dynamic-key redactions for nearest-field navigation", () => {
++  assert.equal(chatSettingsPath("entari.plugins.llm_chat.persona.definitions.<key>.prompt"), "persona.definitions.<key>.prompt");
++});
++
++test("does not derive paths from unrelated errors or lookalike plugin names", () => {
++  assert.equal(chatSettingsPath(null), null);
++  assert.equal(chatSettingsPath(undefined), null);
++  assert.equal(chatSettingsPath("plugins.llm_chat_other.persona"), null);
++  assert.equal(chatSettingsPath("invalid model in llm_chat.chat.model"), null);
++  assert.equal(chatSettingsPath("plugins.other.chat.model"), null);
++});
+--- a/src/entari_plugin_webui/api/router.py
++++ b/src/entari_plugin_webui/api/router.py
+@@ -54,6 +54,8 @@
+         )
+     except AppError as e:
+         payload = {"success": False, "code": e.code, "message": e.message}
++        if e.config_path is not None:
++            payload["config_path"] = e.config_path
+         if isinstance(e, (ConfigConflict, ConfigPreconditionRequired)):
+             payload["etag"] = e.etag
+         if isinstance(e, ConfigConflict):
+--- a/src/entari_plugin_webui/core/error.py
++++ b/src/entari_plugin_webui/core/error.py
+@@ -1,6 +1,6 @@
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import Any
+ 
+ 
+@@ -9,6 +9,7 @@
+     message: str | None = None
+     code: str = "error"
+     status: int = 400
++    config_path: str | None = field(default=None, kw_only=True)
+ 
+     def __post_init__(self) -> None:
+         if self.message is None:

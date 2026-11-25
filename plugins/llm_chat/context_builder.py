@@ -28,7 +28,10 @@ from .core.user_turns import (
 from .session_manager import BaselineFingerprint
 from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 
-SYSTEM_SCAFFOLD_VERSION = "agent-context-v17-image-api-controls"
+from .conversation_journal import models as _journal_models  # noqa: F401 -- register temporal source tables
+from .temporal import model_time_evidence, turn_time_evidence
+
+SYSTEM_SCAFFOLD_VERSION = "agent-context-v19-source-time-evidence"
 AGENT_POLICY_VERSION = "agent-events-v3-context-grants"
 _ARCHIVED_CONTEXT_TERMS = (
     "上次",
@@ -233,6 +236,7 @@ def _turn_messages(
     validators: Mapping[str, Draft202012Validator],
     references: list[ContextReadReference] | None = None,
     companion_visible: bool = False,
+    time_evidence: Sequence[Mapping[str, object]] = (),
 ) -> list[ChatMessage]:
     visible_types = {"user_input", "assistant_tool_call", "tool_result", "assistant_output"}
     events = [
@@ -275,13 +279,23 @@ def _turn_messages(
     while event_index < len(events):
         event = events[event_index]
         if event.event_type == "user_input":
+            payload = load_event_payload(event)
             content = project_event_user_content(
-                load_event_payload(event),
+                payload,
                 speaker_id=speaker_id,
                 fallback_speaker=turn.user_name,
                 companion_history=companion_visible,
             )
             if content:
+                sources = [model_time_evidence(item) for item in time_evidence
+                           if item.get("event_ref") == event.event_ref]
+                nested = json.loads(content)
+                nested["time_evidence"] = sources or [model_time_evidence({"timestamp_source": "unknown"})]
+                nested["source_time"] = {
+                    key: (sources[0].get(key) if sources else None)
+                    for key in ("event_at", "observed_at", "applied_at", "timestamp_source")
+                }
+                content = json.dumps(nested, ensure_ascii=False, separators=(",", ":"))
                 messages.append({"role": "user", "content": content})
             event_index += 1
             continue
@@ -497,6 +511,8 @@ async def select_session_context(
         name: Draft202012Validator({**parameters, "additionalProperties": False})
         for name, parameters in tool_parameters.items()
     }
+    async with get_session() as db:
+        time_index = await turn_time_evidence(db, [turn.id for turn, _events in turn_rows])
     turn_references: dict[int, list[ContextReadReference]] = {}
     rendered = [
         (
@@ -506,9 +522,10 @@ async def select_session_context(
                 events,
                 speaker_id=derive_speaker_id(scope_ref, turn.user_id),
                 validators=validators,
-                inline_chars=max(256, inline_event_chars),
+                inline_chars=inline_event_chars,
                 references=turn_references.setdefault(turn.id, []),
                 companion_visible=companion_visible,
+                time_evidence=time_index.get(turn.id, []),
             ),
         )
         for turn, events in turn_rows
@@ -516,7 +533,7 @@ async def select_session_context(
     rendered = [(turn, messages) for turn, messages in rendered if messages]
     all_history = [message for _turn, messages in rendered for message in messages]
     full_tokens = estimate_tokens(model_name, [{"role": "system", "content": system}, *all_history, current_message])
-    available = max(1024, max_input_tokens - max(0, output_reserve_tokens))
+    available = max_input_tokens - output_reserve_tokens
     selected: list[tuple[AgentTurn, list[ChatMessage]]] = []
     excluded: list[AgentTurn] = []
     for turn, messages in reversed(rendered):
@@ -530,9 +547,8 @@ async def select_session_context(
     selected.reverse()
     history = [message for _turn, messages in selected for message in messages]
     estimated = estimate_tokens(model_name, [{"role": "system", "content": system}, *history, current_message])
-    threshold = max(0.1, min(0.95, float(rollover_ratio)))
     rollover_required = bool(excluded) and (
-        full_tokens >= int(available * threshold) or len(selected) < max(0, minimum_recent_turns)
+        full_tokens >= int(available * rollover_ratio) or len(selected) < minimum_recent_turns
     )
     return ContextSelection(
         messages=[*history, current_message],

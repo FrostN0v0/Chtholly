@@ -16,6 +16,7 @@ from utils.request_text import request_clauses
 from .config import LLMChatConfig
 from .identity import resolve_chat_identity, resolve_mentioned_participants
 from .steering import SteerInput, SteeringState
+from .temporal import input_time_context
 from .core.types import ChatMessage
 from .web.policy import update_llm_chat_web_reference_access
 from .chat_context import (
@@ -100,7 +101,7 @@ def bind_steer_inputs(
     if not state.owns(root_session) or state.inputs[0].session.event is not root_session.event:
         raise RuntimeError("Participant input processor requires the original root event")
     captured = deepcopy(config)
-    state.request_input_budget = max(1024, int(captured.max_input_tokens) - max(0, int(captured.output_reserve_tokens)))
+    state.request_input_budget = max(1024, int(captured.context.max_input_tokens) - max(0, int(captured.context.output_reserve_tokens)))
     recorder = prepared.agent_events
     original_access = prepared.agent_access
     participants = current_companion_participants()
@@ -111,7 +112,7 @@ def bind_steer_inputs(
     received: set[int] = set()
     terminal: set[int] = set()
     state.request_model_name = model_name
-    state.media_request_timeout = captured.media_request_timeout
+    state.media_request_timeout = captured.chat.media_request_timeout
     own_clauses = request_clauses(original_access.raw_user_text)
     own_authorized_inputs = [original_access.authorized_work or original_access.raw_user_text]
 
@@ -278,6 +279,8 @@ def bind_steer_inputs(
                         identity.display_name, model_text, forwarded, mentioned, views, reply_to=reply_to
                     )
                 message: ChatMessage = {"role": "user", "content": current_content}
+                source_time = input_time_context(session, observed_at=item.received_at)
+                message = update_user_payload(message, lambda payload: {**payload, "source_time": source_time})
                 if participants is not None:
                     message = participants.attribute_message(session, message)
                 else:
@@ -302,7 +305,9 @@ def bind_steer_inputs(
                 inputs.input_views(session=session),
                 reply_to=reply_with_image_views(reply_to, inputs.input_views(session=session)),
                 durable=True,
+                source_time=source_time,
             )
+            recorded_inputs = len(recorder.events)
             if participants is not None:
                 participants.record_input(
                     recorder,
@@ -331,8 +336,12 @@ def bind_steer_inputs(
                     model_visible=True,
                     created_at=applied_at,
                 )
+            if len(recorder.events) > recorded_inputs:
+                draft = recorder.events[-1]
+                recorder.events[-1] = replace(draft, payload={**draft.payload, "source_time": source_time})
             inputs.commit_input_audit(session=session)
-            await stamp_user_input_sources(recorder, session)
+            if len(recorder.events) > recorded_inputs:
+                await stamp_user_input_sources(recorder, session)
             if not await recorder.flush():
                 raise SteerInputRejected("input_audit_persistence_failed")
             applied_messages[item.sequence] = message

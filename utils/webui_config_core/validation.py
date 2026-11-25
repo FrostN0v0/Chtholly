@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
-from dataclasses import fields
 from collections.abc import Mapping
 
-from utils.companion_core import CompanionLimits, CompanionPolicyError, normalize_limits
+from pydantic import ValidationError
 
-from .templates import TEMPLATE, environment_reference, expand_environment_template, restore_environment_templates
+from utils.llm_chat_config_migration import legacy_config_diagnostic
+
+from .templates import TEMPLATE, environment_reference, expand_environment_template, restore_environment_templates, interpolate_config_values
 
 _SENSITIVE_FIELDS = frozenset(
     {
@@ -115,34 +116,32 @@ def _validate_models(plugin: Mapping[str, object], path: str, env: Mapping[str, 
             raise ConfigValidationError("Model extra must be an object", path=f"{location}.extra")
 
 
-def _validate_companion_limits(plugin: Mapping[str, object], path: str) -> None:
-    for field in fields(CompanionLimits):
-        key = f"companion_{field.name}"
-        if key not in plugin:
-            continue
-        value = plugin[key]
-        # Round-trip YAML scalar wrappers must retain numeric, not boolean, semantics.
-        if isinstance(value, int) and not isinstance(value, bool):
-            value = int(value)
-        elif isinstance(value, float):
-            value = float(value)
-        try:
-            normalize_limits({field.name: value})
-        except CompanionPolicyError as exc:
-            raise ConfigValidationError(str(exc), path=f"{path}.{key}") from None
+def validate_llm_chat_config(
+    plugin: Mapping[str, object], path: str = "llm_chat", *, env: Mapping[str, str] | None = None,
+) -> None:
+    """Validate the same native Pydantic model without starting the bot.
 
-    from utils.companion_core.speech import (
-        DEFAULT_DECISION_TIMEOUT,
-        DEFAULT_SPEAKING_THRESHOLD,
-        validate_speech_settings,
-    )
+    Native plugin metadata belongs to Entari, not the business model. Never
+    include rejected values (notably credentials) in an API/startup diagnostic.
+    """
+    from plugins.llm_chat.config import LLMChatConfig
 
-    threshold = plugin.get("companion_speaking_threshold", DEFAULT_SPEAKING_THRESHOLD)
-    timeout = plugin.get("companion_decision_timeout", DEFAULT_DECISION_TIMEOUT)
+    diagnostic = legacy_config_diagnostic(plugin)
+    if diagnostic:
+        raise ConfigValidationError(diagnostic, code="legacy_llm_chat_config", path=path)
+    values = {key: value for key, value in plugin.items() if not isinstance(key, str) or not key.startswith("$")}
+    if env is not None:
+        values = interpolate_config_values(values, env)
     try:
-        validate_speech_settings(threshold, timeout)
-    except ValueError as exc:
-        raise ConfigValidationError(str(exc), path=path) from None
+        LLMChatConfig.model_validate(values)
+    except ValidationError as exc:
+        error = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+        location = path
+        for key in error["loc"]:
+            location = _path(location, key)
+        raise ConfigValidationError("Invalid llm_chat configuration", path=location) from None
+
+
 
 
 def _validate_values(value: object, env: Mapping[str, str], path: str, active: set[int]) -> None:
@@ -215,6 +214,7 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
     plugins = body.get("plugins", {})
     if not isinstance(plugins, Mapping):
         raise ConfigValidationError("Plugins must be an object", path="config.plugins")
+    _validate_values(config, env, "config", set())
     for key, plugin in plugins.items():
         location = _path("config.plugins", key)
         if isinstance(key, str) and key.startswith("$"):
@@ -224,8 +224,7 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
         if _is_llm(key):
             _validate_models(plugin, location, env)
         elif isinstance(key, str) and key.lstrip("~?").split(".")[-1] == "llm_chat":
-            _validate_companion_limits(plugin, location)
-    _validate_values(config, env, "config", set())
+            validate_llm_chat_config(plugin, location, env=env)
     return config
 
 

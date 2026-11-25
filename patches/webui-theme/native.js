@@ -1,7 +1,6 @@
 (() => {
   "use strict";
   const root = document.documentElement;
-  const mobile = window.matchMedia("(max-width: 760px)");
   const frames = () => [...document.querySelectorAll(".panel-host iframe")].filter((frame) => {
     try { return new URL(frame.src, location.href).origin === location.origin; } catch { return false; }
   });
@@ -29,7 +28,6 @@
       collapse.setAttribute("aria-label", "\u5207\u6362\u5bfc\u822a\u680f");
       collapse.title = "\u5207\u6362\u5bfc\u822a\u680f";
       collapse.setAttribute("aria-expanded", String(!sidebar.querySelector(".el-menu--collapse")));
-      if (mobile.matches && sidebar.querySelector(".el-menu--collapse")) collapse.click();
     }
     if (controls[1]) {
       controls[1].setAttribute("aria-label", "\u5207\u6362\u6df1\u6d45\u4e3b\u9898");
@@ -84,7 +82,6 @@
   window.addEventListener("message", receive);
   document.addEventListener("load", loaded, true);
   document.addEventListener("click", schedule);
-  mobile.addEventListener("change", schedule);
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start, { once: true });
   else start();
   window.addEventListener("pagehide", (event) => {
@@ -94,6 +91,5 @@
     window.removeEventListener("message", receive);
     document.removeEventListener("load", loaded, true);
     document.removeEventListener("click", schedule);
-    mobile.removeEventListener("change", schedule);
   });
 })();

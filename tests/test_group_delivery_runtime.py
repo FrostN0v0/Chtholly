@@ -7,6 +7,8 @@ from typing import Any, cast
 import asyncio
 from datetime import datetime
 from contextvars import ContextVar
+from io import BytesIO
+import wave
 from unittest.mock import AsyncMock
 
 import pytest
@@ -305,11 +307,20 @@ async def test_empty_receipts_cannot_be_recorded_as_success(transport) -> None:
 
 @pytest.mark.parametrize("kind", ["audio", "forward", "file"])
 async def test_special_media_completes_without_quotes_or_synthetic_text(transport, kind) -> None:
+    raw = b""
     if kind == "audio":
-        payload = MessageChain([Audio.of(raw=b"audio", mime="audio/wav")])
+        with BytesIO() as buffer:
+            with wave.open(buffer, "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(8000)
+                audio.writeframes(b"\x00\x00" * 80)
+            raw = buffer.getvalue()
+        payload = MessageChain([Audio.of(raw=raw, mime="audio/wav")])
         expected_action = "send_group_msg"
     elif kind == "file":
-        payload = MessageChain([File.of(raw=b"archive", mime="application/zip", title="source.zip")])
+        raw = b"archive"
+        payload = MessageChain([File.of(raw=raw, mime="application/zip", title="source.zip")])
         expected_action = "upload_group_file"
     else:
         payload = MessageChain(
@@ -322,7 +333,7 @@ async def test_special_media_completes_without_quotes_or_synthetic_text(transpor
     with group_delivery_scope(session), llm_chat_delivery_scope(state):
         async with prepared_media_scope():
             prepared = prepare_media(
-                session, payload[0], byte_count=7, tool_name="prepare_media", history_marker=marker
+                session, payload[0], byte_count=len(raw), tool_name="prepare_media", history_marker=marker
             )
             assert transport.network.wire == []
             assert state.delivery_attempts == state.confirmed_deliveries == 0

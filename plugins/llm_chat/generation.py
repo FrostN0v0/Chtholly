@@ -9,31 +9,32 @@ import asyncio
 from contextlib import AsyncExitStack, nullcontext
 from collections.abc import Callable, Awaitable
 
-import litellm
 from agno.media import Image as AgnoImage
 from arclet.entari import Session
 from arclet.letoderea import Contexts
 from entari_plugin_llm import GenericResponse, llm  # entari: plugin
 from agno.models.message import Message as AgnoMessage
 from arclet.entari.logger import log
-from entari_plugin_llm.config import ScopedModel, get_model_config
+from entari_plugin_llm.config import ScopedModel
 
 from utils.turn_resolution_core import (
     TurnResolution,
     turn_resolution_scope,
     current_turn_resolution,
 )
-from utils.llm_model_core.snapshot import current_main_model
+from utils.llm_model_core.snapshot import resolve_model_snapshot
+from utils.llm_model_core.completion import strict_generate
+from utils.llm_model_core.provider import provider_clients_scope
+from utils.llm_model_core.messages import normalize_model_messages
 
 from .steering import SteerPending, current_steering
 from .core.media import has_meaningful_text, strip_internal_media_records
 from .core.types import ChatMessage
+from .core.model_messages import project_model_messages
 from .web.policy import WebAccessLimits, llm_chat_web_access_scope
-from .agno_compat import (
-    agno_delivery_tool_scope,
-    agno_tool_call_limit_scope,
-    recommended_tool_call_limit,
-)
+from .tool_policy import delivery_tool_scope, tool_call_limit_scope, recommended_tool_call_limit
+from .product_runtime import create_run_options, product_generation_scope
+from .provider_boundary import configure_product_model
 from .core.errors import is_moderation_empty_choices_error
 from .image_inputs import ImageInputs, image_inputs_scope, current_image_inputs
 from .agent_context import AgentAccessContext, agent_access_scope, current_agent_access
@@ -59,17 +60,13 @@ from .core.media_delivery import (
     strip_media_unavailable_marker,
     requests_contextual_media_delivery,
 )
-from .model_audit_runtime import model_audit_scope, capture_completion
+from .model_audit_runtime import model_audit_scope
 from .channel_message_refs import ChannelMessageReferences, channel_message_scope
 from .core.artifact_access import is_artifact_request
 from .core.prose_linebreaks import prose_layout_error
 from .native_image_delivery import capture_native_images_scope
 from .core.tool_trace_safety import sanitize_json
 
-GenerationResponse = GenericResponse[None] | litellm.ModelResponse
-
-
-_TOOL_LOOP_EXHAUSTED = "LLM completion did not return a response"
 _FINALIZATION_FAILED = "LLM finalization did not return a response"
 _MEDIA_RECOVERY_FAILED = "LLM media recovery did not confirm delivery or report unavailability"
 _MEDIA_RECOVERY_TOOL_CALL_LIMIT = 8
@@ -125,13 +122,6 @@ _LOGGER = log.wrapper("[llm_chat]")
 
 def response_content(response: object) -> str:
     content = getattr(response, "content", None)
-    if isinstance(content, str):
-        return content
-    choices = getattr(response, "choices", None)
-    if not isinstance(choices, list) or not choices:
-        return ""
-    message = getattr(choices[0], "message", None)
-    content = getattr(message, "content", None)
     return content if isinstance(content, str) else ""
 
 
@@ -171,41 +161,22 @@ def _agno_messages(response: object) -> list[AgnoMessage]:
 
 
 def _tool_call_limit_hit(response: object) -> bool:
-    return any(
-        message.role == "tool"
-        and message.tool_call_error is True
-        and isinstance(message.content, str)
-        and message.content.startswith("Tool call limit reached.")
-        for message in _agno_messages(response)
-    )
+    for message in _agno_messages(response):
+        if message.role != "tool" or message.tool_call_error is not True or not isinstance(message.content, str):
+            continue
+        try:
+            payload = json.loads(message.content)
+        except json.JSONDecodeError:
+            continue
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, str) and "Tool call limit reached." in error:
+            return True
+    return False
 
 
 def _response_transcript(response: object, fallback: list[ChatMessage]) -> list[ChatMessage]:
-    transcript: list[dict[str, Any]] = []
-    for message in _agno_messages(response):
-        if message.role == "system":
-            continue
-        if message.role == "user" and isinstance(message.content, (str, list)):
-            item: dict[str, Any] = {"role": "user", "content": message.content}
-            if message.name:
-                item["name"] = message.name
-            transcript.append(item)
-            continue
-        if message.role == "assistant":
-            item = {"role": "assistant", "content": message.content if isinstance(message.content, str) else None}
-            if message.tool_calls:
-                item["tool_calls"] = message.tool_calls
-            if message.reasoning_content:
-                item["reasoning_content"] = message.reasoning_content
-            transcript.append(item)
-            continue
-        if message.role == "tool" and isinstance(message.content, str) and message.tool_call_id:
-            item = {"role": "tool", "content": message.content, "tool_call_id": message.tool_call_id}
-            name = message.name or message.tool_name
-            if name:
-                item["name"] = name
-            transcript.append(item)
-    return cast(list[ChatMessage], transcript) if transcript else fallback
+    messages = [message for message in _agno_messages(response) if message.role != "system"]
+    return project_model_messages(messages) if messages else fallback
 
 
 def _without_invalid_tail(messages: list[ChatMessage]) -> list[ChatMessage]:
@@ -314,18 +285,20 @@ async def _generate_with_tools(
         request_options["max_retries"] = max_retries
     if parallel_tool_calls is not None:
         request_options["parallel_tool_calls"] = parallel_tool_calls
-    with capture_native_images_scope() as native_images:
-        response = cast(
-            GenericResponse[None],
-            await llm.generate(
-                cast(list[Any], messages),
-                system=system,
-                model=model,
-                **request_options,
-            ),
-        )
-        await native_images.complete(response)
-        return response
+    async with provider_clients_scope():
+        with capture_native_images_scope() as native_images:
+            response = cast(
+                GenericResponse[None],
+                await llm.generate(
+                    normalize_model_messages(messages),
+                    system=system,
+                    model=model,
+                    runtime=create_run_options(model),
+                    **request_options,
+                ),
+            )
+            await native_images.complete(response)
+            return response
 
 
 def _response_metrics(response: object) -> object:
@@ -420,28 +393,23 @@ async def _recover_requested_media(
     prepared = list_prepared_media()
     if prepared:
         recovery_suffix += "\nPrepared resources (not sent): " + json.dumps(prepared, ensure_ascii=False)
-    try:
-        with agno_tool_call_limit_scope(_MEDIA_RECOVERY_TOOL_CALL_LIMIT):
-            response = cast(
-                GenericResponse[None],
-                await _record_model_attempt(
-                    lambda: _generate_with_tools(
-                        messages,
-                        system=f"{system}\n\n{recovery_suffix}",
-                        model=model,
-                        request_timeout=request_timeout,
-                        max_retries=max_retries,
-                        parallel_tool_calls=False,
-                    ),
-                    recorder=agent_events,
-                    tool_trace=tool_trace,
-                    model_name=model or "default",
+    with tool_call_limit_scope(_MEDIA_RECOVERY_TOOL_CALL_LIMIT):
+        response = cast(
+            GenericResponse[None],
+            await _record_model_attempt(
+                lambda: _generate_with_tools(
+                    messages,
+                    system=f"{system}\n\n{recovery_suffix}",
+                    model=model,
+                    request_timeout=request_timeout,
+                    max_retries=max_retries,
+                    parallel_tool_calls=False,
                 ),
-            )
-    except RuntimeError as exc:
-        if str(exc) == _TOOL_LOOP_EXHAUSTED:
-            raise RuntimeError(_MEDIA_RECOVERY_FAILED) from exc
-        raise
+                recorder=agent_events,
+                tool_trace=tool_trace,
+                model_name=model or "default",
+            ),
+        )
     resolution = current_turn_resolution()
     if resolution is not None and resolution.explicit:
         _suppress_native_images(response)
@@ -477,7 +445,7 @@ async def _recover_reply_layout(
     if prepared:
         suffix += "\nPrepared resources (not sent): " + json.dumps(prepared, ensure_ascii=False)
     _LOGGER.warning("unsent final response has invalid prose layout; correcting once with tools")
-    with agno_tool_call_limit_scope(_MEDIA_RECOVERY_TOOL_CALL_LIMIT):
+    with tool_call_limit_scope(_MEDIA_RECOVERY_TOOL_CALL_LIMIT):
         response = cast(
             GenericResponse[None],
             await _record_model_attempt(
@@ -524,9 +492,9 @@ async def generate_chat_response(
     agent_events: AgentTurnRecorder | None = None,
     agent_access: AgentAccessContext | None = None,
     resolution: TurnResolution | None = None,
-    complete: Callable[[GenerationResponse], Awaitable[None]] | None = None,
+    complete: Callable[[GenericResponse[None]], Awaitable[None]] | None = None,
     native_session: Session | None = None,
-) -> GenerationResponse:
+) -> GenericResponse[None]:
     """Generate with a longer single-attempt timeout for explicit media requests."""
 
     tool_call_limit = recommended_tool_call_limit(
@@ -557,6 +525,7 @@ async def generate_chat_response(
     generation_max_retries = 0 if delivery_requested else None
     active_tool_trace = tool_trace or ToolTraceRecorder()
     active_message_references = ChannelMessageReferences()
+    generation_model = resolve_model_snapshot(model, channel_id)
     async with AsyncExitStack() as scopes:
         if owns_inputs:
             scopes.push_async_callback(active_inputs.aclose)
@@ -567,9 +536,9 @@ async def generate_chat_response(
         # Only a waiting member needs a fast first reply; host-triggered work may research before sending.
         message_turn = agent_access is not None and agent_access.trigger_kind == "message"
         scopes.enter_context(
-            agno_tool_call_limit_scope(tool_call_limit, pacing=ReplyPacing() if message_turn else None)
+            tool_call_limit_scope(tool_call_limit, pacing=ReplyPacing() if message_turn else None)
         )
-        scopes.enter_context(agno_delivery_tool_scope())
+        scopes.enter_context(delivery_tool_scope())
         scopes.enter_context(
             llm_chat_web_access_scope(
                 web_limits,
@@ -580,6 +549,9 @@ async def generate_chat_response(
         scopes.enter_context(llm_chat_tool_trace_scope(active_tool_trace))
         scopes.enter_context(llm_chat_context_scope(ctx))
         scopes.enter_context(agent_access_scope(agent_access) if agent_access is not None else nullcontext())
+        scopes.enter_context(
+            product_generation_scope(generation_model, session=native_session, ctx=ctx)
+        )
         await scopes.enter_async_context(prepared_media_scope())
         from .image_resources import restore_required_resources
         from .questions.runtime import current_question_resume
@@ -591,14 +563,13 @@ async def generate_chat_response(
 
         async def finalize(
             transcript: list[ChatMessage], *, suffix: str, require_visible: bool
-        ) -> litellm.ModelResponse:
+        ) -> GenericResponse[None]:
             nonlocal finalization_transcript
             finalization_transcript = transcript
-            return await _finalize_without_tools(
+            return await _synthesize_reply_without_tools(
                 transcript,
                 system=system,
-                model=model,
-                channel_id=channel_id,
+                model_config=generation_model,
                 suffix=suffix,
                 delivery_state=delivery_state,
                 require_visible=require_visible,
@@ -607,7 +578,7 @@ async def generate_chat_response(
                 tool_trace=active_tool_trace,
             )
 
-        async def run() -> GenerationResponse:
+        async def run() -> GenericResponse[None]:
             nonlocal \
                 raw_user_text, \
                 intent, \
@@ -615,7 +586,6 @@ async def generate_chat_response(
                 delivery_requested, \
                 generation_timeout, \
                 generation_max_retries
-            tool_loop_exhausted = False
             access = current_agent_access()
             raw_user_text = access.raw_user_text if access is not None else raw_user_text
             intent = active_media_requirements.intent
@@ -625,7 +595,6 @@ async def generate_chat_response(
             )
             generation_timeout = media_request_timeout if delivery_requested or media_timeout_hint else request_timeout
             generation_max_retries = 0 if delivery_requested else None
-            response: GenericResponse[None] | None = None
             response_context = messages
             try:
                 response = cast(
@@ -645,39 +614,21 @@ async def generate_chat_response(
                     ),
                 )
             except RuntimeError as exc:
-                paused = current_turn_resolution()
-                if paused is not None and paused.outcome in {"waiting_input", "waiting_input_unknown"}:
-                    return litellm.ModelResponse()
-                if (
+                if not (
                     is_moderation_empty_choices_error(exc)
                     and not active_tool_trace.events
                     and delivery_state.delivery_attempts == 0
                 ):
-                    response_context = _isolated_latest_user_turn(messages)
-                    response = await _recover_moderation_empty_choices(
-                        response_context,
-                        system=system,
-                        model=model,
-                        request_timeout=generation_timeout,
-                        agent_events=agent_events,
-                        tool_trace=active_tool_trace,
-                    )
-                elif str(exc) == _TOOL_LOOP_EXHAUSTED:
-                    tool_loop_exhausted = True
-                    if media_requested and not _requested_media_confirmed(delivery_state, active_media_requirements):
-                        return await _recover_requested_media(
-                            messages,
-                            system=system,
-                            model=model,
-                            delivery_state=delivery_state,
-                            media_requirements=active_media_requirements,
-                            request_timeout=generation_timeout,
-                            max_retries=generation_max_retries,
-                            agent_events=agent_events,
-                            tool_trace=active_tool_trace,
-                        )
-                else:
                     raise
+                response_context = _isolated_latest_user_turn(messages)
+                response = await _recover_moderation_empty_choices(
+                    response_context,
+                    system=system,
+                    model=model,
+                    request_timeout=generation_timeout,
+                    agent_events=agent_events,
+                    tool_trace=active_tool_trace,
+                )
             access = current_agent_access()
             raw_user_text = access.raw_user_text if access is not None else raw_user_text
             intent = active_media_requirements.intent
@@ -688,67 +639,57 @@ async def generate_chat_response(
             generation_timeout = media_request_timeout if delivery_requested or media_timeout_hint else request_timeout
             generation_max_retries = 0 if delivery_requested else None
             active_resolution = resolution or current_turn_resolution()
-            if response is not None and active_resolution is not None and active_resolution.explicit:
+            if active_resolution is not None and active_resolution.explicit:
                 _suppress_native_images(response)
                 return response
 
-            if response is not None:
-                transcript = _response_transcript(response, response_context)
-                native_images = response_images(response)
-                if intent.requires_provenance and active_media_requirements.confirmed:
-                    _suppress_native_images(response)
-                    native_images = ()
-                elif native_images and intent.requires_provenance:
-                    _suppress_native_images(response)
-                    return await _recover_requested_media(
-                        _without_invalid_tail(transcript),
-                        system=system,
-                        model=model,
-                        delivery_state=delivery_state,
-                        media_requirements=active_media_requirements,
-                        request_timeout=generation_timeout,
-                        max_retries=generation_max_retries,
-                        agent_events=agent_events,
-                        tool_trace=active_tool_trace,
-                    )
-                native_prepared = any(item.get("source_tool") == "native_image" for item in list_prepared_media())
-                if (media_requested or native_prepared) and not _requested_media_confirmed(
-                    delivery_state, active_media_requirements
-                ):
-                    return await _recover_requested_media(
-                        _without_invalid_tail(transcript),
-                        system=system,
-                        model=model,
-                        delivery_state=delivery_state,
-                        media_requirements=active_media_requirements,
-                        request_timeout=generation_timeout,
-                        max_retries=generation_max_retries,
-                        agent_events=agent_events,
-                        tool_trace=active_tool_trace,
-                    )
-                if delivery_state.confirmed_deliveries:
-                    # send_msg already delivered; trailing prose is never sent, so skip any finalizer rewrite.
-                    return response
-                if _tool_call_limit_hit(response):
-                    visible_reply_required = _requires_visible_reply(delivery_state)
-                    return await finalize(
-                        transcript, suffix=_FINALIZATION_SUFFIX, require_visible=visible_reply_required
-                    )
-                if has_visible_reply(response):
-                    return response
-                if delivery_state.delivery_attempts:
-                    return response
-                _LOGGER.warning("model returned no visible reply; retrying once without tools")
-                return await finalize(
-                    _without_invalid_tail(transcript), suffix=_VISIBLE_RETRY_SUFFIX, require_visible=True
+            transcript = _response_transcript(response, response_context)
+            native_images = response_images(response)
+            if intent.requires_provenance and active_media_requirements.confirmed:
+                _suppress_native_images(response)
+                native_images = ()
+            elif native_images and intent.requires_provenance:
+                _suppress_native_images(response)
+                return await _recover_requested_media(
+                    _without_invalid_tail(transcript),
+                    system=system,
+                    model=model,
+                    delivery_state=delivery_state,
+                    media_requirements=active_media_requirements,
+                    request_timeout=generation_timeout,
+                    max_retries=generation_max_retries,
+                    agent_events=agent_events,
+                    tool_trace=active_tool_trace,
                 )
-
-            if not tool_loop_exhausted:
-                raise RuntimeError(_TOOL_LOOP_EXHAUSTED)
+            native_prepared = any(item.get("source_tool") == "native_image" for item in list_prepared_media())
+            if (media_requested or native_prepared) and not _requested_media_confirmed(
+                delivery_state, active_media_requirements
+            ):
+                return await _recover_requested_media(
+                    _without_invalid_tail(transcript),
+                    system=system,
+                    model=model,
+                    delivery_state=delivery_state,
+                    media_requirements=active_media_requirements,
+                    request_timeout=generation_timeout,
+                    max_retries=generation_max_retries,
+                    agent_events=agent_events,
+                    tool_trace=active_tool_trace,
+                )
             if delivery_state.confirmed_deliveries:
-                return litellm.ModelResponse()
-            visible_reply_required = _requires_visible_reply(delivery_state)
-            return await finalize(messages, suffix=_FINALIZATION_SUFFIX, require_visible=visible_reply_required)
+                # send_msg already delivered; trailing prose must not duplicate it.
+                return response
+            if _tool_call_limit_hit(response):
+                return await finalize(
+                    transcript, suffix=_FINALIZATION_SUFFIX,
+                    require_visible=_requires_visible_reply(delivery_state),
+                )
+            if has_visible_reply(response) or delivery_state.delivery_attempts:
+                return response
+            _LOGGER.warning("model returned no visible reply; retrying once without tools")
+            return await finalize(
+                _without_invalid_tail(transcript), suffix=_VISIBLE_RETRY_SUFFIX, require_visible=True
+            )
 
         while True:
             finalization_transcript = None
@@ -794,54 +735,35 @@ async def generate_chat_response(
                     active_resolution.reason = active_resolution.reply = ""
 
 
-async def _finalize_without_tools(
+async def _synthesize_reply_without_tools(
     messages: list[ChatMessage],
     *,
     system: str,
-    model: str | None,
-    channel_id: str,
+    model_config: ScopedModel,
     suffix: str,
     delivery_state: DeliveryState,
     require_visible: bool,
     request_timeout: float,
     agent_events: AgentTurnRecorder | None,
     tool_trace: ToolTraceRecorder,
-) -> litellm.ModelResponse:
+) -> GenericResponse[None]:
     if delivery_state.delivery_attempts > delivery_state.confirmed_deliveries:
         raise RuntimeError("Delivery outcome is unknown; do not correct or replay the send attempt")
-    conf = cast(ScopedModel, current_main_model(model)) or get_model_config(model, channel_id)
-    excluded_extra = {
-        "tools",
-        "tool_choice",
-        "functions",
-        "function_call",
-        "parallel_tool_calls",
-        "response_format",
-        "timeout",
-    }
-    extra = {key: value for key, value in conf.extra.items() if key not in excluded_extra}
-    response = await _record_model_attempt(
-        lambda: capture_completion(
-            litellm.acompletion,
-            model=conf.name,
-            messages=[
-                {"role": "system", "content": f"{system}\n\n{suffix}"},
-                *messages,
-            ],
-            base_url=conf.base_url,
-            api_key=conf.api_key,
-            timeout=request_timeout,
-            **extra,
+    response = cast(
+        GenericResponse[None],
+        await _record_model_attempt(
+            lambda: strict_generate(
+                model_config,
+                messages=cast(list[dict[str, Any]], messages),
+                system=f"{system}\n\n{suffix}",
+                timeout=request_timeout,
+                configure_model=configure_product_model,
+            ),
+            recorder=agent_events,
+            tool_trace=tool_trace,
+            model_name=model_config.name,
         ),
-        recorder=agent_events,
-        tool_trace=tool_trace,
-        model_name=conf.name,
     )
-    completion = cast(litellm.ModelResponse, response)
-    content = response_content(completion)
-    native_images = response_images(completion)
-    if (not content.strip() and not native_images) or (
-        require_visible and not has_visible_reply(completion) and not native_images
-    ):
+    if not response_content(response).strip() or require_visible and not has_visible_reply(response):
         raise RuntimeError(_FINALIZATION_FAILED)
-    return completion
+    return response

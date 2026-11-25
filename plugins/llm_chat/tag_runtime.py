@@ -28,13 +28,13 @@ plug = Plugin.current()
 @plug.use("::startup")
 async def tag_images_on_startup() -> None:
     global _active_tag_pass
-    if not config.image_tags_enabled:
+    if not config.media.images.tagging.enabled:
         return
     if _active_tag_pass is not None and not _active_tag_pass.done():
         _active_tag_pass.cancel()
         with suppress(asyncio.CancelledError):
             await _active_tag_pass
-    _active_tag_pass = asyncio.create_task(tag_images(config, config.tag_batch_size, retag=False))
+    _active_tag_pass = asyncio.create_task(tag_images(config, config.media.images.tagging.batch_size, retag=False))
 
 
 @scheduler.cron("0 4 * * *")

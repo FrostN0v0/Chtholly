@@ -119,6 +119,8 @@ async def observe_native_event(
     if bot and mutation == "create":
         return None  # An echoed bot message is not a confirmed send receipt.
     projection = None if mutation == "delete" else _event_projection(event)
+    if bot and projection is not None and not getattr(event.message, "content", ""):
+        projection = receipt_projection("")
     source = None
     async with transaction(session_factory) as db:
         scope = await existing_scope(

@@ -1,13 +1,9 @@
-"""Import-safe contracts, scheduling policy and prompts for companion mode."""
+"""Import-safe grounded contact planning and scheduling contracts."""
 
 from .models import (
-    MAX_LIFE_STATE_CHARS,
-    LifePlan,
-    LifeEvent,
-    LifeState,
     AttentionUpdate,
+    ContactActionWindow,
     ContactProposal,
-    ConversationMode,
     ReflectionProposal,
     ReflectionValidationError,
     parse_reflection,
@@ -27,11 +23,7 @@ __all__ = [
     "CompanionLimits",
     "CompanionPolicyError",
     "ContactProposal",
-    "ConversationMode",
-    "LifeEvent",
-    "LifePlan",
-    "LifeState",
-    "MAX_LIFE_STATE_CHARS",
+    "ContactActionWindow",
     "ReflectionProposal",
     "ReflectionValidationError",
     "USER_QUIET_GRACE_MINUTES",

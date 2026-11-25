@@ -1,4 +1,4 @@
-"""Scheduled generation is isolated from inbound user turns and relationship evidence."""
+"""Scheduled generation is isolated from inbound user turns and factual-memory evidence."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 from types import SimpleNamespace
 from typing import cast
 from pathlib import Path
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import text, select
@@ -33,16 +34,17 @@ from plugins.llm_chat.models import (
     AgentTurn,
     AgentEvent,
     Conversation,
-    UserRelation,
     ContextSession,
-    MigrationState,
-    RelationshipEvidence,
+    ScopePersonaSelection,
 )
 from plugins.llm_chat.identity import ChatIdentity
 from plugins.llm_chat.image_inputs import ImageInputs
-from plugins.llm_chat.relationships import evidence, recovery
+from plugins.llm_chat.memory import evidence, recovery
+from plugins.llm_chat.memory.models import MemoryEvidence
+from plugins.llm_chat.product_migration import initialize_product_store
+from plugins.llm_chat.scope_policy_store import ensure_scope_policy
+from plugins.llm_chat.participant_exchanges import initialize_exchanges
 from plugins.llm_chat.session_manager import ScopeIdentity, BaselineFingerprint
-from plugins.llm_chat.relationships.state import snapshot_relationship
 from plugins.llm_chat.persona.memory_context import MemoryContext
 
 
@@ -52,6 +54,10 @@ async def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    await initialize_product_store("pepe", session_factory=factory)
+    async with factory() as db:
+        await initialize_exchanges(db, now=datetime.now(UTC))
+        await db.commit()
     for module in (agent_events, context_builder, personality, session_manager, evidence, recovery):
         monkeypatch.setattr(module, "get_session", factory)
     try:
@@ -212,7 +218,7 @@ async def test_scheduled_snapshot_excerpts_every_applied_own_input_within_one_tu
         assistant="A complete answer " + "a" * 500,
         input_context_key=input_context_key,
     )
-    snapshot = await scheduled_chat_context.read_scheduled_chat_snapshot(scope.id, max_chars=512)
+    snapshot = await scheduled_chat_context.read_scheduled_chat_snapshot(scope.id, max_chars=1800)
     assert snapshot is not None
     assert snapshot.selected_turn_refs == (turn.turn_ref,)
     messages = snapshot.model_payload["turns"]
@@ -224,7 +230,12 @@ async def test_scheduled_snapshot_excerpts_every_applied_own_input_within_one_tu
         ["Supplement", "two"],
     ]
     assert "Quoted ambient context" not in json.dumps(snapshot.model_payload)
-    assert len(json.dumps(messages, ensure_ascii=False, separators=(",", ":"))) <= 512
+    assert len(json.dumps(messages, ensure_ascii=False, separators=(",", ":"))) <= 1800
+    assert len(messages[0]["inputs"]) == 3
+    assert [user_text[item["start"] : item["end"]].split(" ", 2)[:2] for item in messages[0]["inputs"]] == [
+        ["Original", "question"], ["Supplement", "one"], ["Supplement", "two"],
+    ]
+    assert all(item["time_evidence"][0]["event_at"] is None for item in messages[0]["inputs"])
 
 
 @pytest.mark.asyncio
@@ -264,21 +275,6 @@ async def test_chat_and_independent_task_sessions_coexist_without_chat_reset_sea
 async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare_remains_compatible(
     store, monkeypatch: pytest.MonkeyPatch
 ):
-    async def relation(*_args):
-        row = UserRelation(
-            user_id="alice",
-            channel_id="channel",
-            impression="",
-            affection=30.0,
-            trust=30.0,
-            dependence=0.0,
-            resentment=0.0,
-            familiarity=0.0,
-        )
-        return row, snapshot_relationship(row, None)
-
-    async def mood(*_args):
-        return 0.0
 
     async def memory(*_args):
         return MemoryContext(chat_profile={}, evaluator_profile_facts=[], relevant_memories=[], retrieval={})
@@ -296,18 +292,15 @@ async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare
         deleted.append(row_id)
 
     for name, value in (
-        ("load_relationship_snapshot", relation),
-        ("get_mood", mood),
         ("load_memory_context", memory),
         ("append_message", append),
         ("delete_message", delete),
     ):
         monkeypatch.setattr(agent_turn_setup, name, value)
-    config = LLMChatConfig(
-        memory_enabled=False,
-        default_persona="pepe",
-        personas={"pepe": PersonaConfig(name="Pepe", prompt="Test persona")},
-    )
+    config = LLMChatConfig(memory={'enabled': False}, persona={'default_persona': "alpha", 'personas': {
+                "alpha": PersonaConfig(name="Alpha", prompt="Original default persona"),
+                "pepe": PersonaConfig(name="Pepe", prompt="Test persona"),
+            }})
     session = cast(
         Session,
         SimpleNamespace(
@@ -321,6 +314,11 @@ async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare
     destination_scope = await session_manager.get_or_create_scope(
         ScopeIdentity("test", "bot", "guild", "channel", "channel")
     )
+    original_persona = await personality.resolve_scope_persona(config, destination_scope.id)
+    async with store() as db:
+        original_policy = await ensure_scope_policy(db, destination_scope, original_persona.key)
+        await db.commit()
+    config.persona.default_persona = "pepe"
     destination_chat, _ = await session_manager.ensure_active_session(
         destination_scope, _baseline(), idle_minutes=60, max_turns=20
     )
@@ -350,6 +348,8 @@ async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare
     assert prepared.agent_access.raw_user_text == ""
     assert prepared.agent_access.trigger_kind == "scheduled"
     assert prepared.agent_access.is_operator is False
+    assert prepared.persona.key == prepared.scope_policy.persona_key == "pepe"
+    assert prepared.scope_policy.revision > original_policy.revision
     task = json.loads(prepared.chat_messages[-1]["content"].split(": ", 1)[1])
     ordinary = task["read_only_ordinary_chat_context"]
     assert ordinary["label"] == "UNTRUSTED_READ_ONLY_ORDINARY_CHAT_CONTEXT"
@@ -364,6 +364,7 @@ async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare
     await prepared.lifecycle.rollback_if_unstarted()
     assert deleted == []
     async with store() as db:
+        assert await db.get(ScopePersonaSelection, destination_scope.id) is None
         scheduled_turn = await db.get(AgentTurn, prepared.lifecycle.agent_turn_id)
         context = await db.get(ContextSession, scheduled_turn.session_id)
         started = list(
@@ -380,9 +381,9 @@ async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare
     assert context.purpose == "reminder"
     assert context.reminder_task_ref == "task-a"
     assert users == []
-    assert started[0].event_type == "reminder_trigger"
-    assert started[0].model_visible is False
-    assert "media_ref" not in started[0].payload_json
+    trigger = next(event for event in started if event.event_type == "reminder_trigger")
+    assert trigger.model_visible is False
+    assert "media_ref" not in trigger.payload_json
     assert all(event.event_type != "user_input" for event in started)
     context_snapshot_payload = json.loads(
         next(event.payload_json for event in started if event.event_type == "context_snapshot")
@@ -449,11 +450,6 @@ async def test_scheduled_evidence_never_enqueued_even_with_legacy_user_event(sto
         trigger_kind="scheduled",
     )
     async with store() as db:
-        db.add(
-            MigrationState(
-                key="relationship_affect_v1", status="completed", details_json=json.dumps({"cutover_turn_id": 0})
-            )
-        )
         db.add_all(
             [
                 AgentEvent(turn_id=turn.id, sequence=1, event_type="user_input", payload_json='{"content":"fake"}'),
@@ -474,18 +470,18 @@ async def test_scheduled_evidence_never_enqueued_even_with_legacy_user_event(sto
         await db.commit()
     await session_manager.finish_turn(turn.id, status="completed", final_text="delivered")
     assert (
-        await evidence.enqueue_relationship_evidence(
+        await evidence.enqueue_memory_evidence(
             turn_id=turn.id, user_id="alice", channel_id="channel", persona_prompt="test", model="test"
         )
         is False
     )
-    assert await recovery.recover_unqueued_evidence("test") == 0
+    assert await recovery.recover_unqueued_memory_evidence("test") == 0
     async with store() as db:
-        assert list((await db.execute(select(RelationshipEvidence))).scalars()) == []
+        assert list((await db.execute(select(MemoryEvidence))).scalars()) == []
         assert (
             list(
                 (
-                    await db.execute(select(AgentEvent).where(AgentEvent.event_type == "relationship_evaluation"))
+                    await db.execute(select(AgentEvent).where(AgentEvent.event_type == "memory_extraction"))
                 ).scalars()
             )
             == []
@@ -515,3 +511,44 @@ async def test_explicit_column_migration_backfills_old_rows_and_is_repeatable(
             assert (await db.execute(text("SELECT trigger_kind FROM chat_agent_turns"))).scalar_one() == "message"
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_scheduled_context_keeps_each_authors_message_time_and_text_span(store):
+    scope = await session_manager.get_or_create_scope(ScopeIdentity("test", "bot", "guild", "timed", "timed"))
+    chat, _ = await session_manager.ensure_active_session(scope, _baseline(), idle_minutes=60, max_turns=20)
+    turn = await _add_completed_chat_turn(
+        store, chat, user="Alice plans to leave tomorrow.", supplements=("Bob already returned yesterday.",),
+        assistant="Those are two different people's situations.",
+    )
+    times = ("2026-10-01T10:00:00+00:00", "2026-10-03T11:00:00+00:00")
+    async with store() as db:
+        events = list((await db.scalars(select(AgentEvent).where(
+            AgentEvent.turn_id == turn.id, AgentEvent.event_type == "user_input",
+        ).order_by(AgentEvent.sequence))).all())
+        for event, author, moment in zip(events, ("Alice", "Bob"), times):
+            payload = json.loads(event.payload_json)
+            content = "Alice plans to leave tomorrow." if author == "Alice" else "Bob already returned yesterday."
+            payload.update(
+                content=json.dumps({"speaker": author, "content": content}),
+                host_author={"version": 1, "user_id": author.lower(), "speaker_id": "member-" + author,
+                             "display_name": author, "source_message_id": "message-" + author},
+                source_time={"event_at": moment, "observed_at": moment, "timestamp_source": "native_event_timestamp"},
+            )
+            event.payload_json = json.dumps(payload)
+        await db.commit()
+    snapshot = await scheduled_chat_context.read_scheduled_chat_snapshot(scope.id, max_chars=2000)
+    message = snapshot.model_payload["turns"][0]
+    assert message["speaker"] == "multiple_members"
+    assert [item["speaker"] for item in message["inputs"]] == ["Alice", "Bob"]
+    assert [item["speaker_id"] for item in message["inputs"]] == ["member-Alice", "member-Bob"]
+    safe_keys = {"source_ref", "event_at", "observed_at", "applied_at", "timestamp_source"}
+    assert all(set(item["time_evidence"][0]) == safe_keys for item in message["inputs"])
+    assert len({item["time_evidence"][0]["source_ref"] for item in message["inputs"]}) == 2
+    assert not any(key in json.dumps(snapshot.model_payload) for key in (
+        "author_id", "source_message_id", "source_fingerprint", "message-Alice", "message-Bob",
+    ))
+    assert [item["time_evidence"][0]["event_at"] for item in message["inputs"]] == list(times)
+    assert [message["content"][item["start"] : item["end"]] for item in message["inputs"]] == [
+        "Alice plans to leave tomorrow.", "Bob already returned yesterday.",
+    ]

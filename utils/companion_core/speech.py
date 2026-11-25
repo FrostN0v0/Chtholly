@@ -43,30 +43,28 @@ class SpeechDecisionError(RuntimeError):
         return self._code
 
 
-def _bounded_number(value: object, *, minimum: float, maximum: float, positive: bool = False) -> float:
+def _finite_number(value: object) -> float:
     normalized: float | None = None
     if isinstance(value, Number) and not isinstance(value, bool):
         try:
             normalized = float(value)
         except (OverflowError, TypeError, ValueError):
             pass
-    if (
-        normalized is None
-        or not math.isfinite(normalized)
-        or normalized < minimum
-        or normalized > maximum
-        or (positive and normalized == 0)
-    ):
+    if normalized is None or not math.isfinite(normalized):
+        raise ValueError("Invalid companion speech numeric setting")
+    return normalized
+
+
+def _bounded_number(value: object, *, minimum: float, maximum: float) -> float:
+    normalized = _finite_number(value)
+    if normalized < minimum or normalized > maximum:
         raise ValueError("Invalid companion speech numeric setting")
     return normalized
 
 
 def validate_speech_settings(threshold: object, timeout: object) -> tuple[float, float]:
-    """Validate host settings without including their supplied values in errors."""
-    return (
-        _bounded_number(threshold, minimum=0.0, maximum=100.0),
-        _bounded_number(timeout, minimum=0.0, maximum=30.0, positive=True),
-    )
+    """Validate host numeric types without imposing a scoring or deadline policy."""
+    return _finite_number(threshold), _finite_number(timeout)
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +109,7 @@ class SpeechGateResult:
                 raise ValueError("Scored companion speech result requires a score")
         elif self.score is not None:
             raise ValueError("Unscored companion speech result cannot contain a score")
-        object.__setattr__(self, "threshold", _bounded_number(self.threshold, minimum=0.0, maximum=100.0))
+        object.__setattr__(self, "threshold", _finite_number(self.threshold))
         if not isinstance(self.context, str) or len(self.context) > MAX_SPEECH_CONTEXT_CHARS:
             raise ValueError("Invalid companion speech context")
         if self.status != "scored" and self.context:

@@ -1,0 +1,40 @@
+diff --git a/src/entari_plugin_webui/services/config_ops.py b/src/entari_webui_config_ops.py
+similarity index 100%
+rename from src/entari_plugin_webui/services/config_ops.py
+rename to src/entari_webui_config_ops.py
+diff --git a/src/entari_plugin_webui/services/config_service.py b/src/entari_plugin_webui/services/config_service.py
+--- a/src/entari_plugin_webui/services/config_service.py
++++ b/src/entari_plugin_webui/services/config_service.py
+@@ -26,7 +26,7 @@
+     ConfigPreconditionRequired,
+     ConfigSectionNotFound,
+ )
+-from . import config_ops
++import entari_webui_config_ops as config_ops
+ from .plugin_service import _fragment_parts, _relative_key
+ from .schema_presentation import present_schema
+ 
+diff --git a/pyproject.toml b/pyproject.toml
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -39,7 +39,7 @@
+ distribution = true
+ 
+ [tool.pdm.build]
+-includes = ["src/entari_plugin_webui"]
++includes = ["src/entari_plugin_webui", "src/entari_webui_config_ops.py"]
+ 
+ [tool.pdm.scripts]
+ build-frontend = "npm --prefix frontend run build"
+diff --git a/tests/services/test_config_ops.py b/tests/services/test_config_ops.py
+--- a/tests/services/test_config_ops.py
++++ b/tests/services/test_config_ops.py
+@@ -5,7 +5,7 @@
+ 
+ @pytest.fixture(name="ops")
+ def _ops():
+-    from entari_plugin_webui.services import config_ops
++    import entari_webui_config_ops as config_ops
+ 
+     return config_ops
+ 

@@ -15,7 +15,7 @@ from sqlalchemy.orm import defer
 from .models import AgentTurn, ChatScope, AgentEvent, ReminderTask, ContextSession, ReminderOccurrence
 from .questions import store as question_store
 from .activity_changes import activity_changes, activity_revisions
-from .companion.models import CompanionReview, CompanionContact
+from .companion.models import CompanionReview, CompanionContact, ContactReview
 from .conversation_journal import store as journal_store
 from .reminder_admin_queries import _project, _source_rows
 from .reminder_admin_inspection import _occurrence_projection
@@ -23,18 +23,18 @@ from .companion_admin_projection import CompanionAdminError, utc
 from .session_activity_companion import CompanionActivity
 
 _SCAN_LIMIT = 100
-_SNAPSHOT_MODELS = (AgentTurn, AgentEvent, ReminderTask, ReminderOccurrence, CompanionReview, CompanionContact)
+_SNAPSHOT_MODELS = (AgentTurn, AgentEvent, ReminderTask, ReminderOccurrence, CompanionReview, CompanionContact, ContactReview)
 
 
 def _row_id(model: Any) -> Any:
-    if model in (CompanionReview, CompanionContact):
+    if model in (CompanionReview, CompanionContact, ContactReview):
         return literal_column(f"{model.__tablename__}.rowid")
     return model.id
 
 
 def _cursor(source: ContextSession, maxima: list[int], position: tuple[datetime, str], change_cursor: str) -> str:
     payload = {
-        "v": 2,
+        "v": 3,
         "session": source.session_ref,
         "scope": source.scope_id,
         "max": maxima,
@@ -53,7 +53,7 @@ def _decode(cursor: str, source: ContextSession) -> tuple[list[int], tuple[datet
             base64.b64decode(cursor.encode("ascii") + b"=" * (-len(cursor) % 4), altchars=b"-_", validate=True)
         )
         if not isinstance(value, dict) or (value.get("v"), value.get("session"), value.get("scope")) != (
-            2,
+            3,
             source.session_ref,
             source.scope_id,
         ):
@@ -77,7 +77,10 @@ def _decode(cursor: str, source: ContextSession) -> tuple[list[int], tuple[datet
         raise CompanionAdminError("Invalid activity cursor", code="invalid_cursor") from None
 
 
-def _candidate_queries(source: ContextSession, maxima: list[int]) -> Any:
+def _candidate_queries(
+    source: ContextSession, maxima: list[int], refs: dict[str, list[str]] | None = None,
+    related: list[int] | None = None,
+) -> Any:
     turn_max, _, task_max, occurrence_max, review_max, contact_max = maxima[:6]
 
     def columns(kind: str, ref: Any, stamp: Any, key: Any) -> tuple[Any, ...]:
@@ -94,6 +97,10 @@ def _candidate_queries(source: ContextSession, maxima: list[int]) -> Any:
             literal("review:") + CompanionReview.lease_token,
         )
     ).where(CompanionReview.scope_id == source.scope_id, _row_id(CompanionReview) <= review_max)
+    current_reviews = select(*columns(
+        "review", ContactReview.lease_token, ContactReview.started_at,
+        literal("review:") + ContactReview.lease_token,
+    )).where(ContactReview.scope_id == source.scope_id, _row_id(ContactReview) <= maxima[6])
     contacts = (
         select(
             *columns(
@@ -133,7 +140,28 @@ def _candidate_queries(source: ContextSession, maxima: list[int]) -> Any:
             maintain_column_froms=True,
         )
     )
-    return union_all(direct, reviews, contacts, reminders, occurrences).subquery()
+    if refs is None:
+        return union_all(direct, reviews, current_reviews, contacts, reminders, occurrences).subquery()
+    queries = []
+    if refs.get("turn"):
+        queries.extend((
+            direct.where(AgentTurn.turn_ref.in_(refs["turn"])),
+            contacts.where(AgentTurn.turn_ref.in_(refs["turn"])),
+        ))
+    if refs.get("review"):
+        queries.extend((
+            reviews.where(CompanionReview.lease_token.in_(refs["review"])),
+            current_reviews.where(ContactReview.lease_token.in_(refs["review"])),
+        ))
+    if refs.get("reminder"):
+        queries.append(reminders.where(ReminderTask.task_ref.in_(refs["reminder"])))
+    occurrence_refs = [*refs.get("reminder_occurrence", []), *refs.get("occurrence", [])]
+    if occurrence_refs or related:
+        occurrence_ref = ReminderTask.task_ref + literal(":") + cast(ReminderOccurrence.sequence, String)
+        queries.append(occurrences.where(or_(
+            occurrence_ref.in_(occurrence_refs), ReminderOccurrence.id.in_(related or []),
+        )))
+    return union_all(*queries).subquery() if queries else direct.where(False).subquery()
 
 
 def _destination(
@@ -203,6 +231,17 @@ async def conversation_activity(
         scope = await db.get(ChatScope, source.scope_id)
         if scope is None:
             raise CompanionAdminError("Unknown scope", code="scope_not_found", status=404)
+        if after and not changes["changes"] and not changes["reset_required"]:
+            return {
+                "items": [],
+                "next_cursor": None,
+                "change_cursor": change_cursor,
+                "removed_keys": [],
+                "has_more_changes": False,
+                "reset_required": False,
+                "coverage": coverage,
+                "_turns": {},
+            }
         if cursor:
             maxima, position, change_cursor = _decode(cursor, source)
             retained = await activity_changes(source, after=change_cursor, limit=1, session_factory=session_factory)
@@ -235,16 +274,13 @@ async def conversation_activity(
                 await question_store.question_max_id(source, session_factory=session_factory),
             ]
             position = None
-        candidates = _candidate_queries(source, maxima)
-        statement = select(candidates)
-        if position is not None:
-            stamp, key = position
-            statement = statement.where(
-                or_(candidates.c.at < stamp, and_(candidates.c.at == stamp, candidates.c.key < key))
-            )
         if refs is not None:
-            keys = [f"{kind}:{ref}" for kind, values in refs.items() for ref in values]
-            keys += [f"occurrence:{ref}" for ref in refs.get("reminder_occurrence", [])]
+            if refs.get("review"):
+                aliases = (await db.execute(select(ContactReview.lease_token).where(
+                    ContactReview.scope_id == source.scope_id,
+                    ContactReview.committed_ref.in_(refs["review"]),
+                ))).scalars().all()
+                refs["review"].extend(aliases)
             related = []
             if refs.get("turn") or refs.get("reminder"):
                 related = list(
@@ -263,22 +299,20 @@ async def conversation_activity(
                 )
                 if len(related) > _SCAN_LIMIT:
                     reset = True
+        candidates = _candidate_queries(source, maxima, refs, related[:_SCAN_LIMIT] if refs is not None else None)
+        statement = select(candidates)
+        if position is not None:
+            stamp, key = position
             statement = statement.where(
-                or_(
-                    candidates.c.key.in_(keys),
-                    and_(
-                        candidates.c.kind == "occurrence",
-                        candidates.c.ref.in_([str(value) for value in related[:_SCAN_LIMIT]]),
-                    ),
-                )
+                or_(candidates.c.at < stamp, and_(candidates.c.at == stamp, candidates.c.key < key))
             )
         native_rows = (
             await db.execute(statement.order_by(candidates.c.at.desc(), candidates.c.key.desc()).limit(_SCAN_LIMIT + 1))
         ).all()
         extra: list[dict[str, object]] = []
         for kind, reader, maximum in (
-            ("message", journal_store.message_candidates, maxima[6]),
-            ("question", question_store.question_candidates, maxima[7]),
+            ("message", journal_store.message_candidates, maxima[7]),
+            ("question", question_store.question_candidates, maxima[8]),
         ):
             if refs is not None and not refs.get(kind):
                 continue
@@ -502,6 +536,9 @@ async def conversation_activity(
         for item in items:
             kind, ref = item["key"].split(":", 1)
             keys = [("reminder_occurrence" if kind == "occurrence" else kind, ref)]
+            review = item.get("review")
+            if isinstance(review, dict) and review.get("committed_ref"):
+                keys.append(("review", review["committed_ref"]))
             reminder = item.get("reminder")
             occurrence = item.get("occurrence")
             if isinstance(reminder, dict):

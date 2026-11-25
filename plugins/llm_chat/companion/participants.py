@@ -16,13 +16,11 @@ from ..identity import ChatIdentity
 from ..core.types import ChatMessage
 from ..core.user_turns import derive_speaker_id, update_user_payload, companion_history_payload
 from ..core.agent_trace import AgentTurnRecorder
-from ..relationships.state import load_relationship_snapshot
 from ..persona.memory_context import load_memory_context
 
 _MAX_PARTICIPANTS = 64
 _MAX_PROFILE_CHARS = 1200
 _MAX_MEMORY_CHARS = 1200
-_MAX_RELATIONSHIP_CHARS = 1600
 
 
 def _bounded(value: object, limit: int) -> str:
@@ -106,29 +104,12 @@ class CompanionParticipantRegistry:
         if identity.user_id not in self._contexts:
             if len(self._contexts) >= _MAX_PARTICIPANTS:
                 raise ValueError("Companion batch participant capacity exceeded")
-            relation, snapshot = await load_relationship_snapshot(identity.user_id, self.scope[2])
             memory = await load_memory_context(self.config, identity.user_id, self.scope[2], own_text)
             self._contexts[identity.user_id] = {
                 "profile": _bounded(json.dumps(memory.chat_profile, ensure_ascii=False), _MAX_PROFILE_CHARS),
-                "relationship": {
-                    "axes": snapshot["axes"],
-                    "description": _bounded(snapshot["description"], _MAX_RELATIONSHIP_CHARS // 2),
-                    "impression": _bounded(relation.impression, _MAX_RELATIONSHIP_CHARS // 2),
-                    "emotions": [
-                        {key: emotion[key] for key in ("name", "intensity", "cause") if key in emotion}
-                        for emotion in snapshot["emotions"]
-                        if isinstance(emotion, Mapping)
-                    ],
-                },
                 "relevant_memories": _bounded("\n".join(memory.relevant_memories), _MAX_MEMORY_CHARS),
                 "read_only": True,
             }
-            # Emotion arrays can contain old, long evidence fields. Bound the
-            # rendered view without modifying the stored snapshot or provenance.
-            emotions = self._contexts[identity.user_id]["relationship"]["emotions"]
-            self._contexts[identity.user_id]["relationship"]["emotions"] = _bounded(
-                json.dumps(emotions, ensure_ascii=False), _MAX_RELATIONSHIP_CHARS
-            )
         event_message = getattr(session.event, "message", None)
         self._inputs[id(session.event)] = _ParticipantInput(
             session=session,
@@ -162,6 +143,18 @@ class CompanionParticipantRegistry:
             "directed": item.directed,
             "evidence_eligible": item.directed,
         }
+
+    def has_reply_targets(self, session: object) -> bool:
+        """Report whether this native session can quote at least one applied input."""
+        return not self.closed and _scope(session) == self.scope and any(
+            self._inputs[event_id].message_id for event_id in self._recorded
+        )
+
+    def has_ambient_inputs(self, session: object) -> bool:
+        """Allow explicit engagement only when this scope has an applied ambient input."""
+        return not self.closed and _scope(session) == self.scope and any(
+            not self._inputs[event_id].directed for event_id in self._recorded
+        )
 
     def resolve_reply(self, session: object, reference: str) -> str:
         """Resolve only a real input already applied within this live generation."""
@@ -270,7 +263,7 @@ class CompanionParticipantRegistry:
         self._check(session)
         return self._inputs[id(session.event)].directed
 
-    def engage(self, speaker_ids: Sequence[str]) -> None:
+    def validate_engagement(self, speaker_ids: Sequence[str]) -> None:
         if self.closed or not self.scope_ref:
             raise ValueError("Companion engagement requires a live bound registry")
         if not isinstance(speaker_ids, (list, tuple)):
@@ -286,7 +279,16 @@ class CompanionParticipantRegistry:
             raise ValueError("Companion engagement must name admitted actual speakers")
         if len(set(speaker_ids)) != len(speaker_ids):
             raise ValueError("Companion engagement must not repeat a speaker")
+
+    def engage(self, speaker_ids: Sequence[str]) -> None:
+        self.validate_engagement(speaker_ids)
+        authors = {derive_speaker_id(self.scope_ref, item.identity.user_id): item.identity.user_id
+                   for item in self._inputs.values() if id(item.session.event) in self._recorded}
         self._engaged.update(authors[speaker] for speaker in speaker_ids)
+
+    def engaged_members(self) -> tuple[tuple[object, ChatIdentity], ...]:
+        return tuple((item.session, item.identity) for item in self._inputs.values()
+                     if item.identity.user_id in self._engaged and id(item.session.event) in self._recorded)
 
     def participation_payload(self, *, confirmed: bool) -> dict[str, object]:
         self._confirmed_engaged = set(self._engaged) if confirmed else set()

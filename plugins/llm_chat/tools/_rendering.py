@@ -13,6 +13,7 @@ from arclet.entari import Image, Session
 from ..core.types import JSONType
 from ..image_inputs import current_image_inputs
 from ..core.delivery import DeliveryError
+from ..core.image_origin import ImageOrigin
 from ..prepared_media import prepare_media
 from ..core.image_source import IMAGE_FETCH_MAX_BYTES
 from ..core.media_delivery import ImageProvenance
@@ -70,6 +71,7 @@ async def prepare_image_bytes(
     provenance: ImageProvenance | None = None,
     no_save: bool = False,
     collection_allowed: bool | None = None,
+    origin: ImageOrigin | None = None,
 ) -> dict[str, JSONType]:
     """Validate and register one image for explicit composition with send_msg."""
 
@@ -102,6 +104,7 @@ async def prepare_image_bytes(
             else collection_allowed,
         )
         snapshot = await inputs.resolve(session, image_ref, purpose="inspect")
+        no_save = snapshot.no_save
         resource_ref = snapshot.resource_ref
 
     return prepare_media(
@@ -113,6 +116,8 @@ async def prepare_image_bytes(
         provenance=provenance,
         image_ref=image_ref,
         resource_ref=resource_ref,
+        origin=origin,
+        no_save=no_save,
     )
 
 

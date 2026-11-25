@@ -1,4 +1,4 @@
-"""Defend protected native saves, observable plugin effects, and model rollback."""
+"""Protected native section saves, whole-set conflicts and restart boundaries."""
 
 from __future__ import annotations
 
@@ -52,16 +52,21 @@ def native_save(tmp_path: Path):
     return run
 
 
-async def test_quoted_block_and_numeric_yaml_do_not_force_model_save_to_restart(native_save):
+async def test_model_catalog_save_is_pending_manual_restart_without_helper(native_save):
     await native_save("model-save")
 
 
-async def test_failed_state_repair_restores_exact_yaml_and_keeps_old_runtime(native_save):
-    await native_save("state-rollback")
+async def test_native_shutdown_save_cannot_overwrite_third_party_configuration(native_save):
+    await native_save("shutdown-stale")
 
 
-async def test_file_close_failure_cannot_publish_new_model_state(native_save):
-    await native_save("close-rollback")
+async def test_write_failure_restores_whole_source_and_keeps_running_baseline(native_save):
+    await native_save("write-rollback")
+
+
+@pytest.mark.parametrize("case", ["apply-cancel", "apply-error"])
+async def test_failed_hot_apply_cannot_let_shutdown_discard_saved_changes(native_save, case):
+    await native_save(case)
 
 
 @pytest.mark.parametrize("value", [-1, True, "96"])
@@ -75,6 +80,18 @@ async def test_operator_contact_budget_is_saved_without_clamping(native_save):
 
 async def test_native_save_requires_current_etag_on_both_native_put_routes(native_save):
     await native_save("native-etag")
+
+
+async def test_native_section_save_routes_external_plugin_and_rejects_old_etag(native_save):
+    await native_save("native-external")
+
+
+async def test_native_get_refreshes_external_values_and_preserves_them_on_save(native_save):
+    await native_save("native-external-read")
+
+
+async def test_native_shutdown_save_preserves_third_party_external_file(native_save):
+    await native_save("native-external-shutdown")
 
 
 async def test_native_save_cannot_hide_invalid_true_as_existing_one(native_save):

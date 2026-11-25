@@ -2,17 +2,17 @@
 
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 import subprocess
+
+from scripts.native_probe_transport import probe_environment
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_native_quote_and_individual_receipt_association(tmp_path: Path) -> None:
-    environment = os.environ.copy()
-    environment.update(PYTHONPATH=str(ROOT), LITELLM_LOCAL_MODEL_COST_MAP="True")
+    environment = probe_environment(ROOT, tmp_path)
     result = subprocess.run(
         [sys.executable, str(ROOT / "tests" / "fixtures" / "channel_reply_probe.py")],
         cwd=tmp_path,

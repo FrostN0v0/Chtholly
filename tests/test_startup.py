@@ -186,3 +186,28 @@ def test_enabled_onebot_without_optional_package_is_reported(startup_root, monke
         {"server": {"adapters": [{"$path": "@onebot11.reverse", "access_token": "synthetic-smoke-token"}]}},
     )
     assert any("--all-extras" in issue for issue in validate_configuration(load_configuration()).issues)
+
+
+def test_retired_chat_configuration_gives_only_explicit_migration_diagnostic(startup_root):
+    source = write_config(startup_root, {"llm_chat": {"companion_daily_contacts": 0}})
+    original = source.read_bytes()
+    result = validate_configuration(load_configuration())
+    assert any("scripts/migrate_llm_chat_config.py" in issue for issue in result.issues)
+    assert source.read_bytes() == original
+
+
+def test_nested_model_references_are_checked_against_real_catalog(startup_root):
+    write_config(startup_root, {
+        "llm": {
+            "base_url": "http://127.0.0.1:11434/v1",
+            "models": [{"name": "openai/local", "alias": "main"}],
+        },
+        "llm_chat": {
+            "chat": {"model": "main"},
+            "memory": {"extraction": {"model": "removed"}},
+            "media": {"images": {"generation": {"svg_model": "official-wire-id"}}},
+        },
+    })
+    result = validate_configuration(load_configuration())
+    assert any("llm_chat.memory.extraction.model" in issue for issue in result.issues)
+    assert not any("chat.model must match" in issue or "svg_model" in issue for issue in result.issues)

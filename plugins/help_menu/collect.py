@@ -1,14 +1,14 @@
-"""Pure data assembly for the help menu: plugins -> MenuEntry groups."""
+"""Assemble help from actual live command, tool and native Skill registrations."""
 
 from dataclasses import field, dataclass
 from collections.abc import Mapping
 
-from arclet.entari.plugin import get_plugins as _get_plugins
 from arclet.entari.plugin.model import Plugin, PluginRole
 
-DEFAULT_ICON = "🧩"  # puzzle piece
-DEFAULT_CATEGORY = "其他"
+from utils.capability_catalog import active_plugins, collect_capabilities, plugin_root
 
+DEFAULT_ICON = "🧩"
+DEFAULT_CATEGORY = "其他"
 HIDDEN_ROLES = {PluginRole.LIBRARY, PluginRole.UTILITY}
 HIDDEN_ID_PREFIXES = ("entari.plugin.", ".")
 
@@ -23,32 +23,7 @@ class MenuEntry:
     commands: list[str] = field(default_factory=list)
 
 
-def _plugin_commands(plug: Plugin) -> list[str]:
-    """Render `(prefixes, command)` pairs from plugin extras into display strings."""
-    result: list[str] = []
-    extra = getattr(plug, "_extra", {})
-    if not isinstance(extra, dict):
-        return result
-    commands = extra.get("commands", [])
-    if not isinstance(commands, (list, tuple)):
-        return result
-    for entry in commands:
-        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
-            continue
-        prefixes, cmd = entry
-        if not isinstance(cmd, str):
-            continue
-        if isinstance(prefixes, (list, tuple)) and all(isinstance(prefix, str) for prefix in prefixes):
-            result.append(f"{'|'.join(prefixes)}{cmd}")
-        elif isinstance(prefixes, str):
-            result.append(f"{prefixes}{cmd}")
-        elif not prefixes:
-            result.append(cmd)
-    return result
-
-
 def _help_meta(plug: Plugin) -> dict[str, str]:
-    """Read the optional module-level HELP_META dict from the plugin module."""
     raw = getattr(plug.module, "HELP_META", None)
     if not isinstance(raw, Mapping):
         return {}
@@ -56,39 +31,48 @@ def _help_meta(plug: Plugin) -> dict[str, str]:
 
 
 def collect_entries(
-    *,
-    show_hidden: bool = False,
-    custom_icons: dict[str, str] | None = None,
+    *, show_hidden: bool = False, custom_icons: dict[str, str] | None = None,
 ) -> dict[str, list[MenuEntry]]:
-    """Group loaded plugins into {category: [MenuEntry]} for rendering."""
+    """Group live subplugin commands under their owner; discovery grants no authority."""
     custom_icons = custom_icons or {}
     grouped: dict[str, list[MenuEntry]] = {}
-
-    for plug in _get_plugins():
-        meta = plug.metadata
-        if meta is None:
+    plugins = active_plugins()
+    capabilities = collect_capabilities()
+    for plug in plugins:
+        if plugin_root(plug, plugins) is not plug:
             continue
-        if not show_hidden:
-            if meta.role in HIDDEN_ROLES:
-                continue
-            if plug.id.startswith(HIDDEN_ID_PREFIXES):
-                continue
-
+        meta = plug.metadata
+        if meta is None or not show_hidden and (meta.role in HIDDEN_ROLES or plug.id.startswith(HIDDEN_ID_PREFIXES)):
+            continue
         help_meta = _help_meta(plug)
         name = meta.name or plug.id
-        icon = custom_icons.get(name) or custom_icons.get(plug.id) or help_meta.get("icon") or meta.icon or DEFAULT_ICON
         category = help_meta.get("category", DEFAULT_CATEGORY)
-
-        entry = MenuEntry(
-            name=name,
-            version=meta.version,
-            description=meta.description,
-            icon=icon,
-            category=category,
-            commands=_plugin_commands(plug),
-        )
-        grouped.setdefault(category, []).append(entry)
-
+        lines = []
+        for capability in capabilities:
+            if capability.plugin_id != plug.id:
+                continue
+            status = "可由模型请求" if capability.model else "模型未授权"
+            if capability.direct:
+                usage = capability.usage.splitlines()[0] if capability.usage else capability.name
+                lines.append(f"{usage} · 可直接调用 / {status} · {capability.permission}")
+                if capability.description:
+                    lines.append(capability.description)
+            else:
+                lines.append(f"{capability.name} · {status} · {capability.description}")
+        grouped.setdefault(category, []).append(MenuEntry(
+            name=name, version=meta.version, description=meta.description,
+            icon=custom_icons.get(name) or custom_icons.get(plug.id) or help_meta.get("icon") or meta.icon or DEFAULT_ICON,
+            category=category, commands=lines,
+        ))
+    skill_rows = [row for row in capabilities if row.kind == "skill"]
+    if skill_rows:
+        category = "操作说明"
+        grouped.setdefault(category, []).append(MenuEntry(
+            name="模型操作说明", version=None,
+            description="按当前可用工具选择的原生只读 Skills；说明不能授予权限，实际对话重新检查。",
+            icon=DEFAULT_ICON, category=category,
+            commands=[f"{row.name} · {row.description}" for row in skill_rows],
+        ))
     for entries in grouped.values():
         entries.sort(key=lambda entry: entry.name)
     return dict(sorted(grouped.items(), key=lambda item: (item[0] == DEFAULT_CATEGORY, item[0])))

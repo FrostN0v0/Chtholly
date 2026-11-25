@@ -62,20 +62,28 @@ def environment(workspace: Path) -> dict[str, str]:
         PYTHONDONTWRITEBYTECODE="1",
         PYTHONUTF8="1",
         PLAYWRIGHT_BROWSERS_PATH=str(workspace / "browser-cache"),
+        AGNO_TELEMETRY="false",
     )
     return result
 
 
 def snapshot(workspace: Path) -> None:
-    result = subprocess.run(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT,
-        capture_output=True,
-        check=True,
+    names: set[str] = set()
+    selections = (
+        ["--cached"],
+        ["--others", "--exclude-standard", "--", "plugins", "utils", "scripts", "tests", "patches", "vendor"],
     )
-    for name in set(result.stdout.decode("utf-8").split("\0")) - {""}:
+    for selection in selections:
+        result = subprocess.run(
+            ["git", "ls-files", "-z", *selection],
+            cwd=ROOT,
+            capture_output=True,
+            check=True,
+        )
+        names.update(result.stdout.decode("utf-8").split("\0"))
+    for name in names - {""}:
         path = Path(name)
-        if path.name in {".env", ".env.local", "entari.local.yml"} or (
+        if path.name in {".env", ".env.local", "entari.yml", "entari.local.yml"} or (
             path.name.startswith(".env.") and path.name != ".env.example"
         ):
             continue
@@ -188,11 +196,20 @@ def free_port() -> int:
 def exercise(workspace: Path, *, resources: bool) -> dict[str, object]:
     snapshot(workspace)
     env = environment(workspace)
+    config = {
+        "basic": {"network": [], "external_dirs": ["plugins"], "schema": False,
+                  "log": {"level": "WARNING", "rich_error": False}},
+        "plugins": {
+            ".localdata": {"app_name": "startup-smoke"},
+            "database": {"type": "sqlite", "name": "data/chat.db"},
+            "server": {"host": "127.0.0.1", "port": 5140, "path": "satori", "adapters": []},
+        },
+    }
+    write_config(workspace / "entari.yml", config)
     run(workspace, env, "sync", "--locked", "--all-extras")
     run(workspace, env, "run", "--locked", "main.py", "--check")
     if (workspace / "data").exists():
         raise SmokeFailure("Read-only check created the database directory")
-    config = YAML(typ="safe").load((workspace / "entari.yml").read_text(encoding="utf-8"))
     port = free_port()
     config["plugins"]["server"]["port"] = port
     config["plugins"]["database"]["name"] = "persistent/chat.db"

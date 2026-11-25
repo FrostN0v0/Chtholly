@@ -123,6 +123,31 @@ def test_expiration_and_revoke_remove_every_public_route(tmp_path: Path) -> None
         store.get_public(second.token)
 
 
+@pytest.mark.parametrize("ttl_hours", [-1, 0, 0.25, 720])
+def test_artifact_ttl_preserves_administrator_duration(tmp_path: Path, ttl_hours: float) -> None:
+    store, clock = _store(tmp_path)
+    try:
+        artifact = store.publish(ArtifactOwner(1, "user"), "Configured lifetime", _files(), ttl_hours=ttl_hours)
+        assert artifact.expires_at == clock.value + ttl_hours * 3600
+        if ttl_hours <= 0:
+            with pytest.raises(ArtifactNotFound):
+                store.get_public(artifact.token)
+        else:
+            assert store.get_public(artifact.token).artifact_ref == artifact.artifact_ref
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("ttl_hours", [True, "24", float("nan"), float("inf")])
+def test_artifact_ttl_rejects_invalid_numeric_representations(tmp_path: Path, ttl_hours) -> None:
+    store, _ = _store(tmp_path)
+    try:
+        with pytest.raises(ArtifactError, match="ttl_hours must be"):
+            store.publish(ArtifactOwner(1, "user"), "Invalid lifetime", _files(), ttl_hours=ttl_hours)
+    finally:
+        store.close()
+
+
 def test_paths_casefold_collisions_encoded_traversal_and_image_mismatch_are_rejected(tmp_path: Path) -> None:
     store, _clock = _store(tmp_path)
     owner = ArtifactOwner(1, "user")

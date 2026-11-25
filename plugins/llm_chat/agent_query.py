@@ -67,8 +67,8 @@ async def list_sessions_payload(
     if not current.allow_archived_sessions:
         raise AgentQueryError("Archived session access is not allowed for the current user request")
     sessions = [
-        item for item in await list_scope_sessions(current.scope_id, limit=max(1, limit) * 2) if item.status != "sealed"
-    ][: max(1, limit)]
+        item for item in await list_scope_sessions(current.scope_id, limit=limit * 2) if item.status != "sealed"
+    ][:limit]
     return {
         "sessions": [
             {
@@ -243,7 +243,7 @@ def _authorized_payload(
         _authorize_session(access, context_session, exact_grant=granted)
         if not granted and not access.allow_payload_delivery:
             raise AgentQueryError("Stored payload access is not allowed for the current user request")
-        return _bounded_payload(selected, max_chars=max(256, max_chars), offset=offset)
+        return _bounded_payload(selected, max_chars=max_chars, offset=offset)
     grants = tuple(_matching_grants(access, event, context_session, payload, path=""))
     _authorize_session(access, context_session, exact_grant=bool(grants))
     compact: dict[str, object]
@@ -257,7 +257,7 @@ def _authorized_payload(
         }
     else:
         compact = model_readable_payload(event, compact=True)
-    return _bounded_payload(compact, max_chars=max(256, max_chars), offset=0)
+    return _bounded_payload(compact, max_chars=max_chars, offset=0)
 
 
 async def read_event_payload(
@@ -372,7 +372,7 @@ async def read_tool_execution_payload(
                 "arguments": model_readable_payload(call_event, compact=True).get("arguments", {}),
                 "result": model_readable_payload(result_event, compact=True).get("result", {}),
             }
-        data = _bounded_payload(compact, max_chars=max(256, max_chars), offset=0)
+        data = _bounded_payload(compact, max_chars=max_chars, offset=0)
     return {
         "execution_ref": result_event.execution_ref,
         "call_event_ref": call_event.event_ref,

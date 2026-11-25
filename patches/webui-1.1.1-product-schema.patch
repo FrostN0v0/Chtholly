@@ -1,0 +1,1296 @@
+--- a/frontend/src/components/schema-form/resolve-ref.ts
++++ b/frontend/src/components/schema-form/resolve-ref.ts
+@@ -13,20 +13,35 @@
+   return node;
+ }
+ 
+-/**
+- * 按 JSON Pointer 解析 `$ref`（相对整份 schema），并保留引用处覆盖的 title/description。
+- */
+-export function resolveRef(schema: Schema, root: Schema): Schema {
++/** Resolve local references without losing annotations at the reference site. */
++export function resolveRef(schema: Schema, root: Schema, seen = new Set<string>()): Schema {
+   if (!schema) return {};
+-  if (!schema.$ref) return schema;
+-  const ref = schema.$ref;
+-  if (typeof ref !== "string" || !ref.startsWith("#/")) return schema;
+-  const target = resolvePointer(ref.slice(2), root);
+-  if (!target || typeof target !== "object") return schema;
+-  const def = target as Schema;
+-  return {
+-    ...def,
+-    description: schema.description ?? def.description,
+-    title: schema.title ?? def.title,
+-  };
++  const { $ref, ...annotations } = schema;
++  if (typeof $ref !== "string" || !$ref.startsWith("#/") || seen.has($ref)) return schema;
++  const target = resolvePointer($ref.slice(2), root);
++  if (!target || typeof target !== "object" || Array.isArray(target)) return schema;
++  const next = new Set(seen);
++  next.add($ref);
++  return { ...resolveRef(target as Schema, root, next), ...annotations };
+ }
++
++/** A nullable single-type field still uses the original password/textarea control. */
++export function fieldShape(schema: Schema, root: Schema): { schema: Schema; nullable: boolean } {
++  const resolved = resolveRef(schema, root);
++  const union = resolved.anyOf ?? resolved.oneOf;
++  if (Array.isArray(union)) {
++    const options = (union as Schema[]).map(option => resolveRef(option, root));
++    const values = options.filter(option => option.type !== "null" && option.const !== null);
++    const nullable = values.length !== options.length;
++    if (nullable && values.length === 1) {
++      const { anyOf: _anyOf, oneOf: _oneOf, ...annotations } = resolved;
++      return { schema: { ...values[0], ...annotations }, nullable: true };
++    }
++    return { schema: resolved, nullable: false };
++  }
++  if (Array.isArray(resolved.type) && resolved.type.includes("null")) {
++    const types = resolved.type.filter(type => type !== "null");
++    if (types.length === 1) return { schema: { ...resolved, type: types[0] }, nullable: true };
++  }
++  return { schema: resolved, nullable: Array.isArray(resolved.enum) && resolved.enum.includes(null) };
++}
+--- a/frontend/src/components/schema-form/SchemaField.vue
++++ b/frontend/src/components/schema-form/SchemaField.vue
+@@ -1,25 +1,45 @@
+ <template>
+-  <div class="schema-field">
++  <el-collapse v-if="resolved['x-ui-collapsed'] === true" class="schema-field">
++    <el-collapse-item :title="String(displayTitle)" :name="fieldKey">
++      <SchemaField
++        :field-schema="expandedSchema"
++        :root-schema="rootSchema"
++        :field-key="fieldKey"
++        :required="required"
++        :model-value="modelValue"
++        @update:model-value="emit('update:modelValue', $event)"
++      />
++    </el-collapse-item>
++  </el-collapse>
++  <div v-else class="schema-field">
+     <div class="field-header">
+       <div class="field-title-row">
+-        <label class="field-label">
++        <label :id="labelId" :for="controlId" class="field-label">
+           {{ displayTitle }}
+           <span
+             v-if="required"
+             class="required"
++            aria-hidden="true"
+           >*</span>
+         </label>
+         <div class="field-actions">
++          <el-select v-if="nullable" v-model="valueState" :aria-label="`${displayTitle}：值状态`" style="width:150px">
++            <el-option label="未设置（使用默认）" value="unset" />
++            <el-option label="设置值" value="value" />
++            <el-option label="显式空值（null）" value="null" />
++          </el-select>
+           <el-dropdown
+             trigger="click"
+             @command="onCmd"
+           >
++            <el-button text :aria-label="`${displayTitle}：更多操作`">
+             <el-icon
+               size="14"
+               class="more"
+             >
+               <MoreFilled />
+             </el-icon>
++            </el-button>
+             <template #dropdown>
+               <el-dropdown-menu>
+                 <el-dropdown-item command="json">
+@@ -35,37 +55,57 @@
+       </div>
+       <div
+         v-if="resolved.description"
++        :id="descriptionId"
+         class="field-desc"
+       >
+         {{ resolved.description }}
+       </div>
+     </div>
+ 
+-    <div class="field-control">
++    <div class="field-control" role="group" :aria-labelledby="labelId">
++      <el-input v-if="nullable && modelValue === null" v-bind="controlA11y" model-value="null" disabled />
+       <!-- const -->
+       <el-input
+-        v-if="resolved.const !== undefined"
+-        :model-value="String(resolved.const)"
++        v-else-if="resolved.const !== undefined"
++        v-bind="controlA11y"
++        :model-value="isSecret ? '••••••' : String(resolved.const)"
+         disabled
+       />
+       <!-- readOnly -->
+       <el-input
+         v-else-if="resolved.readOnly"
++        v-bind="controlA11y"
+         :model-value="String(modelValue ?? '')"
++        :type="isSecret ? 'password' : 'text'"
+         disabled
+       />
++      <!-- Model references use configured names/aliases, never credential-bearing config. -->
++      <el-select
++        v-else-if="modelOptions"
++        v-bind="controlA11y"
++        v-model="modelSelection"
++        filterable
++        allow-create
++        default-first-option
++        :placeholder="placeholder"
++        style="width:100%"
++      >
++        <el-option v-if="resolved['x-model-default'] !== false" label="跟随默认（不设置）" :value="defaultModelOption" />
++        <el-option v-for="option in modelOptions" :key="option.value" :label="option.label" :value="option.value" />
++      </el-select>
+       <!-- enum -->
+       <el-select
+         v-else-if="enumOptions"
+-        v-model="model"
++        v-bind="controlA11y"
++        v-model="enumSelection"
+         :placeholder="placeholder"
+         style="width:100%"
+       >
+         <el-option
+-          v-for="o in enumOptions"
+-          :key="String(o)"
+-          :label="String(o)"
+-          :value="o"
++          v-for="(option, index) in enumOptions"
++          :key="index"
++          :label="option.label"
++          :value="String(index)"
+         />
+       </el-select>
+       <!-- boolean -->
+@@ -73,7 +113,7 @@
+         v-else-if="resolved.type === 'boolean'"
+         class="switch-row"
+       >
+-        <el-switch v-model="model" />
++        <el-switch v-model="model" v-bind="controlA11y" />
+         <span
+           v-if="modelValue === undefined && resolved.default !== undefined"
+           class="default-hint"
+@@ -82,6 +122,7 @@
+       <!-- integer -->
+       <el-input-number
+         v-else-if="resolved.type === 'integer'"
++        v-bind="controlA11y"
+         v-model="model"
+         :step="1"
+         :placeholder="placeholder"
+@@ -90,6 +131,7 @@
+       <!-- number -->
+       <el-input-number
+         v-else-if="resolved.type === 'number'"
++        v-bind="controlA11y"
+         v-model="model"
+         :step="0.1"
+         :placeholder="placeholder"
+@@ -118,6 +160,7 @@
+         v-model="model"
+         :one-of="castSchemas(resolved.oneOf)"
+         :root-schema="rootSchema"
++        :parent-schema="resolved"
+         :field-key="fieldKey"
+       />
+       <!-- anyOf -->
+@@ -126,11 +169,13 @@
+         v-model="model"
+         :one-of="castSchemas(resolved.anyOf)"
+         :root-schema="rootSchema"
++        :parent-schema="resolved"
+         :field-key="fieldKey"
+       />
+       <!-- date -->
+       <el-date-picker
+         v-else-if="resolved.format === 'date'"
++        v-bind="controlA11y"
+         v-model="model"
+         type="date"
+         style="width:100%"
+@@ -138,20 +183,24 @@
+       <!-- date-time -->
+       <el-date-picker
+         v-else-if="resolved.format === 'date-time'"
++        v-bind="controlA11y"
+         v-model="model"
+         type="datetime"
+         style="width:100%"
+       />
+       <!-- password -->
+       <el-input
+-        v-else-if="resolved.format === 'password'"
++        v-else-if="isSecret"
++        v-bind="controlA11y"
+         v-model="model"
+         type="password"
+         show-password
++        :placeholder="placeholder"
+       />
+       <!-- textarea for long strings -->
+       <el-input
+-        v-else-if="resolved.format === 'textarea' || castNumber(resolved.maxLength) > 200"
++        v-else-if="resolved.format === 'textarea' || resolved['x-ui-widget'] === 'textarea' || castNumber(resolved.maxLength) > 200"
++        v-bind="controlA11y"
+         v-model="model"
+         type="textarea"
+         :rows="4"
+@@ -160,6 +209,7 @@
+       <!-- string fallback -->
+       <el-input
+         v-else
++        v-bind="controlA11y"
+         v-model="model"
+         :placeholder="placeholder"
+         :type="inputType"
+@@ -168,11 +218,12 @@
+ 
+     <el-dialog
+       v-model="jsonEditing"
+-      title="编辑 JSON"
++      :title="`${displayTitle}：编辑 JSON`"
+       width="500"
+     >
+       <el-input
+         v-model="jsonText"
++        :aria-label="`${displayTitle}：JSON 值`"
+         type="textarea"
+         :rows="10"
+       />
+@@ -192,12 +243,12 @@
+ </template>
+ 
+ <script setup lang="ts">
+-import { computed, ref } from "vue";
++import { computed, ref, useId } from "vue";
+ import { MoreFilled } from "@element-plus/icons-vue";
+ import ArrayField from "./ArrayField.vue";
+ import ObjectField from "./ObjectField.vue";
+ import OneOfField from "./OneOfField.vue";
+-import { resolveRef } from "./resolve-ref";
++import { fieldShape, resolveRef, type Schema } from "./resolve-ref";
+ 
+ const props = defineProps<{
+   fieldSchema: Record<string, unknown>;
+@@ -207,12 +258,28 @@
+   modelValue?: unknown;
+ }>();
+ const emit = defineEmits<{ "update:modelValue": [v: unknown] }>();
+-
+-const resolved = computed(() => resolveRef(props.fieldSchema, props.rootSchema ?? {}));
++const fieldId = useId();
++const controlId = `${fieldId}-control`;
++const labelId = `${fieldId}-label`;
++const descriptionId = `${fieldId}-description`;
++
++const shape = computed(() => fieldShape(props.fieldSchema, props.rootSchema ?? {}));
++const resolved = computed(() => shape.value.schema);
++const nullable = computed(() => shape.value.nullable);
++const isSecret = computed(() => resolved.value.format === "password" || resolved.value.writeOnly === true);
++const expandedSchema = computed(() => ({ ...props.fieldSchema, "x-ui-collapsed": false }));
+ const displayTitle = computed(() => resolved.value.title || props.fieldKey);
++const controlA11y = computed(() => ({
++  id: controlId,
++  "aria-label": String(displayTitle.value),
++  "aria-labelledby": labelId,
++  "aria-describedby": resolved.value.description ? descriptionId : undefined,
++  "aria-required": props.required || undefined,
++}));
+ const placeholder = computed(() => {
++  if (isSecret.value) return props.modelValue === undefined ? "未设置" : undefined;
+   if (resolved.value.default != null) return String(resolved.value.default);
+-  return undefined;
++  return props.modelValue === undefined ? "未设置（使用默认值）" : undefined;
+ });
+ const inputType = computed(() => {
+   const fmt = resolved.value.format;
+@@ -228,13 +295,51 @@
+   set: (v) => emit("update:modelValue", v),
+ });
+ 
+-const enumOptions = computed(() => {
+-  if (Array.isArray(resolved.value.enum)) return resolved.value.enum;
+-  if (Array.isArray(resolved.value.oneOf)) {
+-    const primitive = resolved.value.oneOf.filter((o: Record<string, unknown>) => o.const !== undefined);
+-    if (primitive.length) return primitive.map((o: Record<string, unknown>) => o.const);
++type Option = { value: unknown; label: string };
++const enumOptions = computed<Option[] | null>(() => {
++  if (isSecret.value) return null;
++  if (Array.isArray(resolved.value.enum)) {
++    const titles = resolved.value["x-enum-titles"] ?? resolved.value.enumNames;
++    return resolved.value.enum.flatMap((value, index) => value === null ? [] : [{
++      value,
++      label: String(Array.isArray(titles) ? titles[index] ?? value : value),
++    }]);
++  }
++  const union = resolved.value.oneOf ?? resolved.value.anyOf;
++  if (Array.isArray(union)) {
++    const options = (union as Schema[]).map(option => resolveRef(option, props.rootSchema ?? {}));
++    if (options.length && options.every(option => Object.hasOwn(option, "const"))) {
++      return options.map(option => ({ value: option.const, label: String(option.title ?? option.const) }));
++    }
+   }
+   return null;
++});
++const enumSelection = computed({
++  get: () => {
++    const index = enumOptions.value?.findIndex(option => Object.is(option.value, props.modelValue)) ?? -1;
++    return index < 0 ? undefined : String(index);
++  },
++  set: (index: string) => emit("update:modelValue", enumOptions.value?.[Number(index)]?.value),
++});
++const modelOptions = computed(() => {
++  const options = resolved.value["x-model-options"];
++  return Array.isArray(options) ? options as { value: string; label: string }[] : null;
++});
++const defaultModelOption = "\u0000follow-default";
++const modelSelection = computed({
++  get: () => props.modelValue === undefined ? defaultModelOption : String(props.modelValue),
++  set: (value: string) => emit("update:modelValue", value === defaultModelOption ? undefined : value),
++});
++const valueState = computed({
++  get: () => props.modelValue === undefined ? "unset" : props.modelValue === null ? "null" : "value",
++  set: (state: string) => {
++    if (state === "unset") emit("update:modelValue", undefined);
++    else if (state === "null") emit("update:modelValue", null);
++    else if (props.modelValue == null) {
++      const type = resolved.value.type;
++      emit("update:modelValue", type === "object" ? {} : type === "array" ? [] : type === "boolean" ? false : type === "number" || type === "integer" ? 0 : "");
++    }
++  },
+ });
+ 
+ function castArray(v: unknown): unknown[] { return v as unknown[] }
+--- a/frontend/src/components/schema-form/OneOfField.vue
++++ b/frontend/src/components/schema-form/OneOfField.vue
+@@ -1,170 +1,105 @@
+ <template>
+   <div class="oneof-field">
+-    <div
+-      v-if="isSimple"
+-      class="simple-row"
++    <el-select
++      v-model="selectedIndex"
++      :aria-label="`${fieldTitle}：类型`"
++      style="width:100%;margin-bottom:8px"
++      @change="onTypeChange"
+     >
+-      <el-select
+-        v-model="selectedIndex"
+-        class="type-select"
+-        @change="onTypeChange"
+-      >
+-        <el-option
+-          v-for="(o, i) in resolvedOptions"
+-          :key="i"
+-          :label="labelOf(o)"
+-          :value="i"
+-        />
+-      </el-select>
+-      <el-input
+-        v-if="curType==='string'"
+-        v-model="model"
+-        class="value-input"
++      <el-option
++        v-for="(option, index) in resolvedOptions"
++        :key="index"
++        :label="optionLabel(option, index)"
++        :value="index"
+       />
+-      <el-input-number
+-        v-else-if="curType==='number'||curType==='integer'"
+-        v-model="model"
+-        :step="curType==='integer'?1:0.1"
+-        class="value-input"
+-      />
+-      <el-switch
+-        v-else-if="curType==='boolean'"
+-        v-model="model"
+-      />
+-      <el-input
+-        v-else-if="curType==='null'"
+-        model-value="null"
+-        disabled
+-        class="value-input"
+-      />
+-    </div>
+-    <div v-else>
+-      <el-select
+-        v-model="selectedIndex"
+-        style="width:100%;margin-bottom:8px"
+-        @change="onTypeChange"
+-      >
+-        <el-option
+-          v-for="(o, i) in resolvedOptions"
+-          :key="i"
+-          :label="optionLabel(o, i)"
+-          :value="i"
+-        />
+-      </el-select>
+-      <template v-if="selectedResolvedType && simpleTypes.includes(selectedResolvedType)">
+-        <el-input
+-          v-if="selectedResolvedType==='string'"
+-          v-model="model"
+-          class="value-input"
+-        />
+-        <el-input-number
+-          v-else-if="selectedResolvedType==='number'||selectedResolvedType==='integer'"
+-          v-model="model"
+-          :step="selectedResolvedType==='integer'?1:0.1"
+-          class="value-input"
+-        />
+-        <el-switch
+-          v-else-if="selectedResolvedType==='boolean'"
+-          v-model="model"
+-        />
+-        <el-input
+-          v-else-if="selectedResolvedType==='null'"
+-          model-value="null"
+-          disabled
+-          class="value-input"
+-        />
+-      </template>
+-      <el-card v-else-if="resolvedOptions[selectedIndex]">
+-        <SchemaField
+-          v-model="model"
+-          :field-schema="resolvedOptions[selectedIndex]"
+-          :root-schema="rootSchema"
+-          :field-key="fieldKey"
+-        />
+-      </el-card>
+-    </div>
++    </el-select>
++    <el-input v-if="selectedSchema?.type === 'null'" :aria-label="String(fieldTitle)" model-value="null" disabled />
++    <SchemaField
++      v-else-if="selectedSchema"
++      v-model="model"
++      :field-schema="selectedSchema"
++      :root-schema="rootSchema"
++      :field-key="fieldKey"
++    />
+   </div>
+ </template>
+ 
+ <script setup lang="ts">
+ import { computed, ref, watch } from "vue";
+ import SchemaField from "./SchemaField.vue";
+-import { resolveRef } from "./resolve-ref";
++import { resolveRef, type Schema } from "./resolve-ref";
+ 
+-const props = defineProps<{ oneOf: Record<string, unknown>[]; rootSchema?: Record<string, unknown>; fieldKey: string; modelValue?: unknown }>();
+-const emit = defineEmits<{ "update:modelValue": [v: unknown] }>();
+-
+-const simpleTypes = ["string", "number", "integer", "boolean", "null"];
+-
+-const resolvedOptions = computed(() => props.oneOf.map((o) => resolveRef(o, props.rootSchema ?? {})));
+-
+-const isSimple = computed(() => resolvedOptions.value.every(o => simpleTypes.includes(o.type as string)));
++const props = defineProps<{
++  oneOf: Schema[];
++  rootSchema?: Schema;
++  parentSchema?: Schema;
++  fieldKey: string;
++  modelValue?: unknown;
++}>();
++const emit = defineEmits<{ "update:modelValue": [value: unknown] }>();
++const fieldTitle = computed(() => props.parentSchema?.title || props.fieldKey);
++const resolvedOptions = computed(() => props.oneOf.map(option => resolveRef(option, props.rootSchema ?? {})));
+ const selectedIndex = ref(0);
+-
+-const selectedResolvedType = computed(() => resolvedOptions.value[selectedIndex.value]?.type as string | undefined);
+-const curType = computed<string | undefined>(() => {
+-  if (isSimple.value) {
+-    return resolvedOptions.value[selectedIndex.value]?.type as string | undefined;
+-  }
+-  return selectedResolvedType.value && simpleTypes.includes(selectedResolvedType.value) ? selectedResolvedType.value : undefined;
++const selectedSchema = computed(() => {
++  const option = resolvedOptions.value[selectedIndex.value];
++  if (!option) return undefined;
++  const { oneOf: _oneOf, anyOf: _anyOf, type: _type, ...annotations } = props.parentSchema ?? {};
++  return { ...option, ...annotations };
++});
++const model = computed({
++  get: () => props.modelValue,
++  set: value => emit("update:modelValue", value),
+ });
+ 
+-const model = computed({
+-  get: () => props.modelValue,
+-  set: (v) => emit("update:modelValue", v),
+-});
+-
+-function labelOf(o: Record<string, unknown>) {
+-  return o.title || (o.type === "null" ? "空" : (o.type as string));
+-}
+-
+-function optionLabel(o: Record<string, unknown>, i: number) {
+-  const t = o.type as string;
+-  if (t && simpleTypes.includes(t)) {
+-    return o.title || (t === "null" ? "空" : t);
+-  }
+-  const p = o.properties as Record<string, unknown> | undefined;
+-  const typeSchema = p?.type as Record<string, unknown> | undefined;
+-  const enumVal = (typeSchema?.enum as unknown[])?.[0] as string;
+-  return (o.title as string) || enumVal || `选项 ${i + 1}`;
+-}
+-
+-function defaultForType(t?: string) {
+-  if (t === "null") return null;
+-  if (t === "string") return "";
+-  if (t === "boolean") return false;
+-  if (t === "integer" || t === "number") return 0;
+-  return {};
++function optionLabel(option: Schema, index: number): string {
++  if (option.title) return String(option.title);
++  if (option.type === "null") return "显式空值（null）";
++  const properties = option.properties as Record<string, Schema> | undefined;
++  const discriminator = properties?.type;
++  return String(discriminator?.const ?? (discriminator?.enum as unknown[])?.[0] ?? option.type ?? `选项 ${index + 1}`);
+ }
+ 
+ function onTypeChange() {
+-  const t = curType.value || "object";
+-  emit("update:modelValue", defaultForType(t));
++  const option = resolvedOptions.value[selectedIndex.value];
++  if (!option) return;
++  if (Object.hasOwn(option, "const")) {
++    emit("update:modelValue", option.const);
++    return;
++  }
++  const properties = option.properties as Record<string, Schema> | undefined;
++  const discriminator = properties?.type;
++  const type = discriminator?.const ?? (discriminator?.enum as unknown[])?.[0];
++  const empty = option.type === "null" ? null
++    : option.type === "string" ? ""
++    : option.type === "boolean" ? false
++    : option.type === "integer" || option.type === "number" ? 0
++    : option.type === "array" ? []
++    : type !== undefined ? { type } : {};
++  emit("update:modelValue", empty);
+ }
+ 
+-watch(() => props.modelValue, () => {
+-  const v = props.modelValue;
+-  if (v === undefined) return;
+-  const vType = v === null ? "null" : typeof v;
+-  const i = resolvedOptions.value.findIndex(o => {
+-    const oType = o.type as string;
+-    if (simpleTypes.includes(oType)) {
+-      const normalized = vType === "number" && Number.isInteger(v) ? "integer" : vType;
+-      return oType === normalized;
+-    }
+-    if (oType === "array" && Array.isArray(v)) return true;
+-    if (vType === "object" && (oType === "object" || !oType) && !Array.isArray(v)) {
+-      const typeVal = (v as Record<string, unknown>)?.type as string;
+-      if (typeVal) {
+-        const typeSchema = (o.properties as Record<string, unknown>)?.type as Record<string, unknown> | undefined;
+-        const enum_ = typeSchema?.enum as string[] | undefined;
+-        if (enum_?.includes(typeVal)) return true;
+-      }
+-      return true;
+-    }
+-    return false;
+-  });
+-  if (i >= 0) selectedIndex.value = i;
++watch([() => props.modelValue, resolvedOptions], () => {
++  const value = props.modelValue;
++  if (value === undefined) return;
++  const matches = (option: Schema): boolean => {
++    if (Object.hasOwn(option, "const")) return Object.is(option.const, value);
++    if (Array.isArray(option.enum)) return option.enum.includes(value);
++    if (value === null) return option.type === "null";
++    if (Array.isArray(value)) return option.type === "array";
++    if (typeof value === "number") return option.type === "number" || option.type === "integer" && Number.isInteger(value);
++    if (typeof value !== "object") return option.type === typeof value;
++    if (option.type && option.type !== "object") return false;
++    const properties = option.properties as Record<string, Schema> | undefined;
++    const discriminator = properties?.type;
++    const type = (value as Record<string, unknown>).type;
++    if (discriminator?.const !== undefined) return discriminator.const === type;
++    if (Array.isArray(discriminator?.enum)) return discriminator.enum.includes(type);
++    return true;
++  };
++  // Keep an explicitly selected branch when more than one branch accepts the value.
++  if (resolvedOptions.value[selectedIndex.value] && matches(resolvedOptions.value[selectedIndex.value])) return;
++  const index = resolvedOptions.value.findIndex(matches);
++  if (index >= 0) selectedIndex.value = index;
+ }, { immediate: true });
+ </script>
+ 
+@@ -172,17 +107,4 @@
+ .oneof-field {
+   width: 100%;
+ }
+-.simple-row {
+-  display: flex;
+-  align-items: center;
+-  gap: 12px;
+-}
+-.type-select {
+-  width: 140px;
+-  flex-shrink: 0;
+-}
+-.value-input {
+-  flex: 1;
+-  min-width: 0;
+-}
+ </style>
+--- a/frontend/src/components/schema-form/SchemaForm.vue
++++ b/frontend/src/components/schema-form/SchemaForm.vue
+@@ -1,10 +1,18 @@
+ <template>
+   <div class="schema-form">
+-    <template v-if="schema?.properties">
++    <ArrayField
++      v-if="schema?.type === 'array'"
++      :model-value="arrayModel"
++      :items-schema="schema.items as Record<string, unknown> | undefined"
++      :root-schema="rootSchema"
++      field-key="root"
++      @update:model-value="setRoot($event)"
++    />
++    <template v-else-if="schema?.properties">
+       <SchemaField
+         v-for="(prop, key) in (schema.properties as Record<string, unknown>)"
+         :key="key"
+-        :model-value="model[key]"
++        :model-value="objectModel[key]"
+         :field-schema="prop as Record<string, unknown>"
+         :root-schema="rootSchema"
+         :field-key="String(key)"
+@@ -14,16 +22,18 @@
+     </template>
+     <ObjectField
+       v-else-if="schema?.type === 'object'"
+-      v-model="model"
++      :model-value="objectModel"
+       :object-schema="schema!"
+       :root-schema="rootSchema"
+       field-key="root"
++      @update:model-value="setRoot($event)"
+     />
+     <AdditionalPropertiesEditor
+       v-else-if="schema?.additionalProperties"
+-      v-model="model"
++      :model-value="objectModel"
+       :value-schema="typeof schema.additionalProperties === 'object' ? (schema.additionalProperties as Record<string, unknown>) : {}"
+       :root-schema="rootSchema"
++      @update:model-value="setRoot($event)"
+     />
+     <el-empty
+       v-else
+@@ -32,35 +42,43 @@
+   </div>
+ </template>
+ 
+-<script setup lang="ts">
++<script setup lang="ts" generic="T extends Record<string, unknown> | unknown[] = Record<string, unknown>">
+ import { ref, watch, computed } from "vue";
+ import SchemaField from "./SchemaField.vue";
+ import ObjectField from "./ObjectField.vue";
+ import AdditionalPropertiesEditor from "./AdditionalPropertiesEditor.vue";
++import ArrayField from "./ArrayField.vue";
+ 
+-// modelValue: record<string, any>; schema: JSON Schema object
+-const props = defineProps<{ schema?: Record<string, unknown>; modelValue?: Record<string, unknown> }>();
+-const emit = defineEmits<{ "update:modelValue": [v: Record<string, unknown>] }>();
++const props = defineProps<{ schema?: Record<string, unknown>; modelValue?: T }>();
++const emit = defineEmits<{ "update:modelValue": [v: T] }>();
+ 
+ const rootSchema = computed(() => props.schema ?? {});
+-const model = ref<Record<string, unknown>>({ ...(props.modelValue ?? {}) });
++const model = ref<Record<string, unknown> | unknown[]>(Array.isArray(props.modelValue) ? [...props.modelValue] : { ...(props.modelValue ?? {}) });
++const objectModel = computed(() => Array.isArray(model.value) ? {} : model.value);
++const arrayModel = computed(() => Array.isArray(model.value) ? model.value : []);
++
++function setRoot(value: unknown) {
++  if (Array.isArray(value) || value && typeof value === "object") {
++    model.value = value as Record<string, unknown> | unknown[];
++  }
++}
+ 
+ function setKey(key: string, value: unknown) {
+-  const next = { ...model.value };
++  const next = { ...objectModel.value };
+   if (value === undefined) delete next[key];
+   else next[key] = value;
+   model.value = next;
+ }
+ 
+ watch(() => props.modelValue, (v) => {
+-  const next = v ?? {};
++  const next = v ?? (props.schema?.type === "array" ? [] : {});
+   // 仅在内容真正变化时同步，避免与 v-model 形成无限循环
+   if (JSON.stringify(next) !== JSON.stringify(model.value)) {
+-    model.value = { ...next };
++    model.value = Array.isArray(next) ? [...next] : { ...next };
+   }
+ }, { deep: true });
+ 
+-watch(model, (v) => emit("update:modelValue", v), { deep: true });
++watch(model, (v) => emit("update:modelValue", v as T), { deep: true });
+ </script>
+ 
+ <style scoped>
+--- a/frontend/src/components/schema-form/ArrayField.vue
++++ b/frontend/src/components/schema-form/ArrayField.vue
+@@ -17,11 +17,12 @@
+       <div class="add-row">
+         <el-input
+           v-model="newValue"
++          :aria-label="`${fieldKey}：新项目`"
+           :placeholder="`添加 ${itemType}`"
+           style="width: 180px"
+           @keyup.enter="addPrimitive"
+         />
+-        <el-button @click="addPrimitive">
++        <el-button :aria-label="`${fieldKey}：添加项目`" @click="addPrimitive">
+           添加
+         </el-button>
+       </div>
+@@ -32,6 +33,8 @@
+         v-for="(_, i) in model"
+         :key="i"
+         style="margin-bottom: 8px"
++        role="group"
++        :aria-label="`${fieldKey}：项目 ${i + 1}`"
+       >
+         <template #header>
+           <div class="card-header">
+@@ -40,6 +43,7 @@
+               text
+               type="danger"
+               size="small"
++              :aria-label="`${fieldKey}：删除项目 ${i + 1}`"
+               @click="remove(i)"
+             >
+               删除
+@@ -54,7 +58,7 @@
+           @update:model-value="setItem(i, $event)"
+         />
+       </el-card>
+-      <el-button @click="addObject">
++      <el-button :aria-label="`${fieldKey}：添加项目`" @click="addObject">
+         添加项目
+       </el-button>
+     </div>
+@@ -64,6 +68,8 @@
+         v-for="(_, i) in model"
+         :key="i"
+         style="margin-bottom: 8px"
++        role="group"
++        :aria-label="`${fieldKey}：项目 ${i + 1}`"
+       >
+         <template #header>
+           <div class="card-header">
+@@ -72,6 +78,7 @@
+               text
+               type="danger"
+               size="small"
++              :aria-label="`${fieldKey}：删除项目 ${i + 1}`"
+               @click="remove(i)"
+             >
+               删除
+@@ -86,7 +93,7 @@
+           @update:model-value="setItem(i, $event)"
+         />
+       </el-card>
+-      <el-button @click="addUnion">
++      <el-button :aria-label="`${fieldKey}：添加项目`" @click="addUnion">
+         添加项目
+       </el-button>
+     </div>
+@@ -94,6 +101,7 @@
+     <el-input
+       v-else
+       v-model="jsonText"
++      :aria-label="`${fieldKey}：JSON 数组`"
+       type="textarea"
+       :rows="4"
+     />
+--- a/frontend/src/components/schema-form/ObjectField.vue
++++ b/frontend/src/components/schema-form/ObjectField.vue
+@@ -57,6 +57,7 @@
+     <el-input
+       v-else
+       v-model="jsonText"
++      :aria-label="`${objectSchema.title || fieldKey}：JSON 对象`"
+       type="textarea"
+       :rows="4"
+     />
+--- a/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
++++ b/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
+@@ -10,11 +10,14 @@
+       v-for="(v, k) in extra"
+       :key="String(k)"
+       style="margin-bottom: 8px"
++      role="group"
++      :aria-label="`属性 ${String(k)}`"
+     >
+       <template #header>
+         <div class="card-header">
+           <el-input
+             v-model="renameMap[String(k)]"
++            :aria-label="`${String(k)}：属性名`"
+             placeholder="属性名"
+             style="width: 180px"
+             size="small"
+@@ -24,6 +27,7 @@
+             text
+             type="danger"
+             size="small"
++            :aria-label="`删除属性 ${String(k)}`"
+             @click="remove(String(k))"
+           >
+             删除
+@@ -41,12 +45,14 @@
+       <el-input
+         v-else
+         :model-value="model[String(k)]"
++        :aria-label="`${String(k)}：属性值`"
+         @update:model-value="setValue(String(k), $event)"
+       />
+     </el-card>
+     <div class="add-row">
+       <el-input
+         v-model="newKey"
++        aria-label="新属性名"
+         placeholder="新属性名"
+       />
+       <el-button @click="add">
+--- a/frontend/src/components/config/DualConfigEditor.vue
++++ b/frontend/src/components/config/DualConfigEditor.vue
+@@ -1,6 +1,6 @@
+ <template>
+   <div class="dual-editor">
+-    <el-radio-group v-model="view">
++    <el-radio-group v-model="view" aria-label="配置编辑方式">
+       <el-radio-button value="form">
+         表单
+       </el-radio-button>
+@@ -9,7 +9,7 @@
+       </el-radio-button>
+     </el-radio-group>
+     <el-alert
+-      v-if="codeInvalid && view==='form'"
++      v-if="codeInvalid"
+       type="warning"
+       :title="t('config.code_invalid_note')"
+       :closable="false"
+@@ -32,60 +32,90 @@
+ import SchemaForm from "@/components/schema-form/SchemaForm.vue";
+ import { useI18n } from "vue-i18n";
+ 
+-const props = defineProps<{ schema: Record<string, unknown>; modelValue: Record<string, unknown>; lang?: "json" | "yaml" }>();
+-const emit = defineEmits<{ "update:modelValue": [v: Record<string, unknown>] }>();
++type ConfigData = Record<string, unknown> | unknown[];
++const props = defineProps<{ schema: Record<string, unknown>; modelValue: ConfigData; lang?: "json" }>();
++const emit = defineEmits<{
++  "update:modelValue": [v: ConfigData];
++  validityChange: [valid: boolean];
++  dirtyChange: [dirty: boolean];
++}>();
+ const { t } = useI18n();
+ const view = ref<"form" | "code">("form");
+-const formData = ref<Record<string, unknown>>(props.modelValue ?? {});
++const formData = ref<ConfigData>(props.modelValue ?? (props.schema.type === "array" ? [] : {}));
+ const codeInvalid = ref(false);
+ const monacoHost = ref<HTMLElement>();
+ let editor: monaco.editor.IStandaloneCodeEditor | null = null;
++let syncingCode = false;
++let codeSubscription: monaco.IDisposable | undefined;
+ 
+ watch(formData, (v) => emit("update:modelValue", v), { deep: true });
+ 
+ // 外部加载/保存后同步表单；代码视图下不覆盖用户正在编辑的文本
+ watch(() => props.modelValue, (v) => {
+   if (view.value === "code") return;
+-  const next = v ?? {};
++  const next = v ?? (props.schema.type === "array" ? [] : {});
+   if (JSON.stringify(next) !== JSON.stringify(formData.value)) {
+     formData.value = next;
+   }
+ }, { deep: true });
+ 
+-// 离开代码视图 → 解析覆盖表单
+-watch(view, (v, old) => {
+-  if (old === "code" && v === "form" && editor) {
+-    try {
+-      const parsed = props.lang === "yaml" ? parseYaml(editor.getValue()) : JSON.parse(editor.getValue());
+-      formData.value = parsed;
+-      codeInvalid.value = false;
+-    } catch { codeInvalid.value = true; }
++function readCode(): boolean {
++  if (!editor) return true;
++  try {
++    const parsed: unknown = JSON.parse(editor.getValue());
++    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) !== (props.schema.type === "array")) {
++      throw new TypeError("配置根节点类型与 schema 不符");
++    }
++    formData.value = parsed as ConfigData;
++    codeInvalid.value = false;
++    emit("validityChange", true);
++    emit("dirtyChange", false);
++    return true;
++  } catch {
++    codeInvalid.value = true;
++    emit("validityChange", false);
++    emit("dirtyChange", true);
++    return false;
+   }
+-  if (v === "code") {
+-    // 表单 → 代码：以表单序列化覆盖代码内容
+-    nextTick(() => syncMonaco());
++}
++
++watch(view, (value, old) => {
++  if (old === "code" && value === "form" && !readCode()) {
++    view.value = "code";
++    return;
+   }
++  if (value === "code" && !codeInvalid.value) nextTick(syncMonaco);
+ });
+-
+-function parseYaml(s: string) { /* 用 js-yaml 或简陋解析；首版仅 JSON，YAML 见 §6.3 后续 */
+-  return JSON.parse(s);
+-}
+ 
+ function syncMonaco() {
+   if (!editor) return;
+-  const text = JSON.stringify(formData.value, null, 2);
+-  editor.setValue(text);
++  syncingCode = true;
++  try {
++    editor.setValue(JSON.stringify(formData.value, null, 2));
++  } finally {
++    syncingCode = false;
++  }
++  codeInvalid.value = false;
++  emit("validityChange", true);
++  emit("dirtyChange", false);
+ }
+ 
+ onMounted(() => {
+   if (!monacoHost.value) return;
+   editor = monaco.editor.create(monacoHost.value, {
+     value: JSON.stringify(formData.value, null, 2),
+-    language: props.lang === "yaml" ? "yaml" : "json",
++    language: "json",
++    ariaLabel: "JSON 配置代码",
+     automaticLayout: true,
+   });
++  codeSubscription = editor.onDidChangeModelContent(() => {
++    if (!syncingCode) readCode();
++  });
+ });
+-onBeforeUnmount(() => editor?.dispose());
++onBeforeUnmount(() => {
++  codeSubscription?.dispose();
++  editor?.dispose();
++});
+ </script>
+ <style scoped>
+ .dual-editor { display: flex; flex-direction: column; gap: 12px; }
+--- a/frontend/src/components/settings/MetaSettings.vue
++++ b/frontend/src/components/settings/MetaSettings.vue
+@@ -4,15 +4,17 @@
+     class="meta-card"
+   >
+     <template #header>
+-      <div
++      <button
++        type="button"
+         class="card-header collapsible"
++        :aria-expanded="open"
+         @click="open = !open"
+       >
+         <span>元数据设置</span>
+         <el-icon :class="{ 'is-reverse': open }">
+           <ArrowUpBold />
+         </el-icon>
+-      </div>
++      </button>
+     </template>
+     <div v-show="open">
+       <SchemaForm
+@@ -31,7 +33,7 @@
+ import SchemaForm from "@/components/schema-form/SchemaForm.vue";
+ 
+ const props = defineProps<{ schema: Record<string, unknown> | null; modelValue: Record<string, unknown> }>();
+-const open = ref(true);
++const open = ref(false);
+ const emit = defineEmits<{ "update:modelValue": [value: Record<string, unknown>] }>();
+ const { t } = useI18n();
+ 
+@@ -61,6 +63,12 @@
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
++  width: 100%;
++  padding: 0;
++  border: 0;
++  background: transparent;
++  color: inherit;
++  font: inherit;
+ }
+ .collapsible {
+   cursor: pointer;
+--- a/src/entari_plugin_webui/services/config_ops.py
++++ b/src/entari_plugin_webui/services/config_ops.py
+@@ -211,6 +211,11 @@
+         if isinstance(key, str) and key.startswith("$"):
+             out[key] = value
+             continue
++        # The form never materializes defaults. A submitted null is an explicit choice,
++        # not a missing value, even when the effective default is also None.
++        if value is None:
++            out[key] = None
++            continue
+         if key not in raw:
+             nested_effective = effective.get(key)
+             if _is_mapping(value) and _is_mapping(nested_effective):
+--- a/src/entari_plugin_webui/services/config_service.py
++++ b/src/entari_plugin_webui/services/config_service.py
+@@ -28,6 +28,7 @@
+ )
+ from . import config_ops
+ from .plugin_service import _fragment_parts, _relative_key
++from .schema_presentation import present_schema
+ 
+ _save_lock = asyncio.Lock()
+ 
+@@ -437,7 +438,28 @@
+ }
+ 
+ 
++def _model_options() -> list[dict[str, str]]:
++    """Project only configured names and aliases; never return provider credentials."""
++    plug = _resolve_plugin("entari_plugin_llm") or _resolve_plugin("llm")
++    section = f"plugins:{plug.id}" if plug is not None else "plugins:llm"
++    raw = read_section(EntariConfig.instance, section)
++    models = raw.get("models", []) if isinstance(raw, dict) else []
++    if not isinstance(models, list):
++        return []
++    options: dict[str, str] = {}
++    for model in models:
++        if not isinstance(model, dict) or not isinstance(model.get("name"), str) or not model["name"]:
++            continue
++        name = model["name"]
++        alias = model.get("alias")
++        options.setdefault(name, f"{alias}（{name}）" if isinstance(alias, str) and alias else name)
++        if isinstance(alias, str) and alias:
++            options.setdefault(alias, f"{alias}（别名 → {name}）")
++    return [{"value": value, "label": label} for value, label in options.items()]
++
++
+ def get_schema_for_section(section: str) -> dict[str, Any]:
++    kind = "basic" if section == "basic" else None
+     if section == "basic":
+         schema = config_model_schema(BasicConfig, ref_root="/")
+     elif section == "adapters":
+@@ -449,6 +471,8 @@
+         plug = _resolve_plugin(key)
+         if plug is None:
+             raise ConfigSectionNotFound(message=f"Plugin not found: {key}")
++        if plug.id == "entari_plugin_llm" or plug._config_key in ("llm", "entari_plugin_llm"):
++            kind = "llm"
+         relative = _relative_key(plug)
+         if relative is None or plug.id.startswith("$"):
+             schema = plugin_config_schema(plug, ref_root="/")
+@@ -472,4 +496,6 @@
+                 update_schema(schema, plug._config_key, "/", parts, record.fragment, record.replace)
+     else:
+         raise ConfigSectionNotFound(message=f"Section not found: {section}")
+-    return {"schema": schema}
++    # No section-only cache: plugin reload/schema fragments and model catalogue changes
++    # are reflected by the next authenticated schema request.
++    return {"schema": present_schema(schema, kind=kind, model_options=_model_options())}
+--- /dev/null
++++ b/src/entari_plugin_webui/services/schema_presentation.py
+@@ -0,0 +1,180 @@
++"""Presentation-only annotations over Entari's authoritative config schemas.
++
++No config values, defaults, validation rules or plugin-specific project schema are
++synthesized here. In particular, project Pydantic models own their Chinese labels.
++"""
++from __future__ import annotations
++
++from copy import deepcopy
++from typing import Any
++
++
++_BASIC_FIELDS = {
++    "network": "平台连接（Satori）", "ignore_self_message": "忽略自身消息",
++    "skip_req_missing": "跳过缺少依赖的监听器", "log": "日志",
++    "prefix": "命令前缀", "nickname": "机器人昵称", "cmd_count": "命令数量上限",
++    "external_dirs": "插件搜索目录", "schema": "生成配置 Schema",
++    "check_metadata": "检查插件元数据", "str_as_message": "将字符串转换为消息",
++    "superusers": "超级用户",
++}
++_CONNECTION_FIELDS = {
++    "type": "连接类型", "host": "服务器地址", "port": "服务器端口",
++    "path": "接口路径", "secure": "启用 TLS", "token": "鉴权令牌",
++    "timeout": "连接超时（秒）", "server_host": "目标服务器地址",
++    "server_port": "目标服务器端口", "server_path": "目标接口路径",
++}
++_LLM_FIELDS = {
++    "api_key": "默认 API 密钥", "base_url": "默认 API 地址", "prompt": "默认提示词",
++    "skills": "原生技能", "models": "模型列表", "tools": "原生工具配置",
++    "history_limit": "历史会话数量上限", "group_context_limit": "群聊上下文条数",
++    "max_tool_calls_from_history": "历史工具调用数量上限",
++    "chance_of_full_chat": "原生群聊完整对话概率", "memory": "原生长期记忆",
++    "session_ttl_days": "空闲会话保留天数", "strip_history_media": "移除历史媒体链接",
++    "silent_reply": "允许原生静默结束",
++}
++_SCOPED_MODEL_FIELDS = {
++    "name": "模型名称（实际请求 ID）", "alias": "模型别名", "provider": "提供方",
++    "vision": "支持图片输入", "api_key": "API 密钥", "base_url": "API 地址",
++    "prompt": "模型提示词", "skills": "模型技能", "extra": "额外请求参数",
++}
++_NATIVE_DEFINITIONS = {
++    "basic": {
++        "WebsocketsInfo": ("WebSocket 连接", _CONNECTION_FIELDS),
++        "WebhookInfo": ("Webhook 连接", _CONNECTION_FIELDS),
++        "LogInfo": ("日志", {
++            "level": "日志级别", "ignores": "忽略的日志来源", "save": "文件日志",
++            "rich_error": "格式化错误信息", "short_level": "使用简短日志级别",
++        }),
++        "LogSaveInfo": ("文件日志", {
++            "rotation": "轮转条件", "compression": "压缩格式", "colorize": "保留颜色",
++        }),
++    },
++    "llm": {
++        "ScopedModel": ("模型服务", _SCOPED_MODEL_FIELDS),
++        "SkillConfig": ("技能", {"name": "技能名称或路径", "mode": "加载方式"}),
++        "MemoryConfig": ("原生长期记忆", {
++            "enabled": "启用原生长期记忆", "mode": "提取方式", "model": "记忆提取模型",
++            "max_memories": "注入记忆数量上限",
++        }),
++        "Chance": ("群聊概率规则", {
++            "value": "参与概率", "platform": "平台", "channel": "频道列表",
++        }),
++    },
++}
++_BASIC_ADVANCED = {
++    "log", "skip_req_missing", "cmd_count", "external_dirs", "schema", "check_metadata", "str_as_message",
++}
++_LLM_ADVANCED = {
++    "tools", "skills", "history_limit", "group_context_limit", "max_tool_calls_from_history",
++    "chance_of_full_chat", "memory", "session_ttl_days", "strip_history_media", "silent_reply",
++}
++_SECRET_KEYS = {"api_key", "token", "password", "access_token", "cookie", "cred", "role_token", "secret"}
++_META_TITLES = {
++    "$disable": "禁用表达式", "$optional": "可选插件", "$priority": "加载优先级",
++    "$filter": "事件过滤表达式", "$files": "原生外部插件配置文件", "$prelude": "预加载插件",
++    "$prefix": "插件名称前缀", "$path": "适配器模块路径",
++}
++
++
++def _label_properties(node: dict[str, Any], titles: dict[str, str], advanced: set[str] | frozenset[str] = frozenset()) -> None:
++    properties = node.get("properties", {})
++    if not isinstance(properties, dict):
++        return
++    for name, title in titles.items():
++        field = properties.get(name)
++        if isinstance(field, dict):
++            field["title"] = title
++            if name in advanced:
++                field.setdefault("x-ui-collapsed", True)
++
++
++def _string_field(node: dict[str, Any]) -> bool:
++    if node.get("type") == "string":
++        return True
++    if isinstance(node.get("type"), list) and "string" in node["type"]:
++        return True
++    return any(
++        isinstance(option, dict) and _string_field(option)
++        for keyword in ("anyOf", "oneOf") for option in node.get(keyword, [])
++    )
++
++
++def _enum_titles(node: dict[str, Any], titles: dict[str, str]) -> None:
++    values = node.get("enum")
++    if isinstance(values, list):
++        node["x-enum-titles"] = [titles.get(str(value), str(value)) for value in values]
++
++
++def _secret_control(node: dict[str, Any]) -> None:
++    node["format"] = "password"
++    node["writeOnly"] = True
++    node.pop("default", None)
++    node.pop("examples", None)
++    for keyword in ("anyOf", "oneOf"):
++        for child in node.get(keyword, []):
++            if isinstance(child, dict) and _string_field(child):
++                _secret_control(child)
++
++
++def present_schema(
++    source: dict[str, Any], *, kind: str | None, model_options: list[dict[str, str]],
++) -> dict[str, Any]:
++    """Return an uncached schema copy; only model names/aliases enter option metadata."""
++    schema = deepcopy(source)
++    if kind == "basic":
++        schema["title"] = "基础配置"
++        _label_properties(schema, _BASIC_FIELDS, _BASIC_ADVANCED)
++    elif kind == "llm":
++        schema["title"] = "模型服务（原生 LLM）"
++        _label_properties(schema, _LLM_FIELDS, _LLM_ADVANCED)
++    definitions = _NATIVE_DEFINITIONS.get(kind or "", {})
++
++    def visit(node: dict[str, Any], definition: str | None = None) -> None:
++        if definition in definitions:
++            title, fields = definitions[definition]
++            node["title"] = title
++            _label_properties(node, fields)
++        properties = node.get("properties", {})
++        if isinstance(properties, dict):
++            for name, field in properties.items():
++                if not isinstance(field, dict):
++                    continue
++                if name in _META_TITLES:
++                    field["title"] = _META_TITLES[name]
++                if name.startswith("$") and name != "$path":
++                    field.setdefault("x-ui-collapsed", True)
++                is_secret = name in _SECRET_KEYS or name.endswith(("_api_key", "_password", "_secret", "_token"))
++                if is_secret and _string_field(field):
++                    # Never expose credential defaults through placeholders/schema caches.
++                    _secret_control(field)
++                if (name == "prompt" or name.endswith("_prompt")) and _string_field(field):
++                    field.setdefault("format", "textarea")
++                model_reference = field.get("x-model-reference", name == "model" or name.endswith("_model"))
++                if model_reference and _string_field(field):
++                    field["x-model-options"] = model_options
++                    field.setdefault("x-model-default", True)
++                if kind == "llm" and definition == "ScopedModel" and name == "extra":
++                    field.setdefault("x-ui-collapsed", True)
++                if kind == "llm" and name == "mode":
++                    if definition == "SkillConfig":
++                        _enum_titles(field, {"auto": "按需加载", "always": "始终注入"})
++                    elif definition == "MemoryConfig":
++                        _enum_titles(field, {"auto": "自动提取", "agentic": "模型主动管理"})
++                visit(field)
++        for keyword in ("$defs", "definitions"):
++            children = node.get(keyword, {})
++            if isinstance(children, dict):
++                for name, child in children.items():
++                    if isinstance(child, dict):
++                        visit(child, name)
++        for keyword in ("items", "additionalProperties", "contains", "not", "if", "then", "else"):
++            child = node.get(keyword)
++            if isinstance(child, dict):
++                visit(child)
++        for keyword in ("oneOf", "anyOf", "allOf", "prefixItems"):
++            for child in node.get(keyword, []):
++                if isinstance(child, dict):
++                    visit(child)
++
++    visit(schema)
++    return schema

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from copy import copy
-from typing import TypeVar, Protocol
+from copy import deepcopy
+from typing import TypeVar, Protocol, cast
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from collections.abc import Iterator
+
+from entari_plugin_llm.config import ScopedModel, get_model_config
 
 
 class NamedModel(Protocol):
@@ -37,7 +39,7 @@ def main_model_scope() -> Iterator[None]:
 def pin_main_model(model: _Model) -> _Model:
     state = _CURRENT.get()
     if state is not None:
-        state.value = copy(model)
+        state.value = deepcopy(model)
     return model
 
 
@@ -48,6 +50,12 @@ def current_main_model(name: str | None) -> NamedModel | None:
     model = state.value
     if name is not None and name not in (model.name, getattr(model, "alias", None)):
         return None
-    # The upstream resolver returns a fresh model too. Preserve that contract;
-    # model hot updates replace, rather than mutate, nested request parameters.
-    return copy(model)
+    return deepcopy(model)
+
+
+def resolve_model_snapshot(name: str | None = None, channel_id: str = "$default") -> ScopedModel:
+    """Resolve once without sharing nested provider settings with live config."""
+    current = current_main_model(name)
+    if current is not None:
+        return cast(ScopedModel, current)
+    return deepcopy(get_model_config(name, channel_id))

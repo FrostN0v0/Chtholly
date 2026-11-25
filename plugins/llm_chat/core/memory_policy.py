@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from datetime import datetime
-from dataclasses import replace, dataclass
+from dataclasses import field, replace, dataclass
 from collections.abc import Sequence
 
 from .profile import cosine_similarity
@@ -16,6 +16,7 @@ class ProfileFactData(TypedDict):
     value: str
     confidence: float
     aliases: list[str]
+    provenance: NotRequired[dict[str, object]]
 
 
 @dataclass(slots=True, frozen=True)
@@ -29,6 +30,7 @@ class ProfileFactCandidate:
     updated_at: datetime | None
     embedding: list[float] | None
     alias_keys: tuple[str, ...] = ()
+    provenance: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass(slots=True, frozen=True)
@@ -38,6 +40,7 @@ class MemoryCandidate:
     importance: float
     created_at: datetime | None
     embedding: list[float] | None
+    provenance: dict[str, object] = field(default_factory=dict)
 
 
 def normalize_prompt_text(text: str) -> str:
@@ -228,19 +231,22 @@ def select_relevant_memories(
     )
 
     selected: list[MemoryCandidate] = []
-    selected_texts: set[str] = set()
+    selected_texts: set[tuple[str, object]] = set()
     for memory, _ in ranked:
         normalized_text = normalize_prompt_text(memory.text)
-        if normalized_text in selected_texts:
+        kind = memory.provenance.get("temporal_kind", "unknown")
+        identity = (normalized_text, kind)
+        if identity in selected_texts:
             continue
         if any(
             (similarity := _embedding_similarity(memory.embedding, existing.embedding)) is not None
+            and memory.provenance.get("temporal_kind", "unknown") == existing.provenance.get("temporal_kind", "unknown")
             and similarity >= dedup_similarity
             for existing in selected
         ):
             continue
         selected.append(memory)
-        selected_texts.add(normalized_text)
+        selected_texts.add(identity)
         if len(selected) >= limit:
             break
     return selected

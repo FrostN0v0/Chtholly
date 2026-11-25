@@ -88,7 +88,7 @@ class ChunkStream(httpx.AsyncByteStream):
 
 @pytest.mark.parametrize(
     ("raw", "threshold", "allowed"),
-    [(0, 0, True), (0, 0.001, False), (2.999, 75, False), (3, 75, True), (4, 100, True)],
+    [(0, -1, True), (0, 0, True), (0, 0.001, False), (2.999, 75, False), (3, 75, True), (4, 100, True), (4, 101, False)],
 )
 def test_threshold_is_inclusive_scaled_weighted_score_not_confidence(raw, threshold, allowed):
     score = SpeechScore(raw_score=raw, confidence=0.0)
@@ -156,14 +156,17 @@ def test_context_exact_bound_is_preserved_without_silent_truncation():
     assert result.context == context
 
 
-@pytest.mark.parametrize(("threshold", "timeout"), [(0, 0.001), (100, 30), (Fraction(151, 2), Fraction(1, 2))])
-def test_finite_numeric_settings_accept_exact_boundaries(threshold, timeout):
+@pytest.mark.parametrize(
+    ("threshold", "timeout"),
+    [(0, 0), (-1, -1), (101, 300), (0, 0.001), (100, 30), (Fraction(151, 2), Fraction(1, 2))],
+)
+def test_finite_numeric_settings_preserve_administrator_values(threshold, timeout):
     assert validate_speech_settings(threshold, timeout) == (float(threshold), float(timeout))
 
 
 @pytest.mark.parametrize(
     "invalid",
-    [True, False, None, "75", "private-setting", [], {}, complex(1, 2), float("nan"), float("inf"), -1, 101, 10**1000],
+    [True, False, None, "75", "private-setting", [], {}, complex(1, 2), float("nan"), float("inf"), 10**1000],
 )
 def test_threshold_rejection_is_value_free(invalid):
     with pytest.raises(ValueError, match="companion speech") as raised:
@@ -172,9 +175,9 @@ def test_threshold_rejection_is_value_free(invalid):
 
 
 @pytest.mark.parametrize(
-    "invalid", [True, False, None, "5", 0, -0.0, -1, 30.001, float("nan"), float("-inf"), 10**1000]
+    "invalid", [True, False, None, "5", float("nan"), float("-inf"), 10**1000]
 )
-def test_timeout_rejects_nonpositive_nonfinite_or_overlong_deadlines(invalid):
+def test_timeout_rejects_only_invalid_numeric_representations(invalid):
     with pytest.raises(ValueError, match="^Invalid companion speech numeric setting$"):
         validate_speech_settings(75, invalid)
 
@@ -358,6 +361,26 @@ async def test_official_wire_contract_isolates_reused_client_personas_from_untru
     for value in (PERSONA.name, PERSONA.prompt, PERSONA.appearance, *PERSONA.aliases):
         assert value not in payloads[1]["questions"][0]["instructions"]
     assert KEY not in repr(client)
+
+
+@pytest.mark.parametrize("timeout", [31.0, 300.0])
+async def test_client_passes_long_administrator_timeout_to_http(decisions_module, timeout):
+    requests = []
+
+    def receive(request):
+        requests.append(request)
+        return httpx.Response(200, json=_response())
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(receive), trust_env=False) as http:
+        client = decisions_module.DecisionsClient(client=http)
+        try:
+            assert await client.evaluate(
+                api_key=KEY, evidence={"incoming": []}, persona=PERSONA, timeout=timeout
+            ) == SpeechScore(3, 0.8)
+        finally:
+            await client.aclose()
+    assert len(requests) == 1
+    assert requests[0].extensions["timeout"] == dict.fromkeys(("connect", "read", "write", "pool"), timeout)
 
 
 @pytest.mark.parametrize("status", [301, 307, 400, 401, 403, 404, 429, 500, 503])
@@ -556,9 +579,7 @@ async def test_external_cancellation_propagates_without_conversion_or_retry(deci
         {"api_key": "  private-key  "},
         {"api_key": "private\r\nkey"},
         {"api_key": None},
-        {"timeout": 0},
         {"timeout": True},
-        {"timeout": 31},
         {"evidence": {"object": object()}},
         {"evidence": {"incoming": "x" * MAX_SPEECH_EVIDENCE_CHARS}},
         {"persona": None},

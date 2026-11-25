@@ -1,4 +1,4 @@
-"""Safe native WebUI saves with model hot updates and managed restart fallback."""
+"""Safe native configuration-set saves and verified process application."""
 
 from __future__ import annotations
 
@@ -15,18 +15,20 @@ if plug is not None:
 
     from .api import install_api
     from .control import file_digest
-    from .serializer import install_dumper
+    from utils.webui_config_core.native_save import BASELINE_ATTRIBUTE, install_save_guard
 
     metadata(
         name="webui_config_apply",
         author=[{"name": "FrostN0v0"}],
         version="0.1.0",
-        description="Safe WebUI saves with atomic model hot updates and verified restart fallback",
+        description="Native configuration-set CAS saves with health-verified restart",
         role=PluginRole.UTILITY,
     )
     app = get_asgi()
     if not isinstance(app, FastAPI):
         raise RuntimeError("Config apply requires entari-plugin-webui to own the FastAPI application")
-    running_sha256 = file_digest(EntariConfig.instance.path)
-    plugin.collect_disposes(install_dumper())
+    live = EntariConfig.instance
+    baseline = getattr(live, BASELINE_ATTRIBUTE, None)
+    running_sha256 = baseline.digest if baseline is not None else file_digest(live.path, env_vars=live.env_vars)
+    plugin.collect_disposes(install_save_guard())
     plugin.collect_disposes(install_api(app, running_sha256))

@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from dataclasses import replace, dataclass
 from collections.abc import Iterable
 
+from ..core.image_origin import MAX_RECEIPT_IMAGES
+
 from satori.parser import Element as RawElement, parse
 from satori.element import Text, Quote
 
@@ -61,7 +63,9 @@ def _attribute(element: object, name: str) -> object:
     return element.attrs.get(name) if isinstance(element, RawElement) else getattr(element, name, None)
 
 
-def project(elements: Iterable[object], *, reply_to: str = "", no_save: bool = False) -> MessageProjection:
+def project(
+    elements: Iterable[object], *, reply_to: str = "", no_save: bool = False, image_sources: list[str] | None = None,
+) -> MessageProjection:
     parts: list[str] = []
     image_count = 0
     native_reply = reply_to
@@ -81,7 +85,12 @@ def project(elements: Iterable[object], *, reply_to: str = "", no_save: bool = F
             elif tag in {"img", "image"}:
                 image_count += 1
                 parts.append("[Image]")
-                native_hash.update(str(_attribute(element, "src") or "").encode())
+                source = _attribute(element, "src")
+                if image_sources is not None and not isinstance(element, RawElement):
+                    source = getattr(element, "_attrs", {}).get("src", source)
+                if image_sources is not None and len(image_sources) < MAX_RECEIPT_IMAGES:
+                    image_sources.append(source if isinstance(source, str) else "")
+                native_hash.update(str(source or "").encode())
             elif tag == "at":
                 parts.append("@" + safe_text(_attribute(element, "name") or "member"))
                 native_hash.update(
@@ -108,9 +117,9 @@ def project(elements: Iterable[object], *, reply_to: str = "", no_save: bool = F
     return MessageProjection(content, image_count, native_reply, forbidden, fingerprint)
 
 
-def receipt_projection(content: str) -> MessageProjection:
+def receipt_projection(content: str, *, image_sources: list[str] | None = None) -> MessageProjection:
     # Parse protocol syntax directly: typed reconstruction is unnecessary and can
     # reject valid boolean attributes such as a merged-forward message's flag.
     if content:
-        return project(parse(content))
+        return project(parse(content), image_sources=image_sources)
     return replace(project([Text("[已确认发送；协议未返回消息正文]")]), content_available=False)

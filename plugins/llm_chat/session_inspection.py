@@ -39,20 +39,18 @@ def _preview(value: object, limit: int = 400) -> str:
 
 
 def _nested_user_content_expr(payload: ColumnElement[object], *, preview_chars: int | None = 401) -> ColumnElement[str]:
-    """Extract nested serialized content with an optional SQL preview bound."""
-    current = func.json_extract(payload, "$.content")
-    for depth in range(4):
-        safe = case((func.json_valid(current) == 1, current), else_=literal("{}"))
-        if depth:
-            safe = case(
-                (func.json_extract(payload, "$.input_format") == "structured_user_turn", literal("{}")),
-                else_=safe,
-            )
-        extracted = func.json_extract(safe, "$.content")
-        current = case(
-            (func.json_type(safe, "$.content") == "text", extracted),
-            else_=current,
+    """Unwrap at most four levels without exponentially repeating JSON parsing."""
+    remaining = case((func.json_extract(payload, "$.input_format") == "structured_user_turn", 1), else_=4)
+    content = select(
+        func.json_extract(payload, "$.content").label("content"), remaining.label("remaining"),
+    ).correlate(AgentEvent).cte(recursive=True, nesting=True)
+    safe = case((func.json_valid(content.c.content) == 1, content.c.content), else_=literal("{}"))
+    content = content.union_all(
+        select(func.json_extract(safe, "$.content"), content.c.remaining - 1).where(
+            content.c.remaining > 0, func.json_type(safe, "$.content") == "text",
         )
+    )
+    current = select(content.c.content).order_by(content.c.remaining).limit(1).scalar_subquery()
     return current if preview_chars is None else func.substr(current, 1, preview_chars)
 
 

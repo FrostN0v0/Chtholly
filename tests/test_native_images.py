@@ -19,6 +19,7 @@ if not hasattr(EntariConfig, "instance"):
     )
 
 from entari_plugin_database import Base
+from entari_plugin_llm.config import ScopedModel
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from plugins.llm_chat import generation
@@ -49,6 +50,13 @@ async def native_resources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> A
     root = tmp_path / "work-blobs"
     original_root = blobs.resource_root
     monkeypatch.setattr(resource_store, "get_session", factory)
+    monkeypatch.setattr(
+        "utils.llm_model_core.snapshot.get_model_config",
+        lambda *_args, **_kwargs: ScopedModel(
+            name="image-probe", provider="openai-compatible", vision=True,
+            api_key="synthetic-image-probe-key", base_url="https://provider.invalid/v1", extra={},
+        ),
+    )
     monkeypatch.setattr(blobs, "resource_root", lambda override=None: original_root(override or root))
     monkeypatch.setattr(resource_store, "resource_root", lambda override=None: original_root(override or root))
     async with engine.begin() as connection:
@@ -106,7 +114,7 @@ class _Session:
                 )
             ]
         ),
-        SimpleNamespace(_run_output=SimpleNamespace(images=[AgnoImage(content=_PNG_BYTES)])),
+        SimpleNamespace(images=[AgnoImage(content=_PNG_BYTES)]),
     ],
 )
 def test_native_image_sources_survive_provider_and_agno_boundaries(response: object) -> None:
@@ -167,11 +175,11 @@ async def test_native_output_requires_tool_enabled_confirmation(
         await _send_msg(cast(Session, session), [{"type": "media", "media_ref": prepared[0]["media_ref"]}])
         return SimpleNamespace(content="[END_OF_RESPONSE]")
 
-    async def unexpected_finalizer(**_kwargs: Any) -> None:
+    async def unexpected_finalizer(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("Native media confirmation requires tool access")
 
     monkeypatch.setattr(generation, "llm", SimpleNamespace(generate=generate))
-    monkeypatch.setattr(generation.litellm, "acompletion", unexpected_finalizer)
+    monkeypatch.setattr(generation, "strict_generate", unexpected_finalizer)
     with native_image_delivery_scope(lambda response: turn.prepare_model_images(cast(Session, session), response)):
         response = await generation.generate_chat_response(
             [{"role": "user", "content": user_text}],
@@ -205,7 +213,7 @@ async def test_prepared_native_image_follows_model_order_in_one_history_row(nati
     history: list[str] = []
     state = DeliveryState()
     turn = _turn(state, history)
-    response = SimpleNamespace(_run_output=SimpleNamespace(images=[AgnoImage(content=_PNG_BYTES)]))
+    response = SimpleNamespace(images=[AgnoImage(content=_PNG_BYTES)])
 
     with (
         llm_chat_delivery_scope(state),

@@ -8,6 +8,7 @@ from pathlib import Path
 from datetime import UTC, datetime
 from contextlib import contextmanager
 from contextvars import ContextVar
+from collections import Counter
 from collections.abc import Mapping, Callable, Iterator, Awaitable
 
 from arclet.entari import Session, MessageChain
@@ -15,20 +16,54 @@ from arclet.letoderea import Scope
 from arclet.entari.event.api import SendResponse
 
 from .core.tool_trace import current_tool_execution_ref
+from .core.image_origin import MAX_RECEIPT_IMAGES
+from .prepared_media import confirmed_prepared_images
 from .core.agent_trace import AgentEventDraft, AgentTurnRecorder
 from .agent_attachments import store_agent_attachment, remove_agent_attachments
 from .core.image_source import IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
 from .delivery_projection import _Projection
 from .web.reference_capture import _fetch_public_direct_image
-from .conversation_journal.projection import receipt_projection
+from .conversation_journal.projection import MessageProjection, project, receipt_projection
+from .image_resources.restrictions import forbids_saving
 
 _REMOTE_CAPTURE_SECONDS = 1.0
 _MAX_INLINE_SOURCE_CHARS = ((IMAGE_FETCH_MAX_BYTES + 2) // 3) * 4 + 256
 _CURRENT: ContextVar[DeliveryAudit | None] = ContextVar("llm_chat_delivery_audit", default=None)
+_Receipt = tuple[str, MessageProjection, list[str]]
 
 
 def _iso(value: datetime) -> str:
     return value.replace(tzinfo=UTC).isoformat()
+
+
+def _receipt_image_origins(
+    message: MessageChain, projection: _Projection, receipts: list[_Receipt],
+) -> list[dict[str, object]]:
+    if not projection.image_origins or not receipts:
+        return []
+    sent_sources: list[str] = []
+    sent = project(message.content, image_sources=sent_sources)
+    if sent.no_save or sent.image_count != len(sent_sources) or any(
+        receipt.image_count != len(sources) for _, receipt, sources in receipts
+    ):
+        return []
+    sent_counts = Counter(sent_sources)
+    receipt_counts = Counter(source for _, _, sources in receipts for source in sources)
+    ids = Counter(native_id for native_id, _, _ in receipts)
+    # A receipt need not preserve order (and may represent just part of a send).
+    # Equal sources prove an occurrence only when unique on both sides.
+    origins = {
+        source: projection.image_origins[index]
+        for index, source in projection.images
+        if index in projection.image_origins and source and sent_counts[source] == receipt_counts[source] == 1
+    }
+    return [
+        {"native_message_id": native_id, "fingerprint": receipt.fingerprint, "index": index, "origin": origins[source]}
+        for native_id, receipt, sources in receipts
+        if native_id and len(native_id) <= 256 and ids[native_id] == 1 and receipt.content_available and not receipt.no_save
+        for index, source in enumerate(sources)
+        if source in origins
+    ]
 
 
 async def _drain_tasks(tasks: set[asyncio.Task[None]]) -> None:
@@ -161,13 +196,18 @@ class DeliveryAudit:
         *,
         native_message_ids: tuple[str, ...] = (),
         native_message_fingerprints: Mapping[str, str] | None = None,
+        receipts: list[_Receipt] | None = None,
     ) -> asyncio.Task[None]:
         # Snapshot immutable text/source strings while the actual sent chain is
         # still at the receipt boundary. No storage or network I/O is done here.
-        projection = _Projection(self.session, self._reply_to_sequence)
+        projection = _Projection(self.session, self._reply_to_sequence, confirmed_prepared_images(self.session))
+        receipt_origins: list[dict[str, object]] = []
         try:
             projection.walk(message.content)
             content = projection.content()
+            if projection.redacted or forbids_saving(content):
+                projection.image_origins.clear()
+            receipt_origins = _receipt_image_origins(message, projection, receipts or [])
         except Exception as exc:
             self._warn(f"delivery projection failed: {type(exc).__name__}")
             projection = _Projection(self.session)
@@ -175,6 +215,8 @@ class DeliveryAudit:
             projection.message.truncated = True
             content = "[已确认发送，内容捕获失败]"
             projection.message.parts.append(content)
+        projection.prepared_images = {}
+        projection.protected_image_sources.clear()
         task = asyncio.create_task(
             self._capture_guarded(
                 projection,
@@ -184,6 +226,7 @@ class DeliveryAudit:
                 execution_ref,
                 native_message_ids=native_message_ids,
                 native_message_fingerprints=native_message_fingerprints,
+                receipt_origins=receipt_origins,
             )
         )
         self._tasks.add(task)
@@ -204,6 +247,7 @@ class DeliveryAudit:
         *,
         native_message_ids: tuple[str, ...] = (),
         native_message_fingerprints: Mapping[str, str] | None = None,
+        receipt_origins: list[dict[str, object]] | None = None,
     ) -> None:
         try:
             await self.capture(
@@ -214,6 +258,7 @@ class DeliveryAudit:
                 execution_ref,
                 native_message_ids=native_message_ids,
                 native_message_fingerprints=native_message_fingerprints,
+                receipt_origins=receipt_origins,
             )
         except asyncio.CancelledError:
             self._warn("delivery audit persistence cancelled after confirmation")
@@ -230,6 +275,7 @@ class DeliveryAudit:
         *,
         native_message_ids: tuple[str, ...] = (),
         native_message_fingerprints: Mapping[str, str] | None = None,
+        receipt_origins: list[dict[str, object]] | None = None,
     ) -> None:
         # FIFO admission keeps simultaneous sends in their receipt order, not download order.
         async with self._lock:
@@ -261,16 +307,17 @@ class DeliveryAudit:
                             provenance = ""
                             status = "unsupported"
                         if data is not None:
-                            attachments.append(
-                                store_agent_attachment(
-                                    data,
-                                    kind="output",
-                                    source=provenance,
-                                    index=index,
-                                    label=f"已发送图片 {index}",
-                                    root=self.attachment_root,
-                                )
+                            attachment = store_agent_attachment(
+                                data,
+                                kind="output",
+                                source=provenance,
+                                index=index,
+                                label=f"已发送图片 {index}",
+                                root=self.attachment_root,
                             )
+                            if origin := projection.image_origins.get(index):
+                                attachment["origin"] = origin
+                            attachments.append(attachment)
                             continue
                     except asyncio.CancelledError:
                         status = "cancelled"
@@ -295,6 +342,8 @@ class DeliveryAudit:
                     if projection.redacted
                     else "complete",
                 }
+                if receipt_origins:
+                    payload["receipt_image_origins"] = receipt_origins
                 if projection.media:
                     payload["media"] = projection.media
                 self.recorder.append(
@@ -366,11 +415,18 @@ def install_delivery_audit() -> Callable[[], Awaitable[None]]:
                 return
             elapsed = max(0, round((confirmed_monotonic - audit.started) * 1000))
             native_ids = tuple(str(receipt.id or "") for receipt in event.result)
-            fingerprints = {
-                str(receipt.id): receipt_projection(receipt.content).fingerprint
-                for receipt in event.result
-                if receipt.id
-            }
+            receipts: list[_Receipt] = []
+            fingerprints: dict[str, str] = {}
+            for receipt in event.result:
+                sources: list[str] = []
+                native_id = str(receipt.id or "")
+                if len(native_ids) <= MAX_RECEIPT_IMAGES:
+                    native = receipt_projection(receipt.content, image_sources=sources)
+                    receipts.append((native_id, native, sources))
+                else:
+                    native = receipt_projection(receipt.content)
+                if native_id:
+                    fingerprints[native_id] = native.fingerprint
             task = audit.enqueue(
                 event.message,
                 confirmed_at,
@@ -378,6 +434,7 @@ def install_delivery_audit() -> Callable[[], Awaitable[None]]:
                 current_tool_execution_ref(),
                 native_message_ids=native_ids,
                 native_message_fingerprints=fingerprints,
+                receipts=receipts,
             )
             pending.add(task)
             task.add_done_callback(pending.discard)

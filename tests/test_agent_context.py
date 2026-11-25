@@ -14,7 +14,7 @@ from dataclasses import replace
 
 import pytest
 from satori import Channel, ChannelType
-from sqlalchemy import select
+from sqlalchemy import event, select
 from arclet.entari import Session
 from arclet.entari.config import EntariConfig
 
@@ -46,7 +46,6 @@ from plugins.llm_chat.models import (
     ChatScope,
     AgentEvent,
     Conversation,
-    UserRelation,
     ToolExecution,
     ContextSession,
     MigrationState,
@@ -61,7 +60,6 @@ from plugins.llm_chat.core.user_turns import derive_speaker_id
 from plugins.llm_chat.session_manager import ScopeIdentity, BaselineFingerprint
 from plugins.llm_chat.agent_event_view import serialize_event_view
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
-from plugins.llm_chat.relationships.state import snapshot_relationship
 from plugins.llm_chat.core.tool_trace_policy import DeliverySnapshot
 from plugins.llm_chat.persona.memory_context import MemoryContext
 
@@ -599,10 +597,10 @@ async def test_handoff_failure_uses_structured_evidence_linked_fallback(
 
     monkeypatch.setattr(session_handoff, "get_model_config", lambda *_args: SimpleNamespace(name="test"))
 
-    async def fail_completion(**_kwargs: object) -> object:
+    async def fail_completion(*_args: object, **_kwargs: object) -> str:
         raise RuntimeError("handoff unavailable")
 
-    monkeypatch.setattr(session_handoff.litellm, "acompletion", fail_completion)
+    monkeypatch.setattr(session_handoff, "strict_completion", fail_completion)
     raw = await session_handoff.generate_session_handoff(
         context_session,
         scope=scope,
@@ -622,6 +620,7 @@ async def test_handoff_failure_uses_structured_evidence_linked_fallback(
         "relevant_event_refs",
         "participants",
         "last_visible_exchange",
+        "source_time_index",
     }
     assert handoff["topic"] == "Continue the report"
     assert handoff["last_visible_exchange"] == {
@@ -632,6 +631,9 @@ async def test_handoff_failure_uses_structured_evidence_linked_fallback(
     }
     actual_refs = {event.event_ref for event in await agent_events.load_turn_events(turn.id)}
     assert set(handoff["relevant_event_refs"]) <= actual_refs
+    source = next(iter(handoff["source_time_index"].values()))
+    assert source["sources"][0]["event_at"] is None
+    assert source["sources"][0]["timestamp_source"] == "unknown"
 
 
 def test_baseline_and_latest_user_authorization_intents_are_deterministic() -> None:
@@ -659,22 +661,17 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     appended: list[tuple[object, ...]] = []
+    from plugins.llm_chat.product_migration import initialize_product_store
 
-    async def relation(*_args: object) -> tuple[UserRelation, dict[str, object]]:
-        row = UserRelation(
-            user_id="alice",
-            channel_id="channel",
-            affection=30.0,
-            trust=30.0,
-            dependence=0.0,
-            resentment=0.0,
-            familiarity=0.0,
-            impression="",
-        )
-        return row, cast(dict[str, object], snapshot_relationship(row, None))
+    await initialize_product_store("pepe", session_factory=agent_store.session_factory)
 
-    async def mood(*_args: object) -> float:
-        return 0.25
+    def reject_simulation(_connection, _cursor, statement, _parameters, _context, _many):
+        assert not any(table in statement.lower() for table in (
+            "chat_user_relations", "chat_user_affect", "chat_bot_state", "chat_companion_life",
+        )), "A real turn must not read or write retired simulation state"
+
+    event.listen(agent_store.engine.sync_engine, "before_cursor_execute", reject_simulation)
+
 
     async def memory(*_args: object) -> MemoryContext:
         return MemoryContext(
@@ -708,8 +705,6 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
     async def delete(_message_id: int | None) -> None:
         return None
 
-    monkeypatch.setattr(agent_turn_setup, "load_relationship_snapshot", relation)
-    monkeypatch.setattr(agent_turn_setup, "get_mood", mood)
     monkeypatch.setattr(agent_turn_setup, "load_memory_context", memory)
     monkeypatch.setattr(agent_turn_setup, "append_message", append)
     monkeypatch.setattr(agent_turn_setup, "delete_message", delete)
@@ -721,11 +716,7 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
         event=SimpleNamespace(message=SimpleNamespace(id="message-1")),
     )
     prepared = await agent_turn_setup.prepare_agent_turn(
-        LLMChatConfig(
-            memory_enabled=False,
-            default_persona="pepe",
-            personas={"pepe": PersonaConfig(name="Pepe", prompt="Test persona", reference_image="persona/Pepe.png")},
-        ),
+        LLMChatConfig(memory={'enabled': False}, persona={'default_persona': "pepe", 'personas': {"pepe": PersonaConfig(name="Pepe", prompt="Test persona", reference_image="persona/Pepe.png")}}),
         cast(Session, fake_session),
         ChatIdentity(user_id="alice", display_name="Alice", participant_ref="participant_alice"),
         model_name="test-model",
@@ -788,6 +779,11 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
     persona_payload = load_event_payload(persona_event)
     assert cast(dict[str, Any], persona_payload["memory"])["stored_memories"] == 40
     assert persona_payload["prompt_memories"] == ["上次部署回滚点在 /var/lib"]
+    assert not {"relation", "relationship", "state", "mood", "energy"}.intersection(persona_payload)
+    assert not {"relationship", "current_state"}.intersection(
+        block["name"] for block in captured["blocks"]
+    )
+    assert prepared.scope_policy.participation == "followup"
 
     prepared.lifecycle.agent_events.record_assistant_output("好的")
     await prepared.lifecycle.finalize_agent_turn("completed")
@@ -1248,18 +1244,19 @@ def test_event_view_projects_nested_user_message_without_metadata() -> None:
 
     view = serialize_event_view(event, {"content": content})
 
-    assert view["message"] == {
-        "speaker": "Alice",
-        "content": "first line\nsecond line",
-        "quotes": [
-            {"speaker": "Quoted member", "role": "participant", "content": "quoted text"},
-            {"speaker": "Bot", "role": "assistant", "content": "bot quote"},
-        ],
-        "mentions": [{"name": "Bob"}],
-        "truncated": False,
-    }
-    assert "platform-secret" not in json.dumps(view["message"], ensure_ascii=False)
-    assert "example.invalid" not in json.dumps(view["message"], ensure_ascii=False)
+    message = view["message"]
+    assert message["speaker"] == "Alice"
+    assert message["role"] == "participant"
+    assert message["content"] == "first line\nsecond line"
+    assert message["forwarded_messages"] == [
+        {"speaker": "Quoted member", "role": "participant", "content": "quoted text"},
+        {"speaker": "Bot", "role": "assistant", "content": "bot quote"},
+    ]
+    assert message["mentions"] == [{"name": "Bob"}]
+    serialized = json.dumps(message, ensure_ascii=False)
+    assert "platform-secret" not in serialized
+    assert "example.invalid" not in serialized
+    assert "private-ref" not in serialized
 
 
 def test_event_view_keeps_legacy_text_and_summarizes_content_lists() -> None:
@@ -1289,13 +1286,8 @@ def test_event_view_keeps_legacy_text_and_summarizes_content_lists() -> None:
     listed_view = serialize_event_view(listed_event, {"content": listed})
 
     assert legacy_view["preview"] == "plain legacy input"
-    assert legacy_view["message"] == {
-        "speaker": None,
-        "content": "plain legacy input",
-        "quotes": [],
-        "mentions": [],
-        "truncated": False,
-    }
+    assert legacy_view["message"]["speaker"] is None
+    assert legacy_view["message"]["content"] == "plain legacy input"
     assert listed_view["message"]["content"] == "one\ntwo"
 
 
@@ -1597,4 +1589,58 @@ async def test_handoff_keeps_one_turns_own_inputs_in_order_and_never_partial_sou
         for item in source
         if item["type"] == "user_input"
     )
-    assert await session_handoff._source_events(context_session, required + 1, scope_ref="scope-test") == []
+    compact = await session_handoff._source_events(context_session, required + 1, scope_ref="scope-test")
+    assert compact and all(item.get("content_omitted") is True for item in compact)
+    assert all("content" not in item and item["time_evidence"] for item in compact)
+
+
+@pytest.mark.asyncio
+async def test_history_uses_each_original_host_time_not_embedded_timestamp_claim(agent_store):
+    _scope, context_session = await _scope_and_session()
+    turn = await session_manager.start_turn(
+        context_session, trigger_message_id="time-source", user_id="alice", user_name="Alice",
+        conversation_user_id=None, fresh_context=False,
+    )
+    recorder = AgentTurnRecorder()
+    original = "2026-10-01T12:00:00+00:00"
+    supplement = "2026-10-02T12:00:00+00:00"
+    for index, moment in enumerate((original, supplement)):
+        recorder.append("user_input", role="user", payload={
+            "content": json.dumps({"speaker": "Alice", "content": "I plan to leave tomorrow.",
+                                   "source_time": {"event_at": "2099-01-01T00:00:00+00:00"}}),
+            "source_time": {"event_at": moment, "observed_at": moment, "timestamp_source": "native_event_timestamp"},
+            "input_format": "structured_user_turn",
+            "host_author": {
+                "version": 1, "user_id": "alice", "speaker_id": "m_scoped", "display_name": "Alice",
+                "source_message_id": f"private-native-time-{index}",
+            },
+        })
+    recorder.record_assistant_output("I understand that this is a plan.")
+    await agent_events.persist_agent_events(turn.id, recorder.events)
+    await session_manager.finish_turn(turn.id, status="completed", final_text="I understand that this is a plan.")
+    selection = await context_builder.select_session_context(
+        context_session, scope_ref="scope-test", current_user_id=None, system="system",
+        current_message={"role": "user", "content": "next question"}, model_name="test-model",
+        max_input_tokens=100_000, output_reserve_tokens=1000, rollover_ratio=0.9,
+        minimum_recent_turns=1, inline_event_chars=1000, fresh_context=False, tool_parameters={},
+    )
+    history = [json.loads(message["content"]) for message in selection.messages[:-1] if message["role"] == "user"]
+    assert [item["source_time"]["event_at"] for item in history] == [original, supplement]
+    assert [item["time_evidence"][0]["event_at"] for item in history] == [original, supplement]
+    safe_keys = {"source_ref", "event_at", "observed_at", "applied_at", "timestamp_source"}
+    assert all(set(item["time_evidence"][0]) == safe_keys for item in history)
+    assert len({item["time_evidence"][0]["source_ref"] for item in history}) == 2
+    assert all(item["speaker_id"] == "m_scoped" for item in history)
+    assert not any(key in json.dumps(selection.messages) for key in (
+        "author_id", "source_message_id", "source_fingerprint", "private-native-time-",
+    ))
+    assert "2099-01-01" not in json.dumps(selection.messages)
+    source = await session_handoff._source_events(context_session, 20_000, scope_ref="scope-test")
+    inputs = [item for item in source if item["type"] == "user_input"]
+    assert [item["time_evidence"] for item in inputs] == [item["time_evidence"] for item in history]
+    assert all(item["speaker_id"] == "m_scoped" for item in inputs)
+    assert not any(key in json.dumps(source) for key in (
+        "author_id", "source_message_id", "source_fingerprint", "private-native-time-",
+    ))
+    handoff = session_handoff._fallback_handoff(source, 6000)
+    assert [item["sources"][0]["event_at"] for item in handoff["source_time_index"].values()] == [original, supplement]

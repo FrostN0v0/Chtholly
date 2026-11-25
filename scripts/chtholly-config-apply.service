@@ -10,6 +10,7 @@ WorkingDirectory=/opt/chtholly
 EnvironmentFile=/etc/chtholly/chtholly.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONPATH=/opt/chtholly
+Environment=CHTHOLLY_CONFIG_SET_STATE_DIR=/var/lib/chtholly-config-set
 ExecStart=/usr/local/sbin/chtholly-config-apply
 # Covers 90s native apply plus two 135s stops, 45s starts and 90s health windows, including bounded probes/auth.
 TimeoutStartSec=750
@@ -24,4 +25,6 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-ReadWritePaths=/opt/chtholly/entari.yml /var/lib/chtholly-config-apply /run/chtholly-config-apply
+# Per-source permissions and watches are generated from root-owned config-files.json
+# by chtholly-config-apply --sync-systemd, never from a WebUI request.
+ReadWritePaths=/opt/chtholly/entari.yml /var/lib/chtholly-config-apply /run/chtholly-config-apply /var/lib/chtholly-config-set

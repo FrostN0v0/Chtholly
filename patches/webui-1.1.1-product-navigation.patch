@@ -1,0 +1,951 @@
+--- a/README.md
++++ b/README.md
+@@ -4,12 +4,12 @@
+ 
+ ## 功能特性
+ 
+-- **仪表盘** — 消息统计、运行状态一览（ECharts）
+-- **配置管理** — 可视化编辑所有插件配置，支持 YAML 源码与表单双模式
++- **首页** — 连接平台、配置模型、选择角色、查看会话四个入口，以及消息统计（ECharts）
++- **配置管理** — 单一原生编辑器，基础／平台／模型／角色快捷项、全部插件搜索，表单与 JSON 源码双模式
+ - **插件管理** — 查看/启用/停用/重载插件
+ - **插件市场** — 浏览、安装、卸载社区插件
+ - **实时日志** — WebSocket 流式日志查看，支持 ANSI 转义渲染
+-- **在线聊天** — 基于 Satori 协议的浏览器内聊天界面
++- **模型／消息链路测试** — 基于 Satori 协议的浏览器内测试，不代替真实 QQ 送达与归档验收
+ - **扩展机制** — 其他插件可通过 `webui_extend` 注册菜单、页面、路由、国际化、权限
+ - **主题切换** — 明暗主题一键切换
+ - **会话管理** — 基于 Cookie 的登录会话，自动过期
+@@ -59,6 +59,13 @@
+ 
+ - **本地部署**（`host=127.0.0.1/localhost/::1`）：自动免认证，无需密码即可登录
+ - **远程部署**：首次启动时自动生成随机 16 位密码并输出到控制台日志
++
++## 导航与配置状态
++
++- 首页只请求 `/api/auth/check?include_setup=true` 的安全摘要，不下载完整配置。公开的 `/api/auth/check` 仍只提供登录初始化信息；携带 `include_setup=true` 必须经过与其他管理 API 相同的认证，返回禁止缓存。
++- “已配置”只代表配置存在，不代表配置已应用、平台在线或模型连接成功。“角色配置可用”表示对应插件可用，默认角色仍在原生设置中查看与编辑。
++- 树点击、顶部快捷项、设置深链接和浏览器前进／后退共用路由切换；未保存编辑在离开前确认，关闭或刷新页面也会提醒。每次进入配置项、保存或重载后重新读取 schema，以更新模型选项与控件注解。
++- `/chat` 是浏览器消息链路测试。WebUI DIRECT 消息默认走上游路径，不保证进入本地 QQ 会话归档；QQ 接收、真实回复和会话记录必须分别确认。
+ 
+ ## 故障恢复
+ 
+--- a/frontend/src/views/Dashboard.vue
++++ b/frontend/src/views/Dashboard.vue
+@@ -1,14 +1,39 @@
+ <template>
+   <div class="dashboard-page">
+     <div class="page-header">
+-      <h2>仪表盘</h2>
+-      <el-tag
+-        :type="modeTag.type as any"
+-        size="large"
+-      >
+-        {{ modeTag.label }}
++      <div>
++        <h2>开始使用</h2>
++        <p>先完成配置，再在真实平台确认连接与消息送达。</p>
++      </div>
++      <el-tag :type="auth.localMode ? 'success' : 'primary'">
++        {{ auth.localMode ? "本地模式" : "远程模式" }}
+       </el-tag>
+     </div>
++    <el-alert
++      v-if="setupError"
++      :title="setupError"
++      type="error"
++      :closable="false"
++      show-icon
++    />
++    <nav class="setup-grid" aria-label="首次配置与会话入口">
++      <RouterLink
++        v-for="action in setupActions"
++        :key="action.title"
++        :to="action.to"
++        class="setup-action"
++      >
++        <strong>{{ action.title }}</strong>
++        <span>{{ action.description }}</span>
++        <span class="setup-state">{{ action.state }}</span>
++      </RouterLink>
++    </nav>
++    <el-alert
++      title="已配置不代表平台在线，也不代表配置已应用。模型连通性与真实 QQ 收发需要分别确认。"
++      type="info"
++      :closable="false"
++      class="setup-note"
++    />
+     <div class="stats-row">
+       <StatCard
+         v-for="s in stats"
+@@ -42,6 +67,13 @@
+ import api from "@/api/client";
+ import StatCard from "@/components/common/StatCard.vue";
+ import { useAuthStore } from "@/stores/auth";
++import { useMenuStore } from "@/stores/menu";
++
++interface SetupSummary {
++  platform: { configured: boolean; section: string };
++  model: { configured: boolean; section: string | null };
++  persona: { available: boolean; section: string | null };
++}
+ 
+ interface DashboardStats {
+   today_messages?: number;
+@@ -53,6 +85,41 @@
+ }
+ 
+ const auth = useAuthStore();
++const menu = useMenuStore();
++const setup = ref<SetupSummary | null>(null);
++const setupError = ref("");
++const sectionLink = (section: string | null | undefined) => section
++  ? { path: "/settings", query: { section } }
++  : { path: "/plugins" };
++const setupActions = computed(() => {
++  const sessions = menu.items.find((item) => item.path === "/extension/llm-chat-sessions");
++  return [
++    {
++      title: "连接平台",
++      description: "配置 QQ 等平台的连接适配器。",
++      to: sectionLink(setup.value?.platform.section ?? "adapters"),
++      state: setup.value ? (setup.value.platform.configured ? "已配置适配器 · 在线状态未验证" : "尚未配置适配器") : "配置状态待获取",
++    },
++    {
++      title: "配置模型",
++      description: "管理模型名称、服务地址与凭证。",
++      to: sectionLink(setup.value?.model.section),
++      state: setup.value ? (setup.value.model.configured ? "已配置模型 · 连接尚未验证" : "尚未配置模型") : "配置状态待获取",
++    },
++    {
++      title: "选择角色",
++      description: "在原生设置中编辑默认角色与聊天配置。",
++      to: sectionLink(setup.value?.persona.section),
++      state: setup.value ? (setup.value.persona.available ? "角色配置可用" : "请先启用角色与聊天插件") : "配置状态待获取",
++    },
++    {
++      title: "查看会话",
++      description: "按频道、会话阅读真实聊天记录。",
++      to: sessions?.path ?? "/plugins",
++      state: sessions ? "打开会话记录" : "请先启用会话记录插件",
++    },
++  ];
++});
+ const data = ref<DashboardStats>({});
+ const stats = computed(() => [
+   { value: data.value.today_messages ?? 0, label: "今日消息" },
+@@ -60,10 +127,7 @@
+   { value: `${data.value.plugins_enabled ?? 0}/${data.value.plugins_total ?? 0}`, label: "启用/插件" },
+   { value: data.value.runtime_minutes ?? 0, label: "运行分钟" },
+ ]);
+-const modeTag = computed(() => ({
+-  type: auth.localMode ? "success" : "primary",
+-  label: auth.localMode ? "本地模式" : "远程模式",
+-}));
++// These are message counters, not evidence of model or QQ delivery health.
+ const chartOption = computed(() => ({
+   xAxis: { type: "category", data: ["周一", "周二", "周三", "周四", "周五", "周六", "周日"] },
+   yAxis: { type: "value" },
+@@ -71,17 +135,37 @@
+   tooltip: { trigger: "axis" },
+ }));
+ 
+-onMounted(async () => {
+-  const r = await api.get("/api/stats");
+-  data.value = r.data;
++onMounted(() => {
++  api.get("/api/auth/check", { params: { include_setup: true } }).then((r) => {
++    setup.value = r.data.setup;
++  }).catch(() => { setupError.value = "无法获取配置摘要，请检查登录状态或稍后刷新。"; });
++  api.get("/api/stats").then((r) => { data.value = r.data; }).catch(() => {
++    setupError.value ||= "无法获取运行统计，请稍后刷新。";
++  });
+ });
+ </script>
+ <style scoped>
+ .dashboard-page { padding: 16px; }
+ .page-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
+ .page-header h2 { margin: 0; }
++.page-header p { color: var(--el-text-color-secondary); margin-bottom: 0; }
++.setup-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 20px 0; }
++.setup-action { display: flex; flex-direction: column; gap: 12px; padding: 20px; border: 1px solid var(--el-border-color); border-radius: 8px; color: var(--el-text-color-primary); text-decoration: none; background: var(--el-bg-color); }
++.setup-action:hover { border-color: var(--el-color-primary); }
++.setup-action:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 3px; }
++.setup-action strong { font-size: 18px; }
++.setup-action span { line-height: 1.6; }
++.setup-state { margin-top: auto; color: var(--el-text-color-secondary); font-size: 13px; }
++.setup-note { margin-bottom: 20px; }
+ .stats-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
+ .chart-card { margin-bottom: 16px; }
+ .chart { height: 360px; }
+ .quick-actions { display: flex; gap: 12px; }
++@media (max-width: 1100px) { .setup-grid, .stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
++@media (max-width: 600px) {
++  .dashboard-page { padding: 0; }
++  .page-header { align-items: flex-start; gap: 12px; }
++  .setup-grid, .stats-row { grid-template-columns: minmax(0, 1fr); gap: 12px; }
++  .chart { height: 240px; }
++}
+ </style>
+--- a/frontend/src/views/Chat.vue
++++ b/frontend/src/views/Chat.vue
+@@ -1,14 +1,22 @@
+ <template>
+   <div class="chat-page">
+     <div class="chat-header">
+-      <h3>{{ t("menu.chat") }}</h3>
++      <h3>模型／消息链路测试</h3>
+       <el-tag
+         :type="chat.connected ? 'success' : 'danger'"
+         size="small"
+       >
+-        {{ chat.connected ? t("chat.connected") : t("chat.disconnected") }}
++        {{ chat.connected ? "WebUI 消息连接已建立" : "WebUI 消息连接未建立" }}
+       </el-tag>
+     </div>
++    <el-alert
++      title="此页仅测试浏览器消息链路，不代表 QQ 已收到消息。"
++      description="WebUI DIRECT 消息默认走上游模型路径，不保证进入本地 QQ 会话归档；请在真实 QQ 对话中分别确认模型回复、送达与记录。"
++      type="info"
++      :closable="false"
++      show-icon
++      class="chat-test-note"
++    />
+ 
+     <div
+       ref="msgHost"
+@@ -132,6 +140,11 @@
+ .chat-header h3 {
+   margin: 0;
+ }
++.chat-test-note { margin-bottom: 12px; flex-shrink: 0; }
++@media (max-width: 680px) {
++  .chat-page { padding: 0; }
++  .chat-header { flex-wrap: wrap; gap: 8px; }
++}
+ .chat-messages {
+   flex: 1;
+   overflow-y: auto;
+--- a/frontend/src/views/Settings.vue
++++ b/frontend/src/views/Settings.vue
+@@ -1,5 +1,17 @@
+ <template>
+   <div class="settings-page">
++    <nav class="settings-shortcuts" aria-label="常用设置">
++      <el-button
++        v-for="item in shortcuts"
++        :key="item.label"
++        :type="store.currentSection === item.section ? 'primary' : 'default'"
++        :disabled="!item.section || store.savePending"
++        :title="item.section ? item.label : '请先在维护的插件管理中启用对应插件'"
++        @click="selectSection(item.section)"
++      >{{ item.label }}</el-button>
++      <span v-if="store.isDirty" class="dirty-indicator" role="status">有未保存修改</span>
++    </nav>
++    <div class="settings-body">
+     <SettingsSidebar />
+     <div class="settings-main">
+       <el-skeleton
+@@ -11,6 +23,7 @@
+         <PluginHeader
+           v-if="store.currentPlugin"
+           :plugin="store.currentPlugin"
++          :inert="store.savePending"
+           @manage="onManage"
+           @reload="onReload"
+           @detail="showDetail"
+@@ -34,6 +47,7 @@
+           <el-button
+             type="primary"
+             :loading="store.savePending"
++            :disabled="store.loading || !store.etag || !editorValid"
+             @click="save"
+           >
+             <AppIcon
+@@ -44,6 +58,7 @@
+           </el-button>
+         </div>
+ 
++        <div :inert="store.savePending">
+         <MetaSettings
+           v-if="store.metaSchema"
+           v-model="store.metaData"
+@@ -53,15 +68,17 @@
+ 
+         <el-card v-if="store.configSchema">
+           <template #header>
+-            <div
++            <button
++              type="button"
+               class="card-header collapsible"
++              :aria-expanded="configOpen"
+               @click="configOpen = !configOpen"
+             >
+               <span>配置</span>
+               <el-icon :class="{ 'is-reverse': configOpen }">
+                 <ArrowUpBold />
+               </el-icon>
+-            </div>
++            </button>
+           </template>
+           <div v-show="configOpen">
+             <DualConfigEditor
+@@ -70,6 +87,8 @@
+               :schema="store.configSchema"
+               lang="json"
+               @update:model-value="store.markDirty"
++              @validity-change="onEditorValidityChange"
++              @dirty-change="onEditorDirtyChange"
+             />
+           </div>
+         </el-card>
+@@ -78,12 +97,14 @@
+           v-if="!store.metaSchema && !store.configSchema && !store.loading"
+           description="无配置项"
+         />
++        </div>
+       </template>
+     </div>
++    </div>
+ 
+     <el-dialog
+       v-model="detailVisible"
+-      width="600"
++      width="min(600px, 94vw)"
+       :title="detailPlugin?.name"
+     >
+       <PluginDetailModal
+@@ -95,16 +116,17 @@
+ </template>
+ 
+ <script setup lang="ts">
+-import { computed, ref, onMounted, watch } from "vue";
++import { computed, ref, onMounted, onBeforeUnmount, watch } from "vue";
+ import { useRoute, useRouter } from "vue-router";
+ import { ElMessage } from "element-plus";
+-import { useSettingsStore } from "@/stores/settings";
++import { useSettingsStore, settingsSection } from "@/stores/settings";
+ import SettingsSidebar from "@/components/settings/SettingsSidebar.vue";
+ import PluginHeader from "@/components/settings/PluginHeader.vue";
+ import MetaSettings from "@/components/settings/MetaSettings.vue";
+ import DualConfigEditor from "@/components/config/DualConfigEditor.vue";
+ import PluginDetailModal from "@/components/plugins/PluginDetailModal.vue";
+ import AppIcon from "@/components/AppIcon.vue";
++import { ArrowUpBold } from "@element-plus/icons-vue";
+ 
+ defineOptions({ name: "Settings" });
+ 
+@@ -126,13 +148,43 @@
+ const detailPlugin = ref<PluginDetail | null>(null);
+ const detailVisible = computed({ get: () => !!detailPlugin.value, set: (v) => { if (!v) detailPlugin.value = null; } });
+ const configOpen = ref(true);
++const editorValid = ref(true);
++
++function onEditorValidityChange(valid: boolean) {
++  editorValid.value = valid;
++  if (!valid) store.markDirty();
++}
++
++function onEditorDirtyChange(dirty: boolean) {
++  if (dirty) store.markDirty();
++}
++
++const pluginsReady = store.loadPlugins();
++const shortcuts = computed(() => {
++  const pluginSection = (key: string) => {
++    const plug = store.pluginList.find((item) => item.config_key === key && !item.parent);
++    return plug ? `plugins:${plug.id}` : undefined;
++  };
++  return [
++    { label: "基础", section: "basic" },
++    { label: "平台连接", section: "adapters" },
++    { label: "模型服务", section: pluginSection("llm") },
++    { label: "角色与聊天", section: pluginSection("llm_chat") },
++  ];
++});
++
++function selectSection(section?: string) {
++  if (!section || store.savePending) return;
++  router.push({ path: "/settings", query: { ...route.query, section } });
++}
+ 
+ const sectionTitle = computed(() => {
+-  const map: Record<string, string> = { basic: "基础配置", adapters: "适配器", plugins: "插件全局" };
++  const map: Record<string, string> = { basic: "基础配置", adapters: "平台连接", plugins: "插件全局（高级）" };
+   return map[store.currentSection] || store.currentSection;
+ });
+ 
+ async function save() {
++  if (!editorValid.value) { ElMessage.error("JSON 格式无效，请修正后保存。"); return; }
+   const result = await store.save();
+   if (result.success) ElMessage.success(result.message);
+   else ElMessage.error(result.message);
+@@ -147,29 +199,50 @@
+   detailPlugin.value = store.pluginRawMap[store.pluginId] as PluginDetail;
+ }
+ async function onReload() {
+-  if (!store.currentPlugin) return;
+-  await store.reloadPlugin(store.currentPlugin.id);
+-  ElMessage.success("已重载");
+-}
+-
+-onMounted(async () => {
+-  await store.loadPlugins();
+-  const section = route.query.section as string || "basic";
+-  await store.loadSection(section);
+-});
+-
+-watch(() => route.query.section, async (section) => {
+-  if (typeof section === "string" && section !== store.currentSection) {
++  if (!store.currentPlugin || store.savePending) return;
++  if (store.isDirty && !window.confirm("当前修改未保存，重载将丢失修改，是否继续？")) return;
++  try {
++    await store.reloadPlugin(store.currentPlugin.id);
++    ElMessage.success("已重载并重新读取配置");
++  } catch {
++    ElMessage.error("插件重载失败，请查看日志后重试。");
++  }
++}
++
++watch(() => settingsSection(route.query.section), async (section, _previous, onCleanup) => {
++  let active = true;
++  onCleanup(() => { active = false; });
++  await pluginsReady;
++  if (active) {
++    editorValid.value = true;
+     await store.loadSection(section);
+   }
++}, { immediate: true });
++
++function beforeUnload(event: BeforeUnloadEvent) {
++  if (!store.isDirty && !store.savePending) return;
++  event.preventDefault();
++  event.returnValue = "";
++}
++
++onMounted(() => window.addEventListener("beforeunload", beforeUnload));
++onBeforeUnmount(() => {
++  window.removeEventListener("beforeunload", beforeUnload);
++  store.cancelLoad();
+ });
+ </script>
+ 
+ <style scoped>
+ .settings-page {
+   display: flex;
++  flex-direction: column;
++  min-height: 0;
+   height: 100%;
+ }
++.settings-shortcuts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px; border-bottom: 1px solid var(--el-border-color); }
++.settings-shortcuts .el-button + .el-button { margin-left: 0; }
++.settings-body { display: flex; flex: 1; min-height: 0; }
++.dirty-indicator { font-size: 13px; color: var(--el-color-warning-dark-2); }
+ .settings-main {
+   flex: 1;
+   min-width: 0;
+@@ -192,6 +265,12 @@
+ }
+ .card-header {
+   display: flex;
++  width: 100%;
++  padding: 0;
++  border: 0;
++  background: transparent;
++  color: inherit;
++  font: inherit;
+   align-items: center;
+   justify-content: space-between;
+ }
+@@ -199,7 +278,13 @@
+   cursor: pointer;
+   user-select: none;
+ }
++.collapsible:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 4px; }
+ .el-icon.is-reverse {
+   transform: rotate(180deg);
+ }
++@media (max-width: 680px) {
++  .settings-body { flex-direction: column; }
++  .settings-shortcuts { padding: 12px; }
++  .settings-main { padding: 12px; }
++}
+ </style>
+--- a/frontend/src/components/settings/SettingsSidebar.vue
++++ b/frontend/src/components/settings/SettingsSidebar.vue
+@@ -1,87 +1,65 @@
+ <template>
+-  <div class="settings-sidebar">
++  <nav class="settings-sidebar" aria-label="配置分类与全部插件">
+     <el-input
+       v-model="keyword"
+-      placeholder="搜索插件"
++      placeholder="搜索全部插件（名称、标识或配置键）"
++      aria-label="搜索全部插件"
+       clearable
+     />
+-    <PluginDisplayFilter
+-      v-model="mode"
+-      class="display-filter"
+-    />
++    <PluginDisplayFilter v-model="mode" class="display-filter" />
++    <p v-if="keyword.trim()" class="search-note">搜索包含所有插件，不受上方显示筛选限制。</p>
+     <el-scrollbar class="menu-scroll">
+       <div class="group">
+-        <div class="group-title">
+-          基础配置
+-        </div>
+-        <div
+-          :class="['menu-item', { active: store.currentSection === 'basic' }]"
+-          @click="select('basic')"
+-        >
+-          基础配置
+-        </div>
+-        <div
+-          :class="['menu-item', { active: store.currentSection === 'plugins' }]"
+-          @click="select('plugins')"
+-        >
+-          插件全局
+-        </div>
++        <div class="group-title">原生配置</div>
++        <button
++          v-for="item in nativeSections"
++          :key="item.section"
++          type="button"
++          :class="['menu-item', { active: store.currentSection === item.section }]"
++          :aria-current="store.currentSection === item.section ? 'page' : undefined"
++          :disabled="store.savePending"
++          @click="select(item.section)"
++        >{{ item.label }}</button>
+       </div>
+-      <div class="group">
+-        <div class="group-title">
+-          适配器
+-        </div>
+-        <div
+-          :class="['menu-item', { active: store.currentSection === 'adapters' }]"
+-          @click="select('adapters')"
+-        >
+-          适配器
+-        </div>
+-      </div>
+-      <div
+-        v-for="group in pluginGroups"
+-        :key="group.type"
+-        class="group"
+-      >
+-        <div class="group-title">
+-          {{ group.title }}
+-        </div>
++      <div v-for="group in pluginGroups" :key="group.type" class="group">
++        <div v-if="group.items.length" class="group-title">{{ group.title }}</div>
+         <div
+           v-for="item in group.items"
+           :key="item.plugin.id"
+-          :class="['menu-item', { active: store.currentSection === `plugins:${item.plugin.id}` }]"
+-          :style="{ paddingLeft: `${12 + item.depth * 16}px` }"
+-          @click="select(`plugins:${item.plugin.id}`)"
++          class="plugin-item"
++          :style="{ paddingLeft: `${item.depth * 16}px` }"
+         >
+-          <span
++          <button
+             v-if="item.hasChildren"
++            type="button"
+             class="toggle"
+             :class="{ expanded: isExpanded(item.plugin.id) }"
+-            @click.stop="toggleCollapse(item.plugin.id)"
++            :aria-expanded="isExpanded(item.plugin.id)"
++            :aria-label="`${isExpanded(item.plugin.id) ? '折叠' : '展开'} ${item.plugin.name} 的子插件`"
++            @click="toggleCollapse(item.plugin.id)"
++          ><el-icon><ArrowRight /></el-icon></button>
++          <span v-else class="toggle-placeholder" />
++          <button
++            type="button"
++            :class="['menu-item', { active: store.currentSection === `plugins:${item.plugin.id}` }]"
++            :aria-current="store.currentSection === `plugins:${item.plugin.id}` ? 'page' : undefined"
++            :disabled="store.savePending"
++            :title="`${item.plugin.name} (${item.plugin.id})`"
++            @click="select(`plugins:${item.plugin.id}`)"
+           >
+-            <el-icon><ArrowRight /></el-icon>
+-          </span>
+-          <span
+-            v-else
+-            class="toggle-placeholder"
+-          />
+-          <span class="name">{{ item.plugin.name }}</span>
+-          <el-tag
+-            v-if="!item.plugin.enabled"
+-            type="info"
+-            size="small"
+-            class="status"
+-          >
+-            已停用
+-          </el-tag>
++            <span class="name">{{ item.plugin.name }}</span>
++            <el-tag v-if="!item.plugin.enabled" type="info" size="small" class="status">已停用</el-tag>
++          </button>
+         </div>
+       </div>
++      <el-empty v-if="keyword.trim() && !pluginGroups.some(group => group.items.length)" description="没有匹配的插件" :image-size="48" />
+     </el-scrollbar>
+-  </div>
++  </nav>
+ </template>
+ 
+ <script setup lang="ts">
+ import { ref, computed, watch } from "vue";
++import { useRoute, useRouter } from "vue-router";
+ import { ArrowRight } from "@element-plus/icons-vue";
+ import { useSettingsStore, type PluginInfo } from "@/stores/settings";
+ import PluginDisplayFilter from "@/components/plugins/PluginDisplayFilter.vue";
+@@ -95,6 +73,13 @@
+ } from "@/utils/plugin-tree";
+ 
+ const store = useSettingsStore();
++const route = useRoute();
++const router = useRouter();
++const nativeSections = [
++  { section: "basic", label: "基础配置" },
++  { section: "adapters", label: "平台连接" },
++  { section: "plugins", label: "插件全局（高级）" },
++];
+ const { mode } = usePluginDisplayMode();
+ const keyword = ref("");
+ const collapsed = ref<Set<string>>(new Set());
+@@ -124,7 +109,8 @@
+ 
+ const pluginTrees = computed(() => {
+   const pinnedId = store.isPluginSection ? store.pluginId : undefined;
+-  return filterPluginTree(buildPluginTree<PluginInfo>(store.pluginList), mode.value, pinnedId);
++  const trees = buildPluginTree<PluginInfo>(store.pluginList);
++  return keyword.value.trim() ? trees : filterPluginTree(trees, mode.value, pinnedId);
+ });
+ 
+ function filterTree(nodes: PluginTreeNode<PluginInfo>[], q: string, ancestorMatched = false): PluginTreeNode<PluginInfo>[] {
+@@ -146,12 +132,13 @@
+   });
+ });
+ 
+-async function select(section: string) {
+-  if (store.isDirty) {
+-    const ok = confirm("当前修改未保存，切换后将丢失，是否继续？");
+-    if (!ok) return;
++function select(section: string) {
++  if (store.savePending) return;
++  if (section === store.currentSection) {
++    if (!store.etag && !store.loading) store.loadSection(section);
++    return;
+   }
+-  await store.loadSection(section);
++  router.push({ path: "/settings", query: { ...route.query, section } });
+ }
+ </script>
+ 
+@@ -162,6 +149,8 @@
+   flex-direction: column;
+   padding: 16px;
+   border-right: 1px solid var(--el-border-color);
++  flex-shrink: 0;
++  min-height: 0;
+ }
+ .menu-scroll {
+   flex: 1;
+@@ -178,7 +167,16 @@
+   color: var(--el-text-color-primary);
+   padding: 8px 12px;
+ }
++.plugin-item { display: flex; align-items: center; }
++.plugin-item .menu-item { flex: 1; min-width: 0; }
++.search-note { font-size: 12px; line-height: 1.5; color: var(--el-text-color-secondary); }
+ .menu-item {
++  width: 100%;
++  border: 0;
++  background: transparent;
++  color: var(--el-text-color-primary);
++  text-align: left;
++  font: inherit;
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+@@ -191,6 +189,8 @@
+ .menu-item:hover {
+   background: var(--el-fill-color-light);
+ }
++.menu-item:focus-visible, .toggle:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: 1px; }
++.menu-item:disabled { opacity: 0.6; cursor: wait; }
+ .menu-item.active {
+   background: var(--el-color-primary-light-9);
+   color: var(--el-color-primary);
+@@ -203,6 +203,10 @@
+   flex-shrink: 0;
+ }
+ .toggle {
++  padding: 0;
++  border: 0;
++  background: transparent;
++  cursor: pointer;
+   display: inline-flex;
+   align-items: center;
+   justify-content: center;
+@@ -230,4 +234,11 @@
+   margin-left: 8px;
+   flex-shrink: 0;
+ }
++@media (max-width: 1000px) {
++  .settings-sidebar { width: 210px; padding: 12px; }
++}
++@media (max-width: 680px) {
++  .settings-sidebar { width: auto; max-height: 280px; border-right: 0; border-bottom: 1px solid var(--el-border-color); }
++  .menu-scroll { min-height: 100px; }
++}
+ </style>
+--- a/frontend/src/components/settings/PluginHeader.vue
++++ b/frontend/src/components/settings/PluginHeader.vue
+@@ -89,4 +89,8 @@
+   gap: 12px;
+   flex-shrink: 0;
+ }
++@media (max-width: 680px) {
++  .plugin-header { flex-direction: column; align-items: stretch; gap: 12px; padding: 12px; }
++  .meta, .actions { flex-wrap: wrap; }
++}
+ </style>
+--- a/frontend/src/stores/settings.ts
++++ b/frontend/src/stores/settings.ts
+@@ -32,6 +32,11 @@
+   disable_expr: string | null;
+   parent_enabled: boolean | null;
+ }
++export type ConfigData = Record<string, unknown> | unknown[];
++
++export function settingsSection(value: unknown): string {
++  return typeof value === "string" && value ? value : "basic";
++}
+ 
+ function patchTitles(properties: Record<string, unknown>) {
+   const out: Record<string, unknown> = {};
+@@ -64,14 +69,14 @@
+ 
+ function splitData(data: unknown, splitMeta: boolean) {
+   const metaData: Record<string, unknown> = {};
+-  const configData: Record<string, unknown> = {};
++  let configData: ConfigData = {};
+   if (splitMeta && data && typeof data === "object" && !Array.isArray(data)) {
+     for (const [key, value] of Object.entries(data as Record<string, unknown>)) {
+       if (META_KEYS.includes(key)) metaData[key] = value;
+-      else configData[key] = value;
++      else (configData as Record<string, unknown>)[key] = value;
+     }
+   } else {
+-    Object.assign(configData, (data ?? {}) as Record<string, unknown>);
++    configData = (data ?? {}) as ConfigData;
+   }
+   return { metaData, configData };
+ }
+@@ -84,15 +89,14 @@
+   const metaSchema = ref<Record<string, unknown> | null>(null);
+   const configSchema = ref<Record<string, unknown> | null>(null);
+   const metaData = ref<Record<string, unknown>>({});
+-  const configData = ref<Record<string, unknown>>({});
++  const configData = ref<ConfigData>({});
+   const loading = ref(false);
+   const isDirty = ref(false);
+   const savePending = ref(false);
+   const error = ref<string>("");
+   const etag = ref<string>("");
+ 
+-  interface SchemaCacheEntry { rawSchema: Record<string, unknown> | null; metaSchema: Record<string, unknown> | null; configSchema: Record<string, unknown> | null }
+-  const schemaCache = ref<Record<string, SchemaCacheEntry>>({});
++  let loadRevision = 0;
+ 
+   const isPluginSection = computed(() => currentSection.value.startsWith("plugins:"));
+   const pluginId = computed(() => (isPluginSection.value ? currentSection.value.slice(8) : ""));
+@@ -130,42 +134,44 @@
+   }
+ 
+   async function loadSection(section: string) {
++    const revision = ++loadRevision;
+     loading.value = true;
+     error.value = "";
+     currentSection.value = section;
++    etag.value = "";
++    rawSchema.value = null;
++    metaSchema.value = null;
++    configSchema.value = null;
++    metaData.value = {};
++    configData.value = {};
++    isDirty.value = false;
+     try {
++      // Schema annotations and model options may change after any config save or reload.
++      // Never retain a section-only schema cache across visits.
++      const [schemaR, dataR] = await Promise.all([
++        api.get(`/api/config/${encodeURIComponent(section)}/schema`),
++        api.get(`/api/config/${encodeURIComponent(section)}`),
++      ]);
++      if (revision !== loadRevision) return;
+       const split = section.startsWith("plugins:");
+-      let schemas: SchemaCacheEntry;
+-      const cached = schemaCache.value[section];
+-      if (cached) {
+-        schemas = cached;
+-      } else {
+-        const schemaR = await api.get(`/api/config/${section}/schema`);
+-        const { metaSchema: ms, configSchema: cs } = splitSchema(schemaR.data.schema, split);
+-        schemas = { rawSchema: schemaR.data.schema, metaSchema: ms, configSchema: cs };
+-        schemaCache.value[section] = schemas;
+-      }
+-      rawSchema.value = schemas.rawSchema;
+-      metaSchema.value = schemas.metaSchema;
+-      configSchema.value = schemas.configSchema;
+-
+-      const dataR = await api.get(`/api/config/${section}`);
+-      const rawData = dataR.data.data ?? {};
+-      const { metaData: md, configData: cd } = splitData(rawData, split);
++      const { metaSchema: ms, configSchema: cs } = splitSchema(schemaR.data.schema, split);
++      const { metaData: md, configData: cd } = splitData(dataR.data.data, split);
++      rawSchema.value = schemaR.data.schema;
++      metaSchema.value = ms;
++      configSchema.value = cs;
+       metaData.value = md;
+       configData.value = cd;
+       etag.value = dataR.data.etag ?? "";
+-      isDirty.value = false;
+     } catch {
+-      error.value = "加载配置失败";
+-      rawSchema.value = null;
+-      metaSchema.value = null;
+-      configSchema.value = null;
+-      metaData.value = {};
+-      configData.value = {};
++      if (revision === loadRevision) error.value = "加载配置失败，请重新打开此配置项。";
+     } finally {
+-      loading.value = false;
+-    }
++      if (revision === loadRevision) loading.value = false;
++    }
++  }
++
++  function cancelLoad() {
++    ++loadRevision;
++    loading.value = false;
+   }
+ 
+   function markDirty() {
+@@ -180,7 +186,7 @@
+       error.value = "配置尚未加载完成，请刷新后重试";
+       return { success: false, message: error.value };
+     }
+-    const merged = { ...metaData.value, ...configData.value };
++    const merged = Array.isArray(configData.value) ? configData.value : { ...metaData.value, ...configData.value };
+     const headers = { "If-Match": etag.value };
+     try {
+       const r = isPluginSection.value
+@@ -197,6 +203,8 @@
+         return { success: false, message: error.value };
+       }
+       isDirty.value = false;
++      await loadSection(currentSection.value);
++      await loadPlugins();
+       return { success: true, message: payload.message || "设置已保存" };
+     } catch (e) {
+       const err = e as { response?: { status?: number; data?: { message?: string; etag?: string } } };
+@@ -223,6 +231,8 @@
+ 
+   async function reloadPlugin(pluginId: string) {
+     await api.post(`/api/plugins/${pluginId}/reload`);
++    await loadPlugins();
++    if (currentSection.value === `plugins:${pluginId}`) await loadSection(currentSection.value);
+   }
+ 
+   return {
+@@ -243,6 +253,7 @@
+     currentPlugin,
+     loadPlugins,
+     loadSection,
++    cancelLoad,
+     markDirty,
+     save,
+     togglePlugin,
+--- a/frontend/src/router/index.ts
++++ b/frontend/src/router/index.ts
+@@ -1,5 +1,6 @@
+ import { createRouter, createWebHistory, type RouteRecordRaw } from "vue-router";
+ import { useAuthStore } from "@/stores/auth";
++import { useSettingsStore, settingsSection } from "@/stores/settings";
+ 
+ const routes: RouteRecordRaw[] = [
+   { path: "/", component: () => import("@/views/Dashboard.vue"), meta: { layout: "default" } },
+@@ -15,7 +16,15 @@
+ 
+ const router = createRouter({ history: createWebHistory(), routes });
+ 
+-router.beforeEach(async (to) => {
++router.beforeEach(async (to, from) => {
++  if (from.path === "/settings" && (to.path !== from.path || settingsSection(to.query.section) !== settingsSection(from.query.section))) {
++    const settings = useSettingsStore();
++    if (settings.savePending) {
++      settings.error = "配置正在保存，请等待完成后再切换。";
++      return false;
++    }
++    if (settings.isDirty && !window.confirm("当前修改未保存，切换后将丢失，是否继续？")) return false;
++  }
+   if (to.path === "/login") return true;
+   const auth = useAuthStore();
+   await auth.init();
+--- a/src/entari_plugin_webui/api/auth.py
++++ b/src/entari_plugin_webui/api/auth.py
+@@ -1,4 +1,7 @@
+ from __future__ import annotations
++
++from arclet.entari.config.file import EntariConfig
++from arclet.entari.plugin import get_plugins
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Request, status
+ from pydantic import BaseModel, Field
+@@ -35,8 +38,42 @@
+ 
+ 
+ @router.get("/check")
+-async def check_auth():
+-    return {"local_mode": is_local_mode(), "initialized": bool(webui_config.password)}
++async def check_auth(
++    request: Request,
++    include_setup: bool = False,
++    store: SessionStore = Depends(get_session_store),
++):
++    payload: dict[str, object] = {"local_mode": is_local_mode(), "initialized": bool(webui_config.password)}
++    if include_setup:
++        # The login bootstrap remains public. Configuration presence is authenticated,
++        # even though this projection never includes credentials or configuration values.
++        require_auth(request, store)
++        payload["setup"] = _setup_summary()
++    return JSONResponse(payload, headers={"Cache-Control": "private, no-store", "Vary": "Cookie"})
++
++
++def _setup_summary() -> dict:
++    plugins = {plug._config_key: plug for plug in get_plugins() if plug.id != "$"}
++    llm = plugins.get("llm")
++    persona = plugins.get("llm_chat")
++    server = plugins.get("server") or plugins.get("entari_plugin_server")
++    adapters = EntariConfig.instance.data.get("adapters")
++    platform_section = "adapters"
++    if not adapters and server is not None:
++        adapters = server.config.get("adapters")
++        platform_section = f"plugins:{server.id}"
++    models = llm.config.get("models", []) if llm is not None else []
++    model_configured = isinstance(models, list) and any(
++        isinstance(model, dict) and bool(model.get("name")) for model in models
++    )
++    return {
++        "platform": {"configured": bool(adapters), "section": platform_section},
++        "model": {"configured": model_configured, "section": f"plugins:{llm.id}" if llm else None},
++        "persona": {
++            "available": bool(persona and persona.is_available),
++            "section": f"plugins:{persona.id}" if persona else None,
++        },
++    }
+ 
+ 
+ @router.post("/login")

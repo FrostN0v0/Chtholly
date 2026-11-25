@@ -1,9 +1,6 @@
-"""Native per-scope opt-in companion mode commands."""
-
+"""Native commands sharing the scope-policy CAS domain with administration."""
 from __future__ import annotations
-
-from datetime import datetime, timezone
-
+from datetime import UTC, datetime
 from sqlalchemy import select
 from arclet.entari import Session, command, metadata
 from arclet.alconna import Args
@@ -12,96 +9,97 @@ from arclet.entari.filter import superusers
 from arclet.entari.plugin import PluginRole
 from entari_plugin_database import get_session
 from arclet.entari.plugin.model import Plugin
-
 from . import store
-from ..models import ChatScope
 from .runtime import current_companion_service
+from ..models import ChatScope
 from ..identity import resolve_chat_identity
-from ..personality import persona_scope_lock, select_scope_persona, resolve_scope_persona
+from ..personality import persona_scope_lock, resolve_scope_persona
 from ..agent_context import current_agent_access
 from ..session_manager import scope_identity, get_or_create_scope, resolve_scope_identity
+from ..scope_policy_store import ensure_scope_policy, load_scope_policy, update_scope_policy
 
 _owner = Plugin.current()
 if _owner is not None and _owner.module.__name__ == __name__:
-    metadata(name="llm_chat_modes", description="Native opt-in companion mode control.", role=PluginRole.UTILITY)
-
+    metadata(name="llm_chat_participation", description="群聊参与方式与独立主动联系设置。", role=PluginRole.UTILITY)
 _superuser = superusers().check
-_LABELS = {"normal": "\u666e\u901a\u5bf9\u8bdd", "companion": "\u81ea\u4e3b\u966a\u4f34"}
+_LABELS = {"directed": "仅点名回应", "followup": "连续对话", "ambient": "自由参与"}
 
 
-async def _existing_scope(session: Session) -> ChatScope | None:
+async def _existing_scope(session):
     identity = scope_identity(session)
     async with get_session() as db:
-        return await db.scalar(
-            select(ChatScope).where(
-                ChatScope.platform == identity.platform,
-                ChatScope.account_id == identity.account_id,
-                ChatScope.channel_id == identity.channel_id,
-            )
-        )
+        return await db.scalar(select(ChatScope).where(ChatScope.platform == identity.platform,
+            ChatScope.account_id == identity.account_id, ChatScope.channel_id == identity.channel_id))
 
 
-@command.on("llmchat mode {requested_mode}", args={"requested_mode": Args["requested_mode?", str]})
-async def conversation_mode(session: Session, requested_mode: str = "") -> str:
-    """Query without model calls; mutation requires a direct operator command."""
-    mode = requested_mode
-    if not mode:
-        scope = await _existing_scope(session)
-        current = await store.get_mode(scope.id, session_factory=get_session) if scope else None
-        label = _LABELS[current.mode if current else "normal"]
-        return "\u5f53\u524d\u6a21\u5f0f\uff1a" + label
-    if mode not in _LABELS:
-        return "\u7528\u6cd5\uff1a/llmchat mode [normal|companion]"
+async def _change(session, *, participation=None, proactive_contact=None):
     if current_agent_access() is not None:
-        return (
-            "\u8bf7\u7531\u7ba1\u7406\u5458\u76f4\u63a5\u53d1\u9001\u6a21\u5f0f\u6307\u4ee4\uff0c"
-            "\u6a21\u578b\u5de5\u5177\u4e0d\u80fd\u81ea\u884c\u542f\u7528\u3002"
-        )
+        return "请由管理员直接发送设置指令，模型工具不能提高参与或联系权限。"
     if await _superuser(session) is STOP:
-        return (
-            "\u6743\u9650\u4e0d\u8db3\uff1a\u4ec5\u914d\u7f6e\u7684\u8d85\u7ea7\u7528\u6237"
-            "\u53ef\u5207\u6362\u5bf9\u8bdd\u6a21\u5f0f\u3002"
-        )
+        return "权限不足：仅配置的超级用户可修改范围设置。"
     runtime = current_companion_service()
     if runtime is None:
-        return "\u81ea\u4e3b\u966a\u4f34\u670d\u52a1\u5c1a\u672a\u5c31\u7eea\uff0c\u672a\u4fee\u6539\u6a21\u5f0f\u3002"
-    if mode == "normal" and await _existing_scope(session) is None:
-        return "\u5f53\u524d\u5df2\u662f\u666e\u901a\u5bf9\u8bdd\uff0c\u672a\u521b\u5efa\u65b0\u72b6\u6001\u3002"
+        return "聊天服务尚未就绪，未修改设置。"
     scope = await get_or_create_scope(await resolve_scope_identity(session))
     async with persona_scope_lock(scope.id):
         persona = await resolve_scope_persona(runtime.config, scope.id)
-        await select_scope_persona(runtime.config, scope.id, persona.key)
-        actor = await resolve_chat_identity(session) if mode == "companion" else None
-        previous = await store.get_mode(scope.id)
-        current = await store.set_mode(
-            scope.id,
-            mode,
-            persona_key=persona.key,
-            now=datetime.now(timezone.utc),
-            expected_revision=previous.revision,
-        )
-        if current.revision != previous.revision:
-            await runtime.cancel_scope(scope.id)
-        if actor is not None:
-            await store.register_member(
-                scope.id,
-                persona.key,
-                user_id=actor.user_id,
-                platform_user_id=str(session.user.id),
-                display_name=actor.display_name,
-                now=datetime.now(timezone.utc),
-            )
+        async with get_session() as db:
+            previous = await ensure_scope_policy(db, scope, persona.key, default_mode=runtime.config.participation.default_mode)
+            await db.commit()
+        current = await update_scope_policy(scope.id, expected_revision=previous.revision,
+            participation=participation if participation is not None else previous.participation,
+            proactive_contact=proactive_contact if proactive_contact is not None else previous.proactive_contact,
+            persona_key=persona.key, now=datetime.now(UTC))
+        if proactive_contact is True:
+            actor = await resolve_chat_identity(session)
+            await store.register_member(scope.id, persona.key, user_id=actor.user_id,
+                platform_user_id=str(session.user.id), display_name=actor.display_name, now=datetime.now(UTC))
     runtime.wake()
-    if current.revision == previous.revision:
-        return "\u5f53\u524d\u5df2\u662f" + _LABELS[mode] + "\uff0c\u672a\u91cd\u590d\u542f\u52a8\u3002"
-    if mode == "normal":
-        return (
-            "\u5df2\u5207\u6362\u4e3a\u666e\u901a\u5bf9\u8bdd\uff1b\u81ea\u4e3b\u6d3b\u52a8\u548c"
-            "\u8054\u7cfb\u5df2\u505c\u6b62\uff0c\u72b6\u6001\u4fdd\u7559\uff0c\u660e\u786e\u63d0"
-            "\u9192\u4e0d\u53d7\u5f71\u54cd\u3002"
-        )
-    return (
-        "\u5df2\u5728\u5f53\u524d\u5bf9\u8bdd\u542f\u7528\u81ea\u4e3b\u966a\u4f34\uff1b\u5141"
-        "\u8bb8\u89d2\u8272\u6d3b\u52a8\u3001\u6301\u7eed\u5173\u6ce8\u4e0e\u53d7\u9650\u4e3b"
-        "\u52a8\u8054\u7cfb\u3002"
-    )
+    return f"群聊参与方式：{_LABELS[current.participation]}；主动联系：{'已开启' if current.proactive_contact else '已关闭'}。明确提醒不受影响。"
+
+
+@command.on("llmchat participation {requested}", args={"requested": Args["requested?", str]})
+async def participation(session: Session, requested: str = "") -> str:
+    from satori import ChannelType
+    if session.channel.type == ChannelType.DIRECT:
+        return "私聊正常接收本人输入，不使用群聊参与方式。"
+    if requested and requested not in _LABELS:
+        return "用法：/llmchat participation [directed|followup|ambient]"
+    if requested:
+        return await _change(session, participation=requested)
+    scope = await _existing_scope(session)
+    async with get_session() as db:
+        policy = await load_scope_policy(db, scope.id) if scope else None
+    runtime = current_companion_service()
+    default_label = _LABELS[runtime.config.participation.default_mode] if runtime is not None else "服务未就绪"
+    return "群聊参与方式：" + (_LABELS[policy.participation] if policy else f"尚未建立范围设置（新范围默认：{default_label}）")
+
+
+@command.on("llmchat proactive {requested}", args={"requested": Args["requested?", str]})
+async def proactive_contact(session: Session, requested: str = "") -> str:
+    if requested not in {"", "on", "off"}:
+        return "用法：/llmchat proactive [on|off]"
+    if requested:
+        return await _change(session, proactive_contact=requested == "on")
+    scope = await _existing_scope(session)
+    async with get_session() as db:
+        policy = await load_scope_policy(db, scope.id) if scope else None
+    return "主动联系：" + ("已开启" if policy and policy.proactive_contact else "已关闭")
+
+
+@command.on("llmchat contact {requested}", args={"requested": Args["requested?", str]})
+async def contact_preference(session: Session, requested: str = "") -> str:
+    from ..contact_preference import set_contact_preference
+    from ..member_command_identity import resolve_member_command_owner
+    from ..reminders import store as reminder_store
+    if requested not in {"", "on", "off"}:
+        return "用法：/llmchat contact [on|off]"
+    if requested:
+        return await set_contact_preference(session, requested == "on")
+    owner = await resolve_member_command_owner(session)
+    if owner is None:
+        return "无法确认当前发送者，请从本人账号发送指令。"
+    preference = await reminder_store.get_preference(account_id=owner.account_id, unified_user_id=owner.unified_user_id)
+    if preference is None:
+        return "联系偏好：未单独记录，继承范围规则；不代表本人新授予私聊许可。"
+    return "联系偏好：" + ("已允许" if preference.enabled else "已关闭")

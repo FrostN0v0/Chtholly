@@ -298,7 +298,7 @@ class WebArtifactService(Service):
         self.public_origin = normalize_public_origin(public_origin)
         self.capture_url = capture_url.strip() if isinstance(capture_url, str) else ""
         self.capture_token = capture_token.strip() if isinstance(capture_token, str) else ""
-        self.ttl_hours = max(1, min(168, ttl_hours)) if type(ttl_hours) is int else 24
+        self.ttl_hours = ttl_hours
         self.store = store if store is not None else ArtifactStore(self.root)
         if capture_client is not None:
             self.capture_client = capture_client

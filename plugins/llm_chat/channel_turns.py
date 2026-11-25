@@ -51,6 +51,27 @@ def participant_turn_active(platform: str, account_id: str, channel_id: str, use
     active = _ACTIVE_PARTICIPANT_TURNS.get((platform, account_id, channel_id, user_id))
     return active is not None and not active.task.done()
 
+def participant_owner_accepts(session: Session, policy) -> bool:
+    active = _ACTIVE_PARTICIPANT_TURNS.get(participant_scope(session))
+    if active is None or active.task.done() or active.resume_scope_id is not None:
+        return False
+    state = active.state
+    snapshot = getattr(state, "scope_policy", None)
+    return bool(policy.participation != "directed" and state.accepting and not state.closed and not state.input_sealed
+                and snapshot is not None and (snapshot.scope_id, snapshot.revision, snapshot.persona_key)
+                == (policy.scope_id, policy.revision, policy.persona_key))
+
+
+def fence_participant_scope(scope_id: int, *, platform_user_id: str | None = None) -> None:
+    for active in tuple(_ACTIVE_PARTICIPANT_TURNS.values()):
+        snapshot = getattr(active.state, "scope_policy", None)
+        if snapshot is not None and snapshot.scope_id == scope_id and (
+            platform_user_id is None or active.state.scope[3] == platform_user_id
+        ):
+            active.state.accepting = False
+            active.state.closed = True
+
+
 
 async def _run_participant_turn(handler: _Handler, session: Session, ctx: Contexts, state: SteeringState) -> object:
     with steering_scope(state):
@@ -136,6 +157,7 @@ def steer_participant_turn(handler: _Handler) -> _Handler:
         from .questions.runtime import current_question_resume
 
         resume = current_question_resume()
+        admission_policy = ctx.get("$llm_chat_member_admission")
         resume_scope_id = resume.scope_id if resume is not None else None
         scope = participant_scope(session)
         unload_generation = _UNLOAD_GENERATION
@@ -149,6 +171,10 @@ def steer_participant_turn(handler: _Handler) -> _Handler:
         try:
             while True:
                 await admission.ready.wait()
+                if admission_policy is not None:
+                    from .participation_admission import admission_current
+                    if not await admission_current(session, admission_policy):
+                        return BLOCK
                 async with queue.lock:
                     if unload_generation != _UNLOAD_GENERATION:
                         raise asyncio.CancelledError("Participant steering plugin unloaded")
@@ -161,6 +187,8 @@ def steer_participant_turn(handler: _Handler) -> _Handler:
                         active = None
                     if active is None:
                         state = SteeringState(session, ctx)
+                        if admission_policy is not None:
+                            state.scope_policy = admission_policy.policy
                         owner = asyncio.create_task(_run_participant_turn(handler, session, ctx, state))
                         _ACTIVE_PARTICIPANT_TURNS[scope] = _ActiveParticipantTurn(owner, state, resume_scope_id)
                         _release_admission(queue, admission)

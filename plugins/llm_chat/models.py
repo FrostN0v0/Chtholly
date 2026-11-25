@@ -222,7 +222,9 @@ class UserAffect(Base):
     updated_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
 
 
-class RelationshipIdentity(Base):
+class CanonicalIdentity(Base):
+    """Keep module ownership stable so native migrations do not retire this table."""
+
     __tablename__ = "chat_relationship_identities"
     source_user_id: Mapped[str] = mapped_column(primary_key=True)
     channel_id: Mapped[str] = mapped_column(primary_key=True)
@@ -237,7 +239,7 @@ class RelationshipEvidence(Base):
     )
     turn_id: Mapped[int] = mapped_column(primary_key=True)
     subject_user_id: Mapped[str] = mapped_column(primary_key=True)
-    """Immutable captured input author; user_id remains the current canonical owner."""
+    """Historical IDs remain unchanged after cutover; resolve current bindings when reading."""
     user_id: Mapped[str]
     channel_id: Mapped[str]
     persona_prompt: Mapped[str] = mapped_column(Text)

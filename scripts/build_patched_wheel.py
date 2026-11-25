@@ -43,13 +43,24 @@ PACKAGES = {
     "entari": WheelSpec(
         "arclet_entari",
         "0.19.2",
-        "0.19.2+chtholly.2",
+        "0.19.2+chtholly.3",
         "https://files.pythonhosted.org/packages/4f/e2/"
         "0427e71958084aa10cc794ebb54533246bd6b97bfb202cb6224466def1c7/"
         "arclet_entari-0.19.2-py3-none-any.whl",
         "98d3f1ed053c4264186cb0513827caaae7f74fc2067e2547f5aebd0fe3712fd1",
         "entari-0.19.2-native-reload.patch",
         "entari",
+    ),
+    "launart": WheelSpec(
+        "launart",
+        "0.8.2",
+        "0.8.2+chtholly.1",
+        "https://files.pythonhosted.org/packages/4c/b9/"
+        "387b759164a13152a96e060ccf18b596f83025981ac84dc68efa0ef5cac6/"
+        "launart-0.8.2-py3-none-any.whl",
+        "081bcfdeb6db747cd96e479dae23c3c918ad4d570c4078a8adffcf81aeecea0c",
+        "launart-0.8.2-cancelled-service.patch",
+        "launart",
     ),
     "htmlrender": WheelSpec(
         "entari_plugin_htmlrender",
@@ -64,11 +75,11 @@ PACKAGES = {
     ),
     "llm": WheelSpec(
         "entari_plugin_llm",
-        "0.2.2",
-        "0.2.2+chtholly.3",
-        "https://codeload.github.com/ArcletProject/entari-plugin-llm/tar.gz/1845f1c3c65f9df4493e97f96a4c43938b176320",
-        "0dbcbb9d271fe4b1ca4032b6b4f6c6347f56af595cad48cd097e0185735e5df4",
-        "llm-0.2.2-entari-019.patch",
+        "0.5.0rc4",
+        "0.5.0rc4+chtholly.1",
+        "https://codeload.github.com/ArcletProject/entari-plugin-llm/tar.gz/8f2df13399070bce00c64a86f695fa1840dfb056",
+        "205951974c1d314a1909ad23a04fe02adfd92934e2d4af8f9c99bc331b23cdd1",
+        "llm-0.5.0rc4-runtime.patch",
         "llm",
         source_archive=True,
     ),
@@ -120,7 +131,7 @@ PACKAGES = {
     "webui": WheelSpec(
         "entari_plugin_webui",
         "1.1.1",
-        "1.1.1+chtholly.1",
+        "1.1.1+chtholly.4",
         "https://files.pythonhosted.org/packages/72/7d/"
         "bd7d87ea82eeb120b8e448fae13b3f8a1788b5a0fae0bc6973dbdec7d9d8/"
         "entari_plugin_webui-1.1.1-py3-none-any.whl",
@@ -134,11 +145,21 @@ MAX_WHEEL_BYTES = 16 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 30
 ZIP_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 BUILD_BACKEND = "pdm-backend==2.5.0"
-WEBUI_SOURCE_URL = "https://codeload.github.com/ArcletProject/entari-plugin-webui/tar.gz/refs/tags/v1.1.1"
-WEBUI_SOURCE_SHA256 = "abee0fa586beac41f163dd3c0bb64ea5d89cf8cde65849e7a2999a0dd156d5be"
+WEBUI_SOURCE_URL = "https://codeload.github.com/ArcletProject/entari-plugin-webui/tar.gz/0b9dbd0e5d1d42ead19b9a7e3a52d16405fb77c7"
+WEBUI_SOURCE_SHA256 = "71d8046043105272c0167ae9fff1e1775ebb101ef1efdd506c9fafe346690c6c"
 WEBUI_LOCK_SHA256 = "7d20ca283e2405241995db377b4dce493f81707d3fb1830376a2eef99e8f432c"
 WEBUI_NODE_VERSION = "v24.15.0"
 WEBUI_NPM_VERSION = "11.12.1"
+WEBUI_PRODUCT_PATCHES = (
+    "webui-1.1.1-product-navigation.patch",
+    "webui-1.1.1-product-schema.patch",
+    "webui-1.1.1-config-etag.patch",
+    "webui-1.1.1-config-ops.patch",
+    "webui-1.1.1-config-status.patch",
+    "webui-1.1.1-config-defaults.patch",
+    "webui-1.1.1-config-source-view.patch",
+    "webui-1.1.1-ui-experience.patch",
+)
 
 
 class BuildError(Exception):
@@ -404,6 +425,8 @@ def build_webui_frontend(spec: WheelSpec, workspace: Path, wheel: Path, archive:
     if hashlib.sha256((frontend / "package-lock.json").read_bytes()).hexdigest() != WEBUI_LOCK_SHA256:
         raise BuildError("WebUI frontend dependency lock does not match the pinned source")
     apply_patch(source_spec, source)
+    for patch in WEBUI_PRODUCT_PATCHES:
+        apply_patch(replace(source_spec, patch=patch), source)
     for arguments in (("ci", "--no-audit", "--no-fund"), ("run", "build")):
         subprocess.run([*npm_command, *arguments], cwd=frontend, timeout=300, check=True)
     built = source / "src" / "entari_plugin_webui" / "static" / "frontend"
@@ -412,6 +435,13 @@ def build_webui_frontend(spec: WheelSpec, workspace: Path, wheel: Path, archive:
     target = wheel / "entari_plugin_webui" / "static" / "frontend"
     shutil.rmtree(target)
     shutil.copytree(built, target)
+    package = source / "src" / "entari_plugin_webui"
+    for path in sorted(package.rglob("*.py")):
+        target = wheel / "entari_plugin_webui" / path.relative_to(package)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, target)
+    shutil.copyfile(source / "src" / "entari_webui_config_ops.py", wheel / "entari_webui_config_ops.py")
+    (wheel / "entari_plugin_webui" / "services" / "config_ops.py").unlink()
 
 
 def install_webui_theme(source: Path) -> None:
@@ -459,20 +489,26 @@ def build(
     """Verify, build, patch and atomically publish a pinned distribution."""
     output = output or spec.output
     data = read_upstream(spec, upstream)
-    with tempfile.TemporaryDirectory(prefix="chtholly-wheel-") as directory:
+    directory = tempfile.mkdtemp(prefix="chtholly-wheel-")
+    try:
         workspace = Path(directory).resolve()
         if spec.source_archive:
             data = build_source_wheel(spec, data, workspace)
         source = workspace / "wheel"
         extract_upstream(data, source)
-        apply_patch(spec, source)
         if spec.directory == "webui":
             build_webui_frontend(spec, workspace, source, frontend_source)
             install_webui_theme(source)
         if spec.directory == "permission":
             install_permission_readme(spec, source)
         update_metadata(spec, source)
+        apply_patch(spec, source)
         publish_wheel(spec, source, output)
+    finally:
+        cleanup_path = str(Path(directory).resolve())
+        if os.name == "nt":
+            cleanup_path = "\\\\?\\" + cleanup_path
+        shutil.rmtree(cleanup_path)
     return output
 
 

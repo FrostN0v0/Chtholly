@@ -1,0 +1,18 @@
+diff --git a/launart/manager.py b/launart/manager.py
+--- a/launart/manager.py
++++ b/launart/manager.py
+@@ -78,11 +78,12 @@
+                 ManagerStatus.exiting: True,
+             }
+         )
+-        if "cleanup" in component.stages:
++        # Completed or cancelled launches cannot enter another lifecycle phase.
++        if "cleanup" in component.stages and not task.done():
+             await self._sideload_cleanup(component)
+ 
+-        if not task.done() or not task.cancelled():  # pragma: worst case
++        if not task.cancelled():
+             await task
+         logger.info(f"Sideload {component.id}: completed.")
+         del self.tasks[component.id]
+         del self.components[component.id]

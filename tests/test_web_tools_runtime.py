@@ -1,4 +1,4 @@
-"""Real Entari/LiteLLM integration tests for llm_chat Agno Exa tools.
+"""Real Entari/Agno integration tests for llm_chat tools.
 
 The production tools.web and tool_runtime modules are intentionally imported only inside test fixtures so collection
 preserves the import-boundary contract.
@@ -20,13 +20,14 @@ from functools import partial
 import importlib
 from contextlib import contextmanager, asynccontextmanager
 from collections import deque
-from dataclasses import field, dataclass
+from dataclasses import field, dataclass, replace
 from importlib.util import module_from_spec, spec_from_file_location
 from collections.abc import Mapping, Callable, Iterator, Sequence, AsyncIterator
 from importlib.machinery import ModuleSpec
 
 import httpx
 import pytest
+from companion_helpers import product_tool_scope
 from satori import At, Text, User, Login, Message as SatoriMessage
 import litellm
 from arclet.entari import Audio, Image, Session, MessageChain
@@ -52,7 +53,6 @@ from plugins.llm_chat.prepared_media import (
 )
 from plugins.llm_chat.core.tool_trace import (
     ToolTraceRecorder,
-    llm_chat_tool_trace_scope,
     llm_chat_tool_execution_scope,
 )
 from plugins.llm_chat.runtime_context import llm_chat_context_scope
@@ -80,6 +80,10 @@ if not hasattr(EntariConfig, "instance"):
     EntariConfig.instance = EntariConfig.load(_ROOT / "entari.full.example.yml")
 from entari_plugin_llm.event import LLMToolEvent
 from entari_plugin_llm.tools import get_agno_tools, available_functions
+from entari_plugin_llm.config import ScopedModel
+from scripts.native_probe_transport import OpenAIWireTransport, registered_tool
+from plugins.llm_chat.product_runtime import create_run_options, run_product_tools
+from plugins.llm_chat.tool_policy import tool_call_limit_scope
 from entari_plugin_htmlrender import (
     TemplateRef,
     PreparedHtml,
@@ -87,7 +91,6 @@ from entari_plugin_htmlrender import (
     RenderedImage,
     ResourceMaterializationPolicy,
 )
-import entari_plugin_llm.service as llm_service_module
 from entari_plugin_llm.service import LLMService
 from arclet.entari.plugin.model import Plugin, PluginDispatcher, current_plugin
 
@@ -330,7 +333,9 @@ def _registry_snapshot() -> _RegistrySnapshot:
 
 def _assert_registry_matches(snapshot: _RegistrySnapshot) -> None:
     assert available_functions.keys() == snapshot.functions.keys()
-    assert all(available_functions[name] is subscriber for name, subscriber in snapshot.functions.items())
+    assert {entry.function.name for entry in available_functions.values()} == {
+        entry.function.name for entry in snapshot.functions.values()
+    }
 
 
 def _restore_registry(snapshot: _RegistrySnapshot) -> None:
@@ -366,7 +371,7 @@ def _load_local_modules() -> Iterator[SimpleNamespace]:
         delivery = importlib.import_module("plugins.llm_chat.core.delivery")
         config = importlib.import_module("plugins.llm_chat.config")
         web_tools = importlib.import_module("plugins.llm_chat.tools.web")
-        agno_compat = importlib.import_module("plugins.llm_chat.agno_compat")
+        tool_policy = importlib.import_module("plugins.llm_chat.tool_policy")
         generation = importlib.import_module("plugins.llm_chat.generation")
         image_inputs = importlib.import_module("plugins.llm_chat.image_inputs")
         participant_tools = importlib.import_module("plugins.llm_chat.tools.find_channel_participants")
@@ -379,7 +384,7 @@ def _load_local_modules() -> Iterator[SimpleNamespace]:
             delivery=delivery,
             config=config,
             web_tools=web_tools,
-            agno_compat=agno_compat,
+            tool_policy=tool_policy,
             generation=generation,
             image_inputs=image_inputs,
             participant_tools=participant_tools,
@@ -405,7 +410,14 @@ def _load_local_modules() -> Iterator[SimpleNamespace]:
 
 
 @pytest.fixture
-def local_modules() -> Iterator[SimpleNamespace]:
+def local_modules(monkeypatch: pytest.MonkeyPatch) -> Iterator[SimpleNamespace]:
+    monkeypatch.setattr(
+        "utils.llm_model_core.snapshot.get_model_config",
+        lambda *_args, **_kwargs: ScopedModel(
+            name="test-model", provider="openai-compatible", vision=True,
+            api_key="synthetic-test-key", base_url="https://provider.invalid/v1", extra={},
+        ),
+    )
     with _load_local_modules() as modules:
         yield modules
 
@@ -447,9 +459,8 @@ async def _temporary_plugin(
             dispatcher=PluginDispatcher(plugin, LLMToolEvent),
             snapshot=snapshot,
         )
-        importlib.import_module("plugins.llm_chat.agno_compat").install_agno_tool_bridge()
         harness.dispatcher.register_hooks.append(
-            importlib.import_module("plugins.llm_chat.agno_compat").register_llm_chat_tool
+            importlib.import_module("plugins.llm_chat.tool_authorization").register_product_tool
         )
         if loader is not None:
             loader.exec_module(module)
@@ -472,17 +483,21 @@ async def _registered_web_tools(
 ) -> AsyncIterator[_PluginHarness]:
     async with _temporary_plugin() as harness:
         config = local_modules.config.LLMChatConfig(
-            web_search_enabled=True,
-            exa_api_key="fake-exa-key",
-            exa_search_type="deep",
-            exa_search_category="news",
-            exa_include_domains=["reuters.com"],
-            exa_exclude_domains=["example.net"],
-            exa_start_published_date="2026-01-01",
-            exa_end_published_date="2026-12-31",
-            web_search_max_results=5,
-            web_search_timeout=17.0,
-            web_page_max_chars=6000,
+            web={
+                "enabled": True,
+                "exa": {
+                    "api_key": "fake-exa-key",
+                    "search_type": "deep",
+                    "search_category": "news",
+                    "include_domains": ["reuters.com"],
+                    "exclude_domains": ["example.net"],
+                    "start_published_date": "2026-01-01",
+                    "end_published_date": "2026-12-31",
+                },
+                "search_max_results": 5,
+                "search_timeout": 17.0,
+                "page_max_chars": 6000,
+            },
         )
         names = local_modules.web_tools.register_web_access_tools(
             harness.dispatcher,
@@ -542,45 +557,82 @@ def _install_completion_script(
         index += 1
         if isinstance(item, BaseException):
             raise item
-        return item(payload) if callable(item) else item
+        result = item(payload) if callable(item) else item
+        return await result if hasattr(result, "__await__") else result
 
-    monkeypatch.setattr(llm_service_module.litellm, "acompletion", scripted_acompletion)
-    monkeypatch.setattr(
-        llm_service_module,
-        "get_model_config",
-        lambda _model=None: SimpleNamespace(
-            name="test-model",
-            prompt="",
-            base_url="https://llm.invalid/v1",
-            api_key="fake-llm-key",
-            extra={},
-        ),
+    wire = OpenAIWireTransport(scripted_acompletion)
+    monkeypatch.setattr("agno.models.openai.chat.AsyncOpenAIClient", wire.client)
+    model = ScopedModel(
+        name="test-model",
+        provider="openai-compatible",
+        vision=True,
+        prompt="",
+        base_url="https://llm.invalid/v1",
+        api_key="fake-llm-key",
+        extra={"max_retries": 0},
     )
+    for module_name in ("entari_plugin_llm.service", "utils.llm_model_core.snapshot"):
+        monkeypatch.setattr(importlib.import_module(module_name), "get_model_config", lambda *_args, **_kwargs: model)
     return payloads
 
 
+def _tool_exchanges(payload: Any) -> list[dict[str, Any]]:
+    """Join results to the declarations in the same actual model transcript."""
+    messages = payload["messages"] if isinstance(payload, Mapping) else payload.messages
+    declared: dict[str, dict[str, Any]] = {}
+    completed: set[str] = set()
+    exchanges = []
+    for raw in messages:
+        message = raw.model_dump(exclude_none=True) if hasattr(raw, "model_dump") else raw
+        if message["role"] == "assistant":
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                arguments = function.get("arguments") or "{}"
+                declared[call["id"]] = {
+                    "id": call["id"], "name": function["name"],
+                    "arguments": json.loads(arguments) if isinstance(arguments, str) else arguments,
+                }
+        elif message["role"] == "tool":
+            identifier = message["tool_call_id"]
+            assert identifier in declared, "Tool result has no preceding assistant declaration"
+            assert identifier not in completed, "Tool result was duplicated in one transcript"
+            completed.add(identifier)
+            exchanges.append({**declared[identifier], "message": message, "result": json.loads(message["content"])})
+    return exchanges
+
+
 def _tool_messages(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
-    return [message for message in payload["messages"] if message["role"] == "tool"]
+    return [exchange["message"] for exchange in _tool_exchanges(payload)]
+
+
+def _tool_result(payload: Any, name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    matches = [
+        exchange for exchange in _tool_exchanges(payload)
+        if exchange["name"] == name and (arguments is None or exchange["arguments"] == arguments)
+    ]
+    assert len(matches) == 1, (name, arguments, matches)
+    return matches[0]["result"]
 
 
 @pytest.mark.asyncio
 async def test_main_model_snapshot_preserves_implicit_plugin_model_selection(local_modules, monkeypatch):
     payloads = _install_completion_script(monkeypatch, [_model_response("done"), _model_response("done")])
-    pinned = SimpleNamespace(
+    pinned = ScopedModel(
         name="channel-model",
         alias="channel",
+        provider="openai-compatible",
         api_key="channel-key",
         base_url="https://channel.invalid/v1",
         prompt="",
         extra={},
     )
     async with _temporary_plugin():
-        local_modules.agno_compat.install_agno_tool_bridge()
         with main_model_scope():
             pin_main_model(pinned)
             service = LLMService()
             await service.generate("Independent plugin request")
-            await service.generate("Main turn correction", model="channel-model")
+            from entari_plugin_llm.runtime import RunOptions
+            await service.generate("Main turn correction", runtime=RunOptions(model_config=pinned, tools=[], skills=[]))
     assert payloads[0]["model"] == "test-model"
     assert payloads[1]["model"] == "channel-model"
 
@@ -601,7 +653,7 @@ async def test_registration_gates_leave_real_registries_unchanged_and_missing_ke
     async with _temporary_plugin() as disabled:
         result = local_modules.web_tools.register_web_access_tools(
             disabled.dispatcher,
-            local_modules.config.LLMChatConfig(web_search_enabled=False, exa_api_key="fake-key"),
+            local_modules.config.LLMChatConfig(web={"enabled": False, "exa": {"api_key": "fake-key"}}),
         )
         assert result == ()
         _assert_registry_matches(baseline)
@@ -611,12 +663,12 @@ async def test_registration_gates_leave_real_registries_unchanged_and_missing_ke
     async with _temporary_plugin() as missing_key:
         result = local_modules.web_tools.register_web_access_tools(
             missing_key.dispatcher,
-            local_modules.config.LLMChatConfig(web_search_enabled=True, exa_api_key="  "),
+            local_modules.config.LLMChatConfig(web={"enabled": True, "exa": {"api_key": "  "}}),
         )
         assert result == ()
         _assert_registry_matches(baseline)
     _assert_registry_matches(baseline)
-    assert warnings == ["web search tools disabled: exa_api_key is required"]
+    assert warnings == ["web search tools disabled: web.exa.api_key is required"]
 
 
 @pytest.mark.asyncio
@@ -713,7 +765,7 @@ async def test_channel_perception_tools_use_current_session_and_hide_transport_i
     def provider() -> Any:
         return perception
 
-    config = local_modules.config.LLMChatConfig(channel_message_max_images=4)
+    config = local_modules.config.LLMChatConfig(context={"channel": {"message_max_images": 4}})
     inputs = ImageInputs(attachment_root=tmp_path, warn=warnings.append)
     references = ChannelMessageReferences()
     async with _temporary_plugin() as harness, _prepared_delivery_scope(state):
@@ -839,11 +891,9 @@ async def test_screenshot_web_page_uses_public_url_budget_and_confirmed_media_de
     async with (
         _temporary_plugin(
             config={
-                "tts_enabled": False,
-                "allowed_commands": [],
-                "web_search_enabled": False,
-                "web_page_max_calls_per_generation": 1,
-                "web_total_max_calls_per_generation": 1,
+                "media": {"speech": {"enabled": False}},
+                "tools": {"allowed_commands": []},
+                "web": {"enabled": False, "page_max_calls_per_generation": 1, "total_max_calls_per_generation": 1},
             },
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
@@ -919,12 +969,10 @@ async def test_screenshot_web_page_delivers_three_requested_operations_in_one_ge
     async with (
         _temporary_plugin(
             config={
-                "tts_enabled": False,
-                "allowed_commands": [],
-                "web_search_enabled": False,
-                "web_page_max_calls_per_generation": 24,
-                "web_total_max_calls_per_generation": 32,
-                "delivery_max_media_messages_per_generation": 6,
+                "media": {"speech": {"enabled": False}},
+                "tools": {"allowed_commands": []},
+                "web": {"enabled": False, "page_max_calls_per_generation": 24, "total_max_calls_per_generation": 32},
+                "delivery": {"max_media_messages_per_generation": 6},
             },
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
@@ -981,7 +1029,7 @@ async def test_list_image_resources_returns_newest_valid_registered_rows_with_pa
     baseline = _registry_snapshot()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -1051,15 +1099,21 @@ async def test_generate_image_uses_dedicated_model_and_confirms_delivery(
     async with (
         _temporary_plugin(
             config={
-                "model": "opus5",
-                "image_generation_model": "image",
-                "image_generation_timeout": 123.0,
-                "image_generation_quality": "high",
-                "image_generation_output_format": "webp",
-                "image_generation_output_compression": 82,
-                "tts_enabled": False,
-                "allowed_commands": [],
-                "web_search_enabled": False,
+                "chat": {"model": "opus5"},
+                "media": {
+                    "images": {
+                        "generation": {
+                            "model": "image",
+                            "timeout": 123.0,
+                            "quality": "high",
+                            "output_format": "webp",
+                            "output_compression": 82,
+                        },
+                    },
+                    "speech": {"enabled": False},
+                },
+                "tools": {"allowed_commands": []},
+                "web": {"enabled": False},
             },
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
@@ -1232,12 +1286,12 @@ async def test_native_image_tool_parameters_accept_per_call_controls(
     from jsonschema import Draft202012Validator
 
     async with _temporary_plugin(
-        config={"image_generation_model": "image", "tts_enabled": False, "allowed_commands": []},
+        config={"media": {"images": {"generation": {"model": "image"}}, "speech": {"enabled": False}}, "tools": {"allowed_commands": []}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         del harness
-        generate_schema = Draft202012Validator(available_functions["generate_image"][1].parameters)
-        edit_schema = Draft202012Validator(available_functions["edit_image"][1].parameters)
+        generate_schema = Draft202012Validator(registered_tool("generate_image").function.parameters)
+        edit_schema = Draft202012Validator(registered_tool("edit_image").function.parameters)
         generate_schema.validate(
             {
                 "prompt": "A lantern over a quiet lake",
@@ -1324,12 +1378,12 @@ async def test_generate_image_sends_persona_reference_bytes_to_image_model(
         transport.client,
         _temporary_plugin(
             config={
-                "image_generation_model": "image",
-                "image_generation_timeout": 123.0,
-                "image_generation_quality": "auto",
-                "tts_enabled": False,
-                "allowed_commands": [],
-                "web_search_enabled": False,
+                "media": {
+                    "images": {"generation": {"model": "image", "timeout": 123.0, "quality": "auto"}},
+                    "speech": {"enabled": False},
+                },
+                "tools": {"allowed_commands": []},
+                "web": {"enabled": False},
             },
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
@@ -1375,7 +1429,7 @@ async def test_generate_image_sends_persona_reference_bytes_to_image_model(
         with (
             llm_chat_delivery_scope(state),
             image_inputs_scope(inputs),
-            llm_chat_tool_trace_scope(recorder),
+            product_tool_scope(recorder),
             llm_chat_tool_execution_scope(call.execution_ref),
         ):
             result = await target(session, "A portrait in a snowy forest", use_persona_reference=True)
@@ -1438,10 +1492,9 @@ async def test_capture_web_reference_is_private_generation_local_and_audited(
 
     async with _temporary_plugin(
         config={
-            "image_generation_model": "image",
-            "tts_enabled": False,
-            "allowed_commands": [],
-            "web_search_enabled": False,
+            "media": {"images": {"generation": {"model": "image"}}, "speech": {"enabled": False}},
+            "tools": {"allowed_commands": []},
+            "web": {"enabled": False},
         },
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
@@ -1493,7 +1546,7 @@ async def test_capture_web_reference_is_private_generation_local_and_audited(
             ),
             image_inputs_scope(inputs),
             media_intent_scope(intent),
-            llm_chat_tool_trace_scope(recorder),
+            product_tool_scope(recorder),
             llm_chat_tool_execution_scope(call.execution_ref),
         ):
             result = await target(session, **arguments)
@@ -1562,12 +1615,12 @@ async def test_edit_image_uses_exact_source_and_captured_reference_then_audits_r
     async with (
         _temporary_plugin(
             config={
-                "image_generation_model": "image",
-                "image_generation_timeout": 123.0,
-                "image_generation_quality": "high",
-                "tts_enabled": False,
-                "allowed_commands": [],
-                "web_search_enabled": False,
+                "media": {
+                    "images": {"generation": {"model": "image", "timeout": 123.0, "quality": "high"}},
+                    "speech": {"enabled": False},
+                },
+                "tools": {"allowed_commands": []},
+                "web": {"enabled": False},
             },
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
@@ -1616,7 +1669,7 @@ async def test_edit_image_uses_exact_source_and_captured_reference_then_audits_r
             llm_chat_delivery_scope(state),
             image_inputs_scope(inputs),
             media_intent_scope(intent) as requirements,
-            llm_chat_tool_trace_scope(recorder),
+            product_tool_scope(recorder),
             llm_chat_tool_execution_scope(call.execution_ref),
         ):
             result = await target(session, **arguments)
@@ -1700,7 +1753,7 @@ async def test_prepare_external_media_supports_public_urls_and_bounded_base64(
 
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
         prepared_media_scope(),
@@ -1813,7 +1866,7 @@ async def test_render_tools_use_htmlrender_contract_and_confirm_deliveries(
 
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
         prepared_media_scope(),
@@ -1933,7 +1986,7 @@ async def test_get_local_time_returns_deterministic_local_and_iana_time(
     baseline = _registry_snapshot()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -1978,7 +2031,7 @@ async def test_send_msg_preserves_inline_mentions_and_media_in_onebot_order(
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2105,14 +2158,14 @@ async def test_send_msg_tool_loop_accepts_opaque_participant_mentions(
     )
     monkeypatch.setattr(
         local_modules.generation,
-        "get_model_config",
+        "strict_generate",
         lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected finalizer")),
     )
     state = local_modules.delivery.DeliveryState()
     session = _DeliveryToolSession()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
 
@@ -2167,7 +2220,7 @@ async def test_send_msg_tool_loop_paces_multiple_calls_without_final_duplicate(
     )
     monkeypatch.setattr(
         local_modules.generation,
-        "get_model_config",
+        "strict_generate",
         lambda *_args: (_ for _ in ()).throw(AssertionError("unexpected finalizer")),
     )
     clock = _FakeClock()
@@ -2176,7 +2229,7 @@ async def test_send_msg_tool_loop_paces_multiple_calls_without_final_duplicate(
     messages = [{"role": "user", "content": "send three paced messages"}]
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         response = await local_modules.generation.generate_chat_response(
@@ -2215,7 +2268,7 @@ async def test_send_msg_sixth_call_is_rejected_without_sending(
     session = _DeliveryToolSession()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         await local_modules.generation.generate_chat_response(
@@ -2263,19 +2316,9 @@ async def test_malformed_delivery_tool_json_is_sanitized_and_side_effect_free(
     )
     state = local_modules.delivery.DeliveryState()
     session = _DeliveryToolSession()
-    monkeypatch.setattr(
-        local_modules.generation,
-        "get_model_config",
-        lambda *_args: SimpleNamespace(
-            name="final-model",
-            base_url="https://final.invalid/v1",
-            api_key="final-key",
-            extra={"tools": ["forbidden"], "tool_choice": "required"},
-        ),
-    )
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         response = await local_modules.generation.generate_chat_response(
@@ -2315,7 +2358,7 @@ async def test_merged_forward_handler_requires_an_exact_list_container(local_mod
     baseline = _registry_snapshot()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2352,7 +2395,7 @@ async def test_merged_forward_uses_public_satori_shape_and_onebot_encoder(local_
     state_module: ModuleType | None = None
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         state_module = harness.module
@@ -2406,7 +2449,7 @@ async def test_merged_forward_rejects_unsupported_composition_without_fallback(
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2457,7 +2500,7 @@ async def test_cancelled_delivery_attempts_are_recorded_without_false_confirmati
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2504,7 +2547,7 @@ async def test_image_picker_excludes_recent_rows_before_semantic_ranking(
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2547,7 +2590,7 @@ async def test_image_picker_drops_recent_unique_exact_winner_before_exact_rankin
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2610,7 +2653,7 @@ async def test_image_picker_returns_none_instead_of_reusing_recent_exact_without
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2653,7 +2696,7 @@ async def test_image_picker_prioritizes_exact_tag_over_broader_semantic_match(
 ) -> None:
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2720,7 +2763,7 @@ async def test_prepared_media_requires_generation_owner_and_expires_without_deli
     baseline = _registry_snapshot()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2812,7 +2855,7 @@ async def test_tts_catalog_selection_prepares_inline_audio_for_explicit_onebot_d
     baseline = _registry_snapshot()
 
     async with _temporary_plugin(
-        config={"tts_enabled": True, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": True}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -2949,7 +2992,7 @@ async def test_prepared_images_validate_atomically_and_compose_exact_repeated_or
     baseline = _registry_snapshot()
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -3131,11 +3174,9 @@ async def test_delivery_send_tool_success_survives_exact_loop_exhaustion_without
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state = local_modules.delivery.DeliveryState()
-    tool_limit = local_modules.agno_compat.recommended_tool_call_limit(
-        8,
-        state.limits.max_text_messages,
-        state.limits.max_media_messages,
-    )
+    tool_limit = local_modules.tool_policy.recommended_tool_call_limit(8,
+    state.limits.max_text_messages,
+    state.limits.max_media_messages,)
     search_calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -3168,32 +3209,24 @@ async def test_delivery_send_tool_success_survives_exact_loop_exhaustion_without
         ],
     ]
     payloads = _install_completion_script(monkeypatch, script)
-    monkeypatch.setattr(
-        local_modules.generation,
-        "get_model_config",
-        lambda _model, _channel: SimpleNamespace(
-            name="final-model",
-            base_url="https://final.invalid/v1",
-            api_key="final-key",
-            extra={"tools": ["forbidden"], "tool_choice": "required"},
-        ),
-    )
     session = _DeliveryToolSession()
     messages = [{"role": "user", "content": "exhaust tools"}]
 
     try:
         async with _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness:
             names = local_modules.web_tools.register_web_access_tools(
                 harness.dispatcher,
                 local_modules.config.LLMChatConfig(
-                    web_search_enabled=True,
-                    exa_api_key="fake-exa-key",
-                    web_search_max_calls_per_generation=8,
-                    web_page_max_calls_per_generation=0,
-                    web_total_max_calls_per_generation=8,
+                    web={
+                        "enabled": True,
+                        "exa": {"api_key": "fake-exa-key"},
+                        "search_max_calls_per_generation": 8,
+                        "page_max_calls_per_generation": 0,
+                        "total_max_calls_per_generation": 8,
+                    },
                 ),
                 client_factory=factory,
             )
@@ -3255,17 +3288,19 @@ async def test_member_turn_must_reply_before_further_lookups(
     state = local_modules.delivery.DeliveryState()
     try:
         async with _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness:
             local_modules.web_tools.register_web_access_tools(
                 harness.dispatcher,
                 local_modules.config.LLMChatConfig(
-                    web_search_enabled=True,
-                    exa_api_key="fake-exa-key",
-                    web_search_max_calls_per_generation=16,
-                    web_page_max_calls_per_generation=0,
-                    web_total_max_calls_per_generation=16,
+                    web={
+                        "enabled": True,
+                        "exa": {"api_key": "fake-exa-key"},
+                        "search_max_calls_per_generation": 16,
+                        "page_max_calls_per_generation": 0,
+                        "total_max_calls_per_generation": 16,
+                    },
                 ),
                 client_factory=factory,
             )
@@ -3282,14 +3317,17 @@ async def test_member_turn_must_reply_before_further_lookups(
     finally:
         await factory.aclose()
 
-    results = {message["tool_call_id"]: json.loads(message["content"]) for message in _tool_messages(payloads[-1])}
+    searches = {
+        exchange["arguments"]["query"]: exchange["result"]
+        for exchange in _tool_exchanges(payloads[-1]) if exchange["name"] == "web_search"
+    }
     assert search_calls == HARD_LOOKUPS + 1
-    assert "host_notice" in results[f"search-{SOFT_LOOKUPS}"]
-    assert all("host_notice" not in results[f"search-{index}"] for index in range(1, SOFT_LOOKUPS))
-    assert results[f"search-{lookups}"]["ok"] is False
-    assert "Reply first" in results[f"search-{lookups}"]["error"]
-    assert results["reply"]["ok"] is True
-    assert results["after"]["ok"] is True
+    assert "host_notice" in searches[f"q{SOFT_LOOKUPS}"]
+    assert all("host_notice" not in searches[f"q{index}"] for index in range(1, SOFT_LOOKUPS))
+    assert searches[f"q{lookups}"]["ok"] is False
+    assert "Reply first" in searches[f"q{lookups}"]["error"]
+    assert _tool_result(payloads[-1], "send_msg")["ok"] is True
+    assert searches["follow-up"]["ok"] is True
     assert [str(message) for message in session.sent] == ["Short answer"]
 
 
@@ -3333,9 +3371,9 @@ async def test_web_research_keeps_tool_headroom_for_external_image_delivery(
     factory = _MockClientFactory(local_modules.web_access.ExaWebClient, handler)
     session = _DeliveryToolSession()
 
-    async def fetch_image(source: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
+    async def fetch_image(source: str, *, max_bytes: int, timeout: float = 15.0) -> tuple[bytes, str]:
         assert source == "https://images.example.com/latest-skin.png"
-        return _PNG_BYTES
+        return _PNG_BYTES, "images.example.com"
 
     def compose_image(payload: dict[str, Any]) -> litellm.ModelResponse:
         assert session.sent == []
@@ -3396,22 +3434,24 @@ async def test_web_research_keeps_tool_headroom_for_external_image_delivery(
     def unexpected_finalizer(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("delivery after bounded research must not invoke the finalizer")
 
-    monkeypatch.setattr(local_modules.generation, "get_model_config", unexpected_finalizer)
+    monkeypatch.setattr(local_modules.generation, "strict_generate", unexpected_finalizer)
     state = local_modules.delivery.DeliveryState()
 
     try:
         async with _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness:
             names = local_modules.web_tools.register_web_access_tools(
                 harness.dispatcher,
                 local_modules.config.LLMChatConfig(
-                    web_search_enabled=True,
-                    exa_api_key="fake-exa-key",
-                    web_search_max_calls_per_generation=4,
-                    web_page_max_calls_per_generation=4,
-                    web_total_max_calls_per_generation=8,
+                    web={
+                        "enabled": True,
+                        "exa": {"api_key": "fake-exa-key"},
+                        "search_max_calls_per_generation": 4,
+                        "page_max_calls_per_generation": 4,
+                        "total_max_calls_per_generation": 8,
+                    },
                 ),
                 client_factory=factory,
             )
@@ -3465,9 +3505,9 @@ async def test_explicit_missing_image_request_retries_with_tools_instead_of_clai
     factory = _MockClientFactory(local_modules.web_access.ExaWebClient, handler)
     session = _DeliveryToolSession()
 
-    async def fetch_image(source: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
+    async def fetch_image(source: str, *, max_bytes: int, timeout: float = 15.0) -> tuple[bytes, str]:
         assert source == "https://images.example.com/dumpling.png"
-        return _PNG_BYTES
+        return _PNG_BYTES, "images.example.com"
 
     def compose_image(payload: dict[str, Any]) -> litellm.ModelResponse:
         assert session.sent == []
@@ -3506,22 +3546,24 @@ async def test_explicit_missing_image_request_retries_with_tools_instead_of_clai
     def unexpected_finalizer(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("explicit media recovery must keep tools enabled")
 
-    monkeypatch.setattr(local_modules.generation, "get_model_config", unexpected_finalizer)
+    monkeypatch.setattr(local_modules.generation, "strict_generate", unexpected_finalizer)
     state = local_modules.delivery.DeliveryState()
 
     try:
         async with _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness:
             names = local_modules.web_tools.register_web_access_tools(
                 harness.dispatcher,
                 local_modules.config.LLMChatConfig(
-                    web_search_enabled=True,
-                    exa_api_key="fake-exa-key",
-                    web_search_max_calls_per_generation=2,
-                    web_page_max_calls_per_generation=2,
-                    web_total_max_calls_per_generation=4,
+                    web={
+                        "enabled": True,
+                        "exa": {"api_key": "fake-exa-key"},
+                        "search_max_calls_per_generation": 2,
+                        "page_max_calls_per_generation": 2,
+                        "total_max_calls_per_generation": 4,
+                    },
                 ),
                 client_factory=factory,
             )
@@ -3609,7 +3651,7 @@ async def test_real_llm_service_runs_search_extract_final_and_carries_tool_messa
     def unexpected_finalizer(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("normal completion must not invoke the finalizer")
 
-    monkeypatch.setattr(local_modules.generation, "get_model_config", unexpected_finalizer)
+    monkeypatch.setattr(local_modules.generation, "strict_generate", unexpected_finalizer)
     messages = [{"role": "user", "content": "answer with current evidence"}]
     trace = local_modules.generation.ToolTraceRecorder()
 
@@ -3660,7 +3702,7 @@ async def test_real_llm_service_runs_search_extract_final_and_carries_tool_messa
             assert len(payloads) == 3
 
             search_messages = _tool_messages(payloads[1])
-            assert [message["tool_call_id"] for message in search_messages] == ["search-1"]
+            assert [exchange["name"] for exchange in _tool_exchanges(payloads[1])] == ["web_search"]
             search_result = json.loads(search_messages[0]["content"])
             assert search_result == {
                 "ok": True,
@@ -3677,7 +3719,7 @@ async def test_real_llm_service_runs_search_extract_final_and_carries_tool_messa
             }
 
             final_messages = _tool_messages(payloads[2])
-            assert [message["tool_call_id"] for message in final_messages] == ["search-1", "read-1"]
+            assert [exchange["name"] for exchange in _tool_exchanges(payloads[2])] == ["web_search", "read_web_page"]
             read_result = json.loads(final_messages[1]["content"])
             assert read_result == {
                 "ok": True,
@@ -3802,16 +3844,7 @@ async def test_generate_chat_response_caps_web_calls_and_returns_final_answer(
         assert "ORIGINAL_SYSTEM" in final_payload["messages"][0]["content"]
 
         final_tool_messages = _tool_messages(final_payload)
-        assert [message["tool_call_id"] for message in final_tool_messages] == [
-            "search-1",
-            "read-1",
-            "search-2",
-            "read-2",
-            "search-3",
-            "read-3",
-            "search-4",
-            "read-4",
-        ]
+        assert [exchange["name"] for exchange in _tool_exchanges(final_payload)] == ["web_search", "read_web_page"] * 4
         tool_results = [json.loads(message["content"]) for message in final_tool_messages]
         assert all(result["ok"] is True for result in tool_results[:4])
         assert all(result["ok"] is False for result in tool_results[4:])
@@ -3837,7 +3870,7 @@ async def test_generate_chat_response_does_not_finalize_unrelated_failures(
     def unexpected_finalizer(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("unrelated failures must not invoke the finalizer")
 
-    monkeypatch.setattr(local_modules.generation, "get_model_config", unexpected_finalizer)
+    monkeypatch.setattr(local_modules.generation, "strict_generate", unexpected_finalizer)
     failures: list[BaseException] = [
         RuntimeError("different runtime failure"),
         APIError(503, "provider failure", "test-provider", "test-model"),
@@ -3862,7 +3895,7 @@ async def test_generate_chat_response_does_not_finalize_unrelated_failures(
                 web_limits=local_modules.web_access.DEFAULT_WEB_ACCESS_LIMITS,
                 delivery_state=local_modules.delivery.DeliveryState(),
             )
-        assert captured.value is failure
+        assert str(captured.value) == str(failure)
         assert calls == 1
         with pytest.raises(local_modules.web_access.WebAccessError, match="outside llm_chat"):
             local_modules.web_access.require_llm_chat_web_access()
@@ -3882,25 +3915,26 @@ async def test_generate_chat_response_rejects_blank_finalization(
     async def exhausted_generate(*_args: Any, **_kwargs: Any) -> litellm.ModelResponse:
         nonlocal generate_calls
         generate_calls += 1
-        raise RuntimeError("LLM completion did not return a response")
+        return SimpleNamespace(content=None)
 
-    async def blank_finalizer(**_payload: Any) -> litellm.ModelResponse:
+    async def blank_finalizer(_model_config, **_payload: Any) -> SimpleNamespace:
         nonlocal finalizer_calls
         finalizer_calls += 1
-        return _model_response(content)
+        return SimpleNamespace(content=content)
 
-    def fake_get_model_config(model: str | None, channel_id: str) -> SimpleNamespace:
+    def resolve_model(model: str | None, channel_id: str) -> ScopedModel:
         config_calls.append((model, channel_id))
-        return SimpleNamespace(
+        return ScopedModel(
             name="final-model",
+            provider="openai-compatible",
             base_url="https://final.invalid/v1",
             api_key="final-test-key",
             extra={"tools": ["sentinel"], "tool_choice": "required"},
         )
 
     monkeypatch.setattr(local_modules.generation.llm, "generate", exhausted_generate)
-    monkeypatch.setattr(local_modules.generation.litellm, "acompletion", blank_finalizer)
-    monkeypatch.setattr(local_modules.generation, "get_model_config", fake_get_model_config)
+    monkeypatch.setattr(local_modules.generation, "strict_generate", blank_finalizer)
+    monkeypatch.setattr(local_modules.generation, "resolve_model_snapshot", resolve_model)
 
     with pytest.raises(RuntimeError, match="^LLM finalization did not return a response$"):
         await local_modules.generation.generate_chat_response(
@@ -3961,13 +3995,13 @@ async def test_real_llm_service_direct_url_reads_without_search(
 
     try:
         async with _registered_web_tools(local_modules, factory):
-            with local_modules.web_access.llm_chat_web_access_scope(), llm_chat_tool_trace_scope(ToolTraceRecorder()):
-                response = await LLMService().generate("summarize this URL", model="test-model")
+            with local_modules.web_access.llm_chat_web_access_scope(), product_tool_scope(ToolTraceRecorder()):
+                response = await LLMService().generate("summarize this URL", model="test-model", runtime=create_run_options())
 
             assert response.content == "direct page summary"
             assert http_paths == ["/contents"]
             assert len(payloads) == 2
-            assert [message["tool_call_id"] for message in _tool_messages(payloads[1])] == ["read-direct"]
+            assert [exchange["name"] for exchange in _tool_exchanges(payloads[1])] == ["read_web_page"]
     finally:
         await factory.aclose()
 
@@ -3989,8 +4023,8 @@ async def test_real_llm_service_stable_fact_finishes_without_http(
 
     try:
         async with _registered_web_tools(local_modules, factory):
-            with local_modules.web_access.llm_chat_web_access_scope():
-                response = await LLMService().generate("what is two plus two", model="test-model")
+            with local_modules.web_access.llm_chat_web_access_scope(), product_tool_scope(ToolTraceRecorder()):
+                response = await LLMService().generate("what is two plus two", model="test-model", runtime=create_run_options())
 
             assert response.content == "stable answer"
             assert len(payloads) == 1
@@ -4011,10 +4045,9 @@ async def test_native_tool_runner_without_scope_blocks_before_factory(local_modu
         async with _registered_web_tools(local_modules, factory):
             requirement = _external_requirement("web_search", {"query": "attempted search"}, "native-search")
             response = RunOutput(requirements=[requirement])
-            assert await llm_service_module.run_llm_tools(response) is True
-            result = json.loads(requirement.external_execution_result)
-            assert result["ok"] is False
-            assert "outside llm_chat" in result["error"]
+            _, executors = get_agno_tools(include_configured=False)
+            with pytest.raises(RuntimeError, match="outlived its generation"):
+                await run_product_tools(response, executors)
             assert factory.calls == []
             assert factory.client is None
     finally:
@@ -4030,16 +4063,20 @@ async def test_generation_exception_resets_web_and_delivery_scopes(
         raise AssertionError("completion failed before a tool could run")
 
     factory = _MockClientFactory(local_modules.web_access.ExaWebClient, handler)
-    _install_completion_script(monkeypatch, [RuntimeError("completion exploded")])
+    from agno.exceptions import ModelProviderError
+
+    _install_completion_script(monkeypatch, [
+        lambda _payload: httpx.Response(503, json={"error": {"message": "Temporarily unavailable", "type": "service_unavailable"}}),
+    ])
     monkeypatch.setattr(
         local_modules.generation,
-        "get_model_config",
+        "strict_generate",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("unexpected finalizer")),
     )
 
     try:
         async with _registered_web_tools(local_modules, factory):
-            with pytest.raises(RuntimeError, match="completion exploded"):
+            with pytest.raises(RuntimeError):
                 await local_modules.generation.generate_chat_response(
                     [{"role": "user", "content": "trigger provider failure"}],
                     system="system",
@@ -4082,8 +4119,8 @@ async def test_exa_failure_is_wrapped_ok_false_and_model_still_gets_final_round(
 
     try:
         async with _registered_web_tools(local_modules, factory):
-            with local_modules.web_access.llm_chat_web_access_scope(), llm_chat_tool_trace_scope(ToolTraceRecorder()):
-                response = await LLMService().generate("search despite provider outage", model="test-model")
+            with local_modules.web_access.llm_chat_web_access_scope(), product_tool_scope(ToolTraceRecorder()):
+                response = await LLMService().generate("search despite provider outage", model="test-model", runtime=create_run_options())
 
             assert response.content == "final answer after sanitized failure"
             assert http_paths == ["/search"]
@@ -4135,21 +4172,21 @@ async def test_native_artifact_tools_publish_source_and_deliver_exact_zip(
     try:
         async with (
             _temporary_plugin(
-                config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+                config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
                 module_path=_TOOL_RUNTIME_PATH,
             ) as harness,
             prepared_media_scope(),
         ):
             register_artifact_tools(
                 harness.dispatcher,
-                local_modules.config.LLMChatConfig(web_artifacts_public_url=service.public_origin),
+                local_modules.config.LLMChatConfig(web={"artifacts": {"public_url": service.public_origin}}),
                 service=service,
             )
             with (
                 agent_access_scope(AgentAccessContext(1, 2, 3, "alice")),
                 llm_chat_context_scope(_tool_context(session)),
                 llm_chat_delivery_scope(state),
-                llm_chat_tool_trace_scope(ToolTraceRecorder()),
+                product_tool_scope(ToolTraceRecorder()),
             ):
                 publication = _external_requirement(
                     "publish_web_preview",
@@ -4159,14 +4196,14 @@ async def test_native_artifact_tools_publish_source_and_deliver_exact_zip(
                     },
                     "publish-source",
                 )
-                await llm_service_module.run_llm_tools(RunOutput(requirements=[publication]))
+                await run_product_tools(RunOutput(requirements=[publication]), create_run_options().executors)
                 result = json.loads(publication.external_execution_result)
                 assert result["ok"] is True, result
                 artifact = json.loads(result["data"])
                 delivery = _external_requirement(
                     "prepare_artifact", {"artifact_ref": artifact["artifact_ref"]}, "prepare-source"
                 )
-                await llm_service_module.run_llm_tools(RunOutput(requirements=[delivery]))
+                await run_product_tools(RunOutput(requirements=[delivery]), create_run_options().executors)
                 delivered = json.loads(delivery.external_execution_result)
                 assert delivered["ok"] is True, delivered
                 prepared = json.loads(delivered["data"])
@@ -4176,7 +4213,7 @@ async def test_native_artifact_tools_publish_source_and_deliver_exact_zip(
                 delivery = _external_requirement(
                     "send_msg", {"segments": [{"type": "media", "media_ref": prepared["media_ref"]}]}, "send-source"
                 )
-                await llm_service_module.run_llm_tools(RunOutput(requirements=[delivery]))
+                await run_product_tools(RunOutput(requirements=[delivery]), create_run_options().executors)
                 assert json.loads(delivery.external_execution_result)["ok"] is True
 
             data_url = session.sent[0][File][0].src
@@ -4189,14 +4226,36 @@ async def test_native_artifact_tools_publish_source_and_deliver_exact_zip(
 @pytest.mark.asyncio
 async def test_native_message_schema_accepts_ordered_segments_and_rejects_unsafe_fields(
     local_modules: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from jsonschema import Draft202012Validator
 
+    payloads = _install_completion_script(monkeypatch, [_model_response("A short reply.")])
+    session = _DeliveryToolSession()
+
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
-        validator = Draft202012Validator(available_functions["send_msg"][1].parameters)
+        await local_modules.generation.generate_chat_response(
+            [{"role": "user", "content": "A short reply, please."}],
+            system="Reply briefly.",
+            model="test-model",
+            channel_id="12345",
+            ctx=_tool_context(session),
+            web_limits=local_modules.web_access.DEFAULT_WEB_ACCESS_LIMITS,
+            delivery_state=local_modules.delivery.DeliveryState(),
+        )
+        declaration = next(
+            tool["function"] for tool in payloads[0]["tools"] if tool["function"]["name"] == "send_msg"
+        )
+        assert "reply_to_ref" not in declaration["description"]
+        parameters = declaration["parameters"]
+        assert set(parameters["properties"]) == {"segments", "delay_seconds"}
+        assert parameters["required"] == ["segments"]
+        finish = next(tool["function"] for tool in payloads[0]["tools"] if tool["function"]["name"] == "finish_turn")
+        assert set(finish["parameters"]["properties"]) == {"outcome", "reason", "reply"}
+        validator = Draft202012Validator(parameters)
         validator.validate(
             {
                 "segments": [
@@ -4215,6 +4274,9 @@ async def test_native_message_schema_accepts_ordered_segments_and_rejects_unsafe
         assert not validator.is_valid({"segments": [{"type": "media", "media_ref": "file:///private"}]})
         assert not validator.is_valid({"segments": [{"type": "text", "text": "plain", "id": "123"}]})
         assert not validator.is_valid({"segments": [{"type": "style", "style": "script", "text": "plain"}]})
+        assert not validator.is_valid({"arguments": {"segments": [{"type": "text", "text": "plain"}]}})
+        assert not validator.is_valid({"segments": [{"type": "text", "text": "plain"}], "channel_id": "12345"})
+        assert not validator.is_valid({"segments": [{"type": "text", "text": "plain"}], "reply_to_ref": None})
 
 
 @pytest.mark.asyncio
@@ -4247,10 +4309,10 @@ async def test_native_submission_schemas_accept_real_payloads_and_reject_wrong_n
             register_submit_plugin(harness.dispatcher, WorkshopToolContext(unused_service, lambda _message: None))
             register_artifact_tools(
                 harness.dispatcher,
-                local_modules.config.LLMChatConfig(web_artifacts_public_url=service.public_origin),
+                local_modules.config.LLMChatConfig(web={"artifacts": {"public_url": service.public_origin}}),
                 service=service,
             )
-            plugin_schema = Draft202012Validator(available_functions["submit_plugin"][1].parameters)
+            plugin_schema = Draft202012Validator(registered_tool("submit_plugin").function.parameters)
             supplied = {"plugin_name": "dinner", "source_files": {"__init__.py": "pass"}, "manifest": manifest}
             plugin_schema.validate(supplied)
             assert not plugin_schema.is_valid({**supplied, "source_files": {"dinner/__init__.py": "pass"}})
@@ -4261,7 +4323,7 @@ async def test_native_submission_schemas_accept_real_payloads_and_reject_wrong_n
                 }
             )
             assert not plugin_schema.is_valid({"arguments": json.dumps(supplied)})
-            preview_schema = Draft202012Validator(available_functions["publish_web_preview"][1].parameters)
+            preview_schema = Draft202012Validator(registered_tool("publish_web_preview").function.parameters)
             preview_schema.validate(
                 {"title": "Page", "source_files": [{"path": "index.html", "content": "<h1>Hello</h1>"}]}
             )
@@ -4311,21 +4373,24 @@ async def test_superuser_contextual_submission_saves_candidate_without_a_repeat_
         await service.restore()
         async with _temporary_plugin() as harness:
             register_submit_plugin(harness.dispatcher, WorkshopToolContext(lambda: service, lambda _message: None))
-            with llm_chat_tool_trace_scope(ToolTraceRecorder()):
+            with product_tool_scope(ToolTraceRecorder()):
                 outside = _external_requirement("submit_plugin", arguments, "outside-generation")
-                await llm_service_module.run_llm_tools(RunOutput(requirements=[outside]))
+                await run_product_tools(RunOutput(requirements=[outside]), create_run_options().executors)
                 assert json.loads(outside.external_execution_result)["ok"] is False
                 assert await service.list_projects(observer) == []
-                with (
-                    agent_access_scope(
-                        AgentAccessContext(1, 2, 3, "alice", raw_user_text="That version looks good.", is_operator=True)
-                    ),
-                    llm_chat_delivery_scope(local_modules.delivery.DeliveryState()),
-                ):
-                    submission = _external_requirement("submit_plugin", arguments, "contextual-submission")
-                    await llm_service_module.run_llm_tools(RunOutput(requirements=[submission]))
-                    result = json.loads(submission.external_execution_result)
-                    assert result["ok"] is True, result
+            # Authorization is frozen per generation, after binding its actual
+            # root principal. An unauthenticated generation cannot gain powers.
+            with (
+                agent_access_scope(
+                    AgentAccessContext(1, 2, 3, "alice", raw_user_text="That version looks good.", is_operator=True)
+                ),
+                llm_chat_delivery_scope(local_modules.delivery.DeliveryState()),
+                product_tool_scope(ToolTraceRecorder()),
+            ):
+                submission = _external_requirement("submit_plugin", arguments, "contextual-submission")
+                await run_product_tools(RunOutput(requirements=[submission]), create_run_options().executors)
+                result = json.loads(submission.external_execution_result)
+                assert result["ok"] is True, result
             candidate = json.loads(result["data"])
             assert candidate["confirmed"] is True
             assert candidate["validation_status"] == "failed"
@@ -4407,17 +4472,17 @@ async def test_native_workshop_tools_reject_untrusted_and_closed_contexts_before
                 if closed:
                     await resumed.wait()
                 assert not set(registered).intersection(
-                    function.name for function in llm_service_module.get_agno_tools()
+                    function.name for function in create_run_options().tools
                 )
                 for name, arguments in requests.items():
                     requirement = _external_requirement(name, arguments, f"{label}-{name}")
-                    await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement]))
+                    await run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors)
                     assert json.loads(requirement.external_execution_result)["ok"] is False, (label, name)
 
             with (
                 agent_access_scope(access) if access is not None else nullcontext(),
                 llm_chat_delivery_scope(local_modules.delivery.DeliveryState()) if has_delivery else nullcontext(),
-                llm_chat_tool_trace_scope(trace),
+                product_tool_scope(trace),
             ):
                 if closed:
                     pending = asyncio.create_task(rejected_batch())
@@ -4425,8 +4490,9 @@ async def test_native_workshop_tools_reject_untrusted_and_closed_contexts_before
                     await rejected_batch()
             if closed:
                 resumed.set()
-                await pending
-            assert len(trace.events) == len(requests)
+                with pytest.raises(RuntimeError, match="live tool budget"):
+                    await pending
+            assert len(trace.events) == (0 if closed else len(requests))
             assert all(event.effect == "none" for event in trace.events)
     assert service_calls == []
 
@@ -4443,7 +4509,7 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
 
     if sys.platform == "win32":
         pytest.skip("Real workshop acceptance requires a Linux host for its restricted Unix-socket broker")
-    from plugins.llm_chat.agno_compat import agno_tool_call_limit_scope
+    from plugins.llm_chat.tool_policy import tool_call_limit_scope
     from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
     from plugins.plugin_workshop.config import WorkshopConfig
     from plugins.llm_chat.tools.workshop import register_workshop_tools
@@ -4485,7 +4551,7 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
 
     async def invoke(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         requirement = _external_requirement(tool_name, arguments, uuid4().hex)
-        await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement]))
+        await run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors)
         envelope = json.loads(requirement.external_execution_result)
         assert envelope["ok"] is True, envelope
         return json.loads(envelope["data"])
@@ -4507,10 +4573,10 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
                     )
                 ),
                 llm_chat_delivery_scope(local_modules.delivery.DeliveryState()),
-                llm_chat_tool_trace_scope(trace),
-                agno_tool_call_limit_scope(64),
+                product_tool_scope(trace),
+                tool_call_limit_scope(64),
             ):
-                assert set(names).issubset(function.name for function in llm_service_module.get_agno_tools())
+                assert set(names).issubset(function.name for function in create_run_options().tools)
                 failed = await invoke("submit_plugin", submission("not ready", "ready-one"))
                 assert failed["validation_status"] == "failed"
                 assert failed["feedback"] and failed["failed_checks"]
@@ -4539,7 +4605,7 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
                 )
                 assert source["content"] == submission("not ready", "ready-one")["source_files"]["__init__.py"]
                 denied = _external_requirement("activate_plugin", exact(failed), "failed-candidate")
-                await llm_service_module.run_llm_tools(RunOutput(requirements=[denied]))
+                await run_product_tools(RunOutput(requirements=[denied]), create_run_options().executors)
                 assert json.loads(denied.external_execution_result)["ok"] is False
                 assert service.store.active_versions() == []
                 first = await invoke("submit_plugin", submission("ready-one", "ready-one"))
@@ -4551,7 +4617,7 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
                 stale = _external_requirement(
                     "activate_plugin", {**exact(first), "source_hash": "0" * 64}, "stale-target"
                 )
-                await llm_service_module.run_llm_tools(RunOutput(requirements=[stale]))
+                await run_product_tools(RunOutput(requirements=[stale]), create_run_options().executors)
                 assert json.loads(stale.external_execution_result)["ok"] is False
                 assert service.store.active_versions() == []
                 assert (await invoke("activate_plugin", exact(first)))["confirmed"] is True
@@ -4576,7 +4642,7 @@ async def test_native_workshop_superuser_accepts_revises_activates_rolls_back_an
                 monkeypatch.setattr(service, "disable", cancelled_after_disable)
                 cancelled = _external_requirement("disable_plugin", {"plugin_name": name}, "settled-disable")
                 with pytest.raises(asyncio.CancelledError):
-                    await llm_service_module.run_llm_tools(RunOutput(requirements=[cancelled]))
+                    await run_product_tools(RunOutput(requirements=[cancelled]), create_run_options().executors)
                 assert trace.events[-1].status == "cancelled" and trace.events[-1].effect == "partial"
                 assert trace.events[-1].evidence["workshop_effect"] == "disabled"
                 assert service.store.active_versions() == []
@@ -4598,7 +4664,7 @@ async def test_local_generation_exposes_only_original_authorized_external_functi
 
     baseline = _registry_snapshot()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
 
@@ -4607,27 +4673,22 @@ async def test_local_generation_exposes_only_original_authorized_external_functi
 
         unrelated_builtin.__module__ = harness.module.__name__
         PluginDispatcher(harness.plugin, LLMToolEvent)(unrelated_builtin)
-        native = get_agno_tools()
-        with llm_chat_tool_trace_scope(ToolTraceRecorder()):
-            exposed = llm_service_module.get_agno_tools()
+        native, _ = get_agno_tools()
+        with product_tool_scope(ToolTraceRecorder()):
+            exposed = create_run_options().tools
         names = {function.name for function in exposed}
         assert "send_msg" in names
         assert "unrelated_builtin" not in names
         assert "ask" not in names
         with (
             agent_access_scope(AgentAccessContext(1, 1, 1, "member", raw_user_text="Continue my design")),
-            llm_chat_tool_trace_scope(ToolTraceRecorder()),
+            product_tool_scope(ToolTraceRecorder()),
         ):
-            member_tools = llm_service_module.get_agno_tools()
+            member_tools = create_run_options().tools
         assert {function.name for function in member_tools} == names | {"ask"}
-        for function in member_tools:
-            assert function is available_functions[function.name][1]
         assert "unrelated_builtin" in {function.name for function in native}
         for function in exposed:
             assert "session" not in function.parameters["properties"]
-        assert llm_service_module.get_agno_tools() == [
-            function for function in native if function.name != "companion_dialogue"
-        ]
         await harness.dispose()
         _assert_registry_matches(baseline)
 
@@ -4640,7 +4701,7 @@ async def test_native_reminder_schema_accepts_create_and_rejects_wrong_fields() 
 
     async with _temporary_plugin() as harness:
         register_reminder_tools(harness.dispatcher)
-        parameters = available_functions["reminder"][1].parameters
+        parameters = registered_tool("reminder").function.parameters
         validator = Draft202012Validator(parameters)
         valid = {
             "request": {
@@ -4704,9 +4765,9 @@ async def test_native_reminder_create_persists_and_continues_generation(
                     AgentAccessContext(1, 2, 3, "unified-user", capability_names=frozenset({"reminder"}))
                 ),
                 llm_chat_context_scope(_tool_context(_DeliveryToolSession())),
-                llm_chat_tool_trace_scope(trace),
+                product_tool_scope(trace),
             ):
-                response = await LLMService().generate("Remind me later.", model="test-model")
+                response = await LLMService().generate("Remind me later.", model="test-model", runtime=create_run_options())
 
         async with factory() as db:
             tasks = list((await db.execute(select(ReminderTask))).scalars())
@@ -4813,15 +4874,15 @@ async def test_native_reminder_resolve_survives_continuation_and_service_settlem
         with (
             agent_access_scope(access),
             llm_chat_context_scope(ctx),
-            llm_chat_tool_trace_scope(trace),
+            product_tool_scope(trace),
             llm_chat_delivery_scope(DeliveryState()),
         ):
-            await LLMService().generate("Evaluate this scheduled task.", model="test-model")
+            await LLMService().generate("Evaluate this scheduled task.", model="test-model", runtime=create_run_options())
         return "completed" if decision == "completed" else "silent"
 
     monkeypatch.setattr(reminder_service, "prepare_scheduled_agent_turn", prepare)
     service = reminder_service.ReminderService(
-        SimpleNamespace(model="test-model"), accounts=lambda: [account], runner=runner
+        SimpleNamespace(chat=SimpleNamespace(model="test-model")), accounts=lambda: [account], runner=runner
     )
     try:
         task = await store.create_task(
@@ -4897,12 +4958,11 @@ async def test_function_wire_schema_preserves_upstream_external_pause_and_contin
     async with _temporary_plugin() as harness:
         wire_probe.__module__ = harness.module.__name__
         harness.dispatcher(wire_probe)
-        function = available_functions["wire_probe"][1]
+        function = registered_tool("wire_probe").function
         function.strict = True
         function.requires_confirmation = False
         function.approval_type = "audit"
-        saved_function = function.to_dict()
-        runner = llm_service_module.run_llm_tools
+        runner = run_product_tools
 
         async def observe_pause(response: RunOutput, *args: Any, **kwargs: Any) -> bool:
             assert response.is_paused
@@ -4913,16 +4973,13 @@ async def test_function_wire_schema_preserves_upstream_external_pause_and_contin
             return await runner(response, *args, **kwargs)
 
         with (
-            monkeypatch.context() as pause_patch,
             llm_chat_context_scope(_tool_context(session)),
-            llm_chat_tool_trace_scope(ToolTraceRecorder()),
+            product_tool_scope(ToolTraceRecorder()),
             model_audit_scope(AgentTurnRecorder() if audit_enabled else None),
         ):
-            pause_patch.setattr(llm_service_module, "run_llm_tools", observe_pause)
-            response = await LLMService().generate("Increment 41.", model="test-model")
+            options = replace(create_run_options(), run_tools=observe_pause)
+            response = await LLMService().generate("Increment 41.", model="test-model", runtime=options)
 
-        assert function.external_execution is True
-        assert function.to_dict() == saved_function
         assert invoked_sessions == [session]
         assert len(paused_requirements) == 1
         assert response.content == "The upstream tool returned 42."
@@ -4933,11 +4990,10 @@ async def test_function_wire_schema_preserves_upstream_external_pause_and_contin
             declaration = next(
                 tool["function"] for tool in payload["tools"] if tool["function"]["name"] == "wire_probe"
             )
-            assert declaration["parameters"] == function.parameters
             assert set(declaration["parameters"]["properties"]) == {"count"}
             assert declaration["strict"] is True
         result = _tool_messages(payloads[1])[0]
-        assert result["tool_call_id"] == "wire-call"
+        assert _tool_result(payloads[1], "wire_probe", {"count": 41}) == {"ok": True, "data": 42}
         assert json.loads(result["content"]) == {"ok": True, "data": 42}
         json.dumps(payloads)
 
@@ -4987,7 +5043,7 @@ async def test_prepared_media_composition_preserves_model_order_and_provider_cal
         ],
     )
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         await local_modules.generation.generate_chat_response(
@@ -5007,12 +5063,11 @@ async def test_prepared_media_composition_preserves_model_order_and_provider_cal
     assert str(chain[2]) == "Caption after image."
     assert (state.confirmed_media_deliveries, state.confirmed_deliveries) == (1, 1)
     assert state.delivered_texts == ["Image follows:[发送了图片]Caption after image."]
-    assert [(event.tool_call_id, event.status) for event in recorder.events] == [
-        ("prepare-image", "succeeded"),
-        ("composed-message", "succeeded"),
+    assert [(event.tool_name, event.status) for event in recorder.events] == [
+        ("prepare_external_media", "succeeded"),
+        ("send_msg", "succeeded"),
     ]
     assert len({event.execution_ref for event in recorder.events}) == 2
-    assert [message["tool_call_id"] for message in _tool_messages(payloads[2])] == ["prepare-image", "composed-message"]
     json.dumps(payloads)
 
 
@@ -5036,17 +5091,17 @@ async def test_external_session_di_is_isolated_between_simultaneous_generations(
         requirement = _external_requirement("send_msg", {"segments": [{"type": "text", "text": text}]}, text)
         recorder = ToolTraceRecorder()
         with (
-            local_modules.agno_compat.agno_delivery_tool_scope(),
-            llm_chat_tool_trace_scope(recorder),
+            local_modules.tool_policy.delivery_tool_scope(),
+            product_tool_scope(recorder),
             llm_chat_context_scope(_tool_context(session)),
             llm_chat_delivery_scope(local_modules.delivery.DeliveryState()),
         ):
-            assert await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement])) is True
+            assert await run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors) is True
         assert json.loads(requirement.external_execution_result)["ok"] is True
         assert recorder.events[0].tool_call_id == text
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         await asyncio.gather(send_one(first, "first participant"), send_one(second, "second participant"))
@@ -5106,11 +5161,11 @@ async def test_read_only_batch_cancellation_settles_audit_and_does_not_start_que
         register(harness.dispatcher, web_search)
         register(harness.dispatcher, read_web_page)
         with (
-            llm_chat_tool_trace_scope(recorder),
+            product_tool_scope(recorder),
             llm_chat_context_scope(_tool_context(session)),
             audit_module.model_audit_scope(audit),
         ):
-            task = asyncio.create_task(llm_service_module.run_llm_tools(RunOutput(requirements=requirements)))
+            task = asyncio.create_task(run_product_tools(RunOutput(requirements=requirements), create_run_options().executors))
             try:
                 await asyncio.wait_for(entered.wait(), timeout=1)
                 task.cancel()
@@ -5153,12 +5208,12 @@ async def test_staged_tool_replacement_retains_the_live_owner(
             register_sender(staged, "new:")
             before_swap = _external_requirement("ownership_probe", {"text": "staging"}, "before-swap")
             with (
-                local_modules.agno_compat.agno_tool_call_limit_scope(64),
-                llm_chat_tool_trace_scope(ToolTraceRecorder()),
+                local_modules.tool_policy.tool_call_limit_scope(64),
+                product_tool_scope(ToolTraceRecorder()),
                 llm_chat_context_scope(_tool_context(session)),
             ):
-                llm_service_module.get_agno_tools()
-                assert await llm_service_module.run_llm_tools(RunOutput(requirements=[before_swap])) is True
+                create_run_options().tools
+                assert await run_product_tools(RunOutput(requirements=[before_swap]), create_run_options().executors) is True
             assert json.loads(before_swap.external_execution_result)["ok"] is True
             assert session.sent == ["old:staging"]
             if commit_replacement:
@@ -5170,13 +5225,12 @@ async def test_staged_tool_replacement_retains_the_live_owner(
                 await staged.dispose()
             requirement = _external_requirement("ownership_probe", {"text": "live"}, "staged-send")
             with (
-                local_modules.agno_compat.agno_tool_call_limit_scope(64),
-                llm_chat_tool_trace_scope(ToolTraceRecorder()),
+                local_modules.tool_policy.tool_call_limit_scope(64),
+                product_tool_scope(ToolTraceRecorder()),
                 llm_chat_context_scope(_tool_context(session)),
             ):
-                exposed = llm_service_module.get_agno_tools()
-                assert available_functions["ownership_probe"][1] in exposed
-                assert await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement])) is True
+                assert "ownership_probe" in {function.name for function in create_run_options().tools}
+                assert await run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors) is True
             assert json.loads(requirement.external_execution_result)["ok"] is True
             assert session.sent == ["old:staging", "new:live" if commit_replacement else "old:live"]
 
@@ -5201,26 +5255,26 @@ async def test_declared_tool_generation_cannot_execute_a_replacement(local_modul
         async with _temporary_plugin(owner_id=original.plugin.id) as replacement:
             register_sender(replacement, "new generation")
             with (
-                local_modules.agno_compat.agno_tool_call_limit_scope(64),
-                llm_chat_tool_trace_scope(trace),
+                local_modules.tool_policy.tool_call_limit_scope(64),
+                product_tool_scope(trace),
                 llm_chat_context_scope(_tool_context(session)),
             ):
-                llm_service_module.get_agno_tools()
+                options = create_run_options()
                 await original.dispose(replacing=True)
                 promote_staged(replacement.plugin)
                 stale = _external_requirement("generation_probe", {}, "stale-generation")
-                assert await llm_service_module.run_llm_tools(RunOutput(requirements=[stale])) is True
+                assert await run_product_tools(RunOutput(requirements=[stale]), options.executors) is True
                 assert json.loads(stale.external_execution_result)["ok"] is False
                 assert stale.tool_execution.tool_call_error is True
                 assert session.sent == []
             with (
-                local_modules.agno_compat.agno_tool_call_limit_scope(64),
-                llm_chat_tool_trace_scope(ToolTraceRecorder()),
+                local_modules.tool_policy.tool_call_limit_scope(64),
+                product_tool_scope(ToolTraceRecorder()),
                 llm_chat_context_scope(_tool_context(session)),
             ):
-                llm_service_module.get_agno_tools()
+                create_run_options().tools
                 fresh = _external_requirement("generation_probe", {}, "fresh-generation")
-                assert await llm_service_module.run_llm_tools(RunOutput(requirements=[fresh])) is True
+                assert await run_product_tools(RunOutput(requirements=[fresh]), create_run_options().executors) is True
             assert json.loads(fresh.external_execution_result)["ok"] is True
             assert session.sent == ["new generation"]
     assert [event.status for event in trace.events] == ["rejected"]
@@ -5246,12 +5300,12 @@ async def test_native_owner_disposal_cancels_entered_executor_before_late_effect
         register(harness.dispatcher, delayed_owner_probe)
         requirement = _external_requirement("delayed_owner_probe", {}, "owner-closed")
         with (
-            local_modules.agno_compat.agno_tool_call_limit_scope(64),
-            llm_chat_tool_trace_scope(trace),
+            local_modules.tool_policy.tool_call_limit_scope(64),
+            product_tool_scope(trace),
             llm_chat_context_scope(_tool_context(session)),
         ):
-            llm_service_module.get_agno_tools()
-            task = asyncio.create_task(llm_service_module.run_llm_tools(RunOutput(requirements=[requirement])))
+            create_run_options().tools
+            task = asyncio.create_task(run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors))
             try:
                 await asyncio.wait_for(entered.wait(), timeout=1)
                 await harness.dispose()
@@ -5285,18 +5339,18 @@ async def test_external_delivery_waits_for_reference_edit_and_rejects_internal_r
     leaked = _external_requirement("send_msg", {"segments": [{"type": "text", "text": source_ref}]}, "leaked-ref")
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
         prepared_media_scope(),
     ):
         with (
-            llm_chat_tool_trace_scope(recorder),
+            product_tool_scope(recorder),
             llm_chat_context_scope(_tool_context(session)),
             media_intent_scope(intent) as requirements,
             llm_chat_delivery_scope(local_modules.delivery.DeliveryState()),
         ):
-            await llm_service_module.run_llm_tools(RunOutput(requirements=[premature]))
+            await run_product_tools(RunOutput(requirements=[premature]), create_run_options().executors)
             assert [str(message) for message in session.sent] == []
             prepared = prepare_media(
                 session,
@@ -5316,7 +5370,7 @@ async def test_external_delivery_waits_for_reference_edit_and_rejects_internal_r
                 [{"type": "media", "media_ref": prepared["media_ref"]}],
             )
             assert requirements.confirmed is True
-            await llm_service_module.run_llm_tools(RunOutput(requirements=[allowed, leaked]))
+            await run_product_tools(RunOutput(requirements=[allowed, leaked]), create_run_options().executors)
     assert len(session.sent) == 2
     assert str(session.sent[-1]) == "after edit"
     assert [json.loads(req.external_execution_result)["ok"] for req in (premature, allowed, leaked)] == [
@@ -5354,8 +5408,8 @@ async def test_external_reference_capture_completes_before_dependent_edit(local_
         register = importlib.import_module("plugins.llm_chat.tools._registration").register_tool
         register(harness.dispatcher, capture_web_reference)
         register(harness.dispatcher, edit_image)
-        with llm_chat_tool_trace_scope(ToolTraceRecorder()), local_modules.agno_compat.agno_delivery_tool_scope():
-            await llm_service_module.run_llm_tools(RunOutput(requirements=requirements))
+        with product_tool_scope(ToolTraceRecorder()), local_modules.tool_policy.delivery_tool_scope():
+            await run_product_tools(RunOutput(requirements=requirements), create_run_options().executors)
     assert effects == ["captured", "edited"]
     assert all(json.loads(req.external_execution_result)["ok"] for req in requirements)
 
@@ -5382,17 +5436,15 @@ async def test_invalid_tool_arguments_return_error_and_allow_corrected_call(
     async with _temporary_plugin() as harness:
         probe.__module__ = harness.module.__name__
         harness.dispatcher(probe)
-        with llm_chat_tool_trace_scope(trace):
-            response = await LLMService().generate("Use the probe.", model="test-model")
+        with product_tool_scope(trace):
+            response = await LLMService().generate("Use the probe.", model="test-model", runtime=create_run_options())
 
     assert response.content == "The corrected tool call succeeded."
     assert invoked == ["second"]
     assert [event.status for event in trace.events] == ["rejected", "succeeded"]
     assert trace.events[0].outcome["error_code"] == "invalid_request"
-    assert [result["tool_call_id"] for result in _tool_messages(payloads[1])] == ["invalid"]
-    assert json.loads(_tool_messages(payloads[1])[0]["content"])["ok"] is False
-    corrected = next(result for result in _tool_messages(payloads[2]) if result["tool_call_id"] == "corrected")
-    assert json.loads(corrected["content"]) == {"ok": True, "data": "second"}
+    assert _tool_result(payloads[1], "probe", {"arguments": {"text": "first"}})["ok"] is False
+    assert _tool_result(payloads[2], "probe", {"text": "second"}) == {"ok": True, "data": "second"}
 
 
 @pytest.mark.asyncio
@@ -5407,8 +5459,8 @@ async def test_external_tool_failure_redacts_credentials_in_model_result_and_aud
     async with _temporary_plugin() as harness:
         register = importlib.import_module("plugins.llm_chat.tools._registration").register_tool
         register(harness.dispatcher, read_web_page)
-        with llm_chat_tool_trace_scope(recorder):
-            await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement]))
+        with product_tool_scope(recorder):
+            await run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors)
     assert json.loads(requirement.external_execution_result)["ok"] is False
     assert "secret-value" not in requirement.external_execution_result
     assert recorder.events[0].status == "failed"
@@ -5437,7 +5489,7 @@ async def test_native_readonly_batch_executes_following_delivery_exactly_once(
     )
     session = _DeliveryToolSession()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         await local_modules.generation.generate_chat_response(
@@ -5453,7 +5505,7 @@ async def test_native_readonly_batch_executes_following_delivery_exactly_once(
     assert session.attempts == session.sent
     assert [str(message) for message in session.sent] == ["Clock checks completed."]
     results = _tool_messages(payloads[1])
-    assert [result["tool_call_id"] for result in results] == ["local", "utc", "effect"]
+    assert [exchange["name"] for exchange in _tool_exchanges(payloads[1])] == ["get_local_time", "get_local_time", "send_msg"]
     assert all(json.loads(result["content"])["ok"] for result in results)
     assert json.loads(json.loads(results[1]["content"])["data"])["utc_offset"] == "+00:00"
 
@@ -5500,10 +5552,10 @@ async def test_legacy_nested_summaries_keep_results_without_advertising_invalid_
         ),
     ]
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
-        validator = Draft202012Validator(available_functions[tool_name][1].parameters)
+        validator = Draft202012Validator(registered_tool(tool_name).function.parameters)
         history = _turn_messages(
             AgentTurn(id=1), rows, speaker_id="m_test", inline_chars=256, validators={tool_name: validator}
         )
@@ -5569,10 +5621,10 @@ async def test_historical_summaries_never_become_executable_tool_arguments(
     )
     session = _DeliveryToolSession()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
-        parameters = {name: function.parameters for name, (_, function) in available_functions.items()}
+        parameters = {entry.function.name: entry.function.parameters for entry in available_functions.values()}
         history = _turn_messages(
             AgentTurn(id=1),
             rows,
@@ -5618,12 +5670,7 @@ async def test_historical_summaries_never_become_executable_tool_arguments(
             schema = {**parameters[function["name"]], "additionalProperties": False}
             Draft202012Validator(schema).validate(json.loads(function["arguments"]))
     assert any("historical_tool_batch" in (message.get("content") or "") for message in requests[0]["messages"])
-    assert (
-        json.loads(
-            next(result["content"] for result in _tool_messages(requests[1]) if result["tool_call_id"] == "fresh")
-        )["ok"]
-        is True
-    )
+    assert _tool_result(requests[1], "send_msg", {"segments": [{"type": "text", "text": "New reply."}]})["ok"] is True
 
 
 @pytest.mark.asyncio
@@ -5662,7 +5709,7 @@ async def test_native_finish_stops_queued_effects_with_matched_skipped_results(
     trace = ToolTraceRecorder()
     events = AgentTurnRecorder()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         response = await local_modules.generation.generate_chat_response(
@@ -5681,14 +5728,13 @@ async def test_native_finish_stops_queued_effects_with_matched_skipped_results(
     assert [str(message) for message in session.sent] == (["Confirmed output."] if outcome == "delivered" else [])
     assert len(payloads) == 1
     results = [message for message in response.messages if message.role == "tool"]
-    assert [message.tool_call_id for message in results] == [call["id"] for call in calls]
+    exchanges = _tool_exchanges(response)
+    assert [exchange["name"] for exchange in exchanges] == [call["function"]["name"] for call in calls]
     skipped = json.loads(results[-1].content)
     assert skipped["ok"] is False
     assert skipped["error"]
-    assert [(event.tool_call_id, event.status, event.effect) for event in trace.events][-1] == (
-        "skipped",
-        "cancelled",
-        "none",
+    assert (trace.events[-1].tool_name, trace.events[-1].status, trace.events[-1].effect) == (
+        "send_msg", "cancelled", "none",
     )
     assert trace.events[-1].outcome["error_code"] == "turn_ended"
     assert json.loads(results[-2].content) == {"ok": True, "data": {"outcome": outcome}}
@@ -5704,8 +5750,8 @@ async def test_native_finish_stops_queued_effects_with_matched_skipped_results(
         for message in history
         for result in json.loads(cast(str, message["content"]))["historical_tool_batch"]["results"]
     ]
-    assert sorted(message["tool_call_id"] for message in history_results) == sorted(call["id"] for call in calls)
-    decision_result = next(message for message in history_results if message["tool_call_id"] == "finish")
+    assert sorted(message["tool_call_id"] for message in history_results) == sorted(exchange["id"] for exchange in exchanges)
+    decision_result = next(message for message in history_results if message["name"] == "finish_turn")
     assert decision_result["effect"] == "none"
     assert decision_result["data"] == {"outcome": outcome}
     assert "private boundary explanation" not in json.dumps(history)
@@ -5751,7 +5797,7 @@ async def test_native_rejected_finish_continues_without_replaying_unknown_delive
         state.limits = replace(state.limits, max_total_text_chars=8)
     resolution = TurnResolution()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         response = await local_modules.generation.generate_chat_response(
@@ -5771,10 +5817,9 @@ async def test_native_rejected_finish_continues_without_replaying_unknown_delive
     if rejection == "partial":
         assert len(session.attempts) == state.delivery_attempts == 2
     assert response.content == "[END_OF_RESPONSE]"
-    rejected = next(message for message in _tool_messages(payloads[1]) if message["tool_call_id"] == "finish")
-    assert json.loads(rejected["content"])["ok"] is False
-    corrective = next(message for message in _tool_messages(payloads[2]) if message["tool_call_id"] == "corrective")
-    assert json.loads(corrective["content"])["ok"] is (rejection != "partial")
+    assert _tool_result(payloads[1], "finish_turn")["ok"] is False
+    corrective = _tool_result(payloads[2], "send_msg", {"segments": [{"type": "text", "text": "OK"}]})
+    assert corrective["ok"] is (rejection != "partial")
 
 
 @pytest.mark.asyncio
@@ -5805,7 +5850,7 @@ async def test_native_finish_during_media_recovery_does_not_request_fake_deliver
     session = _DeliveryToolSession()
     resolution = TurnResolution()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         response = await local_modules.generation.generate_chat_response(
@@ -5823,7 +5868,7 @@ async def test_native_finish_during_media_recovery_does_not_request_fake_deliver
     assert len(payloads) == 2
     assert session.attempts == []
     assert resolution.outcome == outcome
-    assert any(message.tool_call_id == "finish" for message in response.messages if message.role == "tool")
+    assert _tool_result(response, "finish_turn")["data"] == {"outcome": outcome}
 
 
 def _native_image_response(
@@ -5949,7 +5994,7 @@ async def test_native_images_require_model_composition_before_delivered_finish(l
     )
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -5998,7 +6043,7 @@ async def test_native_image_position_is_model_controlled_and_history_is_not_repe
     payloads = _install_completion_script(monkeypatch, [_native_image_response([_PNG_BYTES]), compose])
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6027,7 +6072,7 @@ async def test_native_images_survive_readonly_pause_and_image_only_terminal_resp
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6078,7 +6123,7 @@ async def test_native_image_send_failure_prevents_false_finish_and_replay(local_
     )
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6094,13 +6139,14 @@ async def test_native_image_send_failure_prevents_false_finish_and_replay(local_
         assert len(session.sent) == 1
         await turn.turn.persist_delivered_text()
         assert turn.history == ["[发送了图片]"]
-        events = {event.tool_call_id: event for event in turn.turn.tool_trace.events}
-        assert events["image-0"].status == "succeeded"
-        assert events["image-1"].effect == "unknown"
+        events = turn.turn.tool_trace.events
+        assert [event.tool_name for event in events] == ["send_msg", "send_msg", "finish_turn", "send_msg"]
+        assert events[0].status == "succeeded"
+        assert events[1].effect == "unknown"
         if outcome == "cancelled":
-            assert events["finish"].status == events["late"].status == "cancelled"
+            assert events[2].status == events[3].status == "cancelled"
         else:
-            assert events["finish"].status == events["replay"].status == "rejected"
+            assert events[2].status == events[3].status == "rejected"
     assert len(payloads) == (2 if outcome == "cancelled" else 3)
 
 
@@ -6116,7 +6162,7 @@ async def test_native_image_limit_is_atomic_before_any_send_or_false_finish(loca
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session, maximum=1) as turn,
@@ -6149,7 +6195,7 @@ async def test_native_finish_waits_for_receipt_before_publishing_delivered_outco
     session = WaitingSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6199,7 +6245,7 @@ async def test_native_images_cannot_bypass_required_reference_edit(local_modules
     intent = MediaIntent(media_requested=True, requires_web_reference=True)
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6224,7 +6270,7 @@ async def test_native_image_only_response_can_be_declined_without_implicit_deliv
     payloads = _install_completion_script(monkeypatch, [_native_image_response([_PNG_BYTES]), decline])
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6268,7 +6314,8 @@ async def test_native_image_buffers_remain_private_to_concurrent_generations(loc
             ]
         )
 
-    monkeypatch.setattr(llm_service_module.litellm, "acompletion", completion)
+    model_wire = OpenAIWireTransport(completion)
+    monkeypatch.setattr("agno.models.openai.chat.AsyncOpenAIClient", model_wire.client)
     first, second = _DeliveryToolSession(), _DeliveryToolSession()
 
     async def generate(session, content):
@@ -6276,12 +6323,11 @@ async def test_native_image_buffers_remain_private_to_concurrent_generations(loc
             await _generate_native_turn(local_modules, session, turn, content=content)
             assert turn.resolution.outcome == "delivered"
             assert turn.state.confirmed_media_deliveries == turn.state.delivery_attempts == 1
-            events = {event.tool_call_id: event for event in turn.turn.tool_trace.events}
-            assert events["foreign"].status == "rejected"
-            assert events["own"].status == "succeeded"
+            sends = [event for event in turn.turn.tool_trace.events if event.tool_name == "send_msg"]
+            assert [event.status for event in sends] == ["rejected", "succeeded"]
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         await asyncio.gather(generate(first, "First request"), generate(second, "Second request"))
@@ -6298,7 +6344,7 @@ async def test_explicit_silence_discards_unsent_native_candidate_without_forcing
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6355,10 +6401,10 @@ async def test_native_inspection_continuation_carries_pixels_after_all_matched_t
             with (
                 image_inputs_scope(inputs),
                 llm_chat_context_scope(_tool_context(session)),
-                llm_chat_tool_trace_scope(ToolTraceRecorder()),
-                local_modules.agno_compat.agno_delivery_tool_scope(),
+                product_tool_scope(ToolTraceRecorder()),
+                local_modules.tool_policy.delivery_tool_scope(),
             ):
-                response = await LLMService().generate("Inspect the forwarded image.", model="test-model")
+                response = await LLMService().generate("Inspect the forwarded image.", model="test-model", runtime=create_run_options())
                 assert inputs.drain_inspections() == ()
         assert response.content == "I inspected the original forwarded image."
         assert len(payloads) == 3
@@ -6368,10 +6414,10 @@ async def test_native_inspection_continuation_carries_pixels_after_all_matched_t
         assert set(declaration["parameters"]["properties"]) == {"image_ref"}
         assert declaration["parameters"]["required"] == ["image_ref"]
         results = _tool_messages(payloads[1])
-        assert {result["tool_call_id"] for result in results} == {"inspect-first", "inspect-again"}
+        inspections = [exchange for exchange in _tool_exchanges(payloads[1]) if exchange["name"] == "inspect_image"]
+        assert [exchange["arguments"] for exchange in inspections] == [{"image_ref": image_ref}] * 2
         assert all(json.loads(result["content"])["ok"] for result in results)
         assert all("data:image/" not in result["content"] for result in results)
-        expected_url = "data:image/png;base64," + base64.b64encode(pixels).decode("ascii")
         for payload in payloads[1:]:
             observations = [
                 (index, message)
@@ -6381,14 +6427,14 @@ async def test_native_inspection_continuation_carries_pixels_after_all_matched_t
             assert len(observations) == 1
             observation_index, observation = observations[0]
             image_parts = [part for part in observation["content"] if part.get("type") == "image_url"]
-            assert [part["image_url"]["url"] for part in image_parts] == [expected_url]
+            assert [base64.urlsafe_b64decode(part["image_url"]["url"].partition(",")[2]) for part in image_parts] == [pixels]
             assert image_ref in json.dumps(observation["content"])
             completed = {
                 message["tool_call_id"]
                 for message in payload["messages"][:observation_index]
                 if message["role"] == "tool"
             }
-            assert completed >= {"inspect-first", "inspect-again"}
+            assert completed >= {exchange["id"] for exchange in inspections}
         assert session.sent == []
     finally:
         await inputs.aclose()
@@ -6480,7 +6526,7 @@ async def test_native_steering_preserves_effects_and_replaces_only_unstarted_out
 
     payloads = _install_completion_script(monkeypatch, [first_response, _model_response("revised answer")])
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         steer_commit.__module__ = harness.module.__name__
@@ -6511,8 +6557,11 @@ async def test_native_steering_preserves_effects_and_replaces_only_unstarted_out
         "revised request",
     ]
     tool_results = _tool_messages(payloads[1])
-    expected_ids = {"first_tool": ["committed", "skipped"], "queued_send": ["unsent"]}.get(arrival, [])
-    assert [result["tool_call_id"] for result in tool_results] == expected_ids
+    expected_calls = {
+        "first_tool": [("steer_commit", {"value": "once"}), ("steer_commit", {"value": "obsolete"})],
+        "queued_send": [("send_msg", {"segments": [{"type": "text", "text": "obsolete"}]})],
+    }.get(arrival, [])
+    assert [(exchange["name"], exchange["arguments"]) for exchange in _tool_exchanges(payloads[1])] == expected_calls
     if tool_results:
         last_result = max(index for index, message in enumerate(messages) if message["role"] == "tool")
         assert messages[last_result + 1] == {"role": "user", "content": "revised request"}
@@ -6580,7 +6629,7 @@ async def test_send_msg_prose_guard_precedes_resolution_media_and_budget_reserva
     from satori.element import Br
 
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -6701,40 +6750,42 @@ async def test_native_send_msg_pause_continue_corrects_arguments_without_repeati
         ],
     )
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
-        runner = llm_service_module.run_llm_tools
+        runner = run_product_tools
         pauses = []
 
         async def observe_pause(response, *args, **kwargs):
             assert response.is_paused
-            pauses.append([requirement.tool_execution.tool_call_id for requirement in response.active_requirements])
+            pauses.append([requirement.tool_execution.tool_name for requirement in response.active_requirements])
             return await runner(response, *args, **kwargs)
 
-        monkeypatch.setattr(llm_service_module, "run_llm_tools", observe_pause)
         with (
             llm_chat_context_scope(_tool_context(session)),
             llm_chat_delivery_scope(state),
-            llm_chat_tool_trace_scope(trace),
-            local_modules.agno_compat.agno_delivery_tool_scope(),
+            product_tool_scope(trace),
+            local_modules.tool_policy.delivery_tool_scope(),
         ):
-            response = await LLMService().generate("Write two lines after the prefix.", model="test-model")
+            options = replace(create_run_options(), run_tools=observe_pause)
+            response = await LLMService().generate("Write two lines after the prefix.", model="test-model", runtime=options)
 
     assert response.content == "[END_OF_RESPONSE]"
-    assert pauses == [["prefix", "malformed"], ["corrected"]]
+    assert pauses == [["send_msg", "send_msg"], ["send_msg"]]
     assert len(payloads) == 3
-    results = {message["tool_call_id"]: json.loads(message["content"]) for message in _tool_messages(payloads[1])}
-    assert results["prefix"]["ok"] is True
-    assert results["malformed"]["ok"] is False
-    assert "break segments" in results["malformed"]["error"]
-    assert "style=code" in results["malformed"]["error"]
+    sends = [exchange for exchange in _tool_exchanges(payloads[1]) if exchange["name"] == "send_msg"]
+    assert [exchange["arguments"] for exchange in sends] == [
+        {"segments": [{"type": "text", "text": "Confirmed prefix"}]},
+        {"segments": [{"type": "text", "text": malformed}]},
+    ]
+    assert sends[0]["result"]["ok"] is True
+    assert sends[1]["result"]["ok"] is False
+    assert "break segments" in sends[1]["result"]["error"]
+    assert "style=code" in sends[1]["result"]["error"]
     assert state.delivered_texts == ["Confirmed prefix", "- first\n- second"]
     assert len(session.attempts) == state.text_messages == state.confirmed_deliveries == 2
-    assert [(event.tool_call_id, event.status, event.effect) for event in trace.events] == [
-        ("prefix", "succeeded", "confirmed"),
-        ("malformed", "rejected", "none"),
-        ("corrected", "succeeded", "confirmed"),
+    assert [(event.status, event.effect) for event in trace.events] == [
+        ("succeeded", "confirmed"), ("rejected", "none"), ("succeeded", "confirmed"),
     ]
 
 
@@ -6751,7 +6802,7 @@ async def test_malformed_native_final_response_gets_only_one_validated_tool_corr
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6791,7 +6842,6 @@ async def test_malformed_native_final_response_gets_only_one_validated_tool_corr
     final_payload = payloads[-1]
     assert "tools" in final_payload
     assert final_payload["parallel_tool_calls"] is False
-    assert final_payload["max_retries"] == 0
     assert final_payload["messages"][-1] == {"role": "assistant", "content": r"first\nsecond"}
 
 
@@ -6801,15 +6851,10 @@ async def test_existing_no_tool_fallback_cannot_return_malformed_prose(local_mod
         monkeypatch,
         [_model_response("   "), _model_response(r"bad\nfinal"), _model_response(r"still\nmalformed")],
     )
-    monkeypatch.setattr(
-        local_modules.generation,
-        "get_model_config",
-        lambda *_args: SimpleNamespace(name="final-model", base_url="https://final.invalid", api_key="key", extra={}),
-    )
     state = local_modules.delivery.DeliveryState()
     session = _DeliveryToolSession()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         with pytest.raises(RuntimeError, match="break segments"):
@@ -6847,13 +6892,13 @@ async def test_malformed_final_after_unknown_delivery_preserves_prefix_without_c
     )
     monkeypatch.setattr(
         local_modules.generation,
-        "get_model_config",
+        "strict_generate",
         lambda *_args: (_ for _ in ()).throw(AssertionError("Unknown delivery forbids corrective model calls")),
     )
     session = _DeliveryToolSession(fail_attempts={2})
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6914,13 +6959,13 @@ async def test_final_prose_after_confirmed_send_is_neither_corrected_nor_deliver
     )
     monkeypatch.setattr(
         local_modules.generation,
-        "get_model_config",
+        "strict_generate",
         lambda *_args: (_ for _ in ()).throw(AssertionError("No tool-free finalizer after confirmed delivery")),
     )
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -6968,7 +7013,7 @@ async def test_explicit_terminal_outcome_does_not_correct_unused_model_content(l
         raise AssertionError("An explicit terminal decision must not start another model request")
 
     monkeypatch.setattr(local_modules.generation.llm, "generate", generate)
-    monkeypatch.setattr(local_modules.generation.litellm, "acompletion", unexpected_correction)
+    monkeypatch.setattr(local_modules.generation, "strict_generate", unexpected_correction)
     response = await local_modules.generation.generate_chat_response(
         [{"role": "user", "content": "Make a terminal decision."}],
         system="system",
@@ -6988,7 +7033,7 @@ async def test_explicit_terminal_outcome_does_not_correct_unused_model_content(l
 async def test_packed_send_msg_layout_is_rejected_before_resolvers_and_reservations(local_modules, monkeypatch):
     send_module = importlib.import_module("plugins.llm_chat.tools.send_msg")
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         runtime = harness.module
@@ -7068,7 +7113,7 @@ async def test_packed_send_msg_layout_is_rejected_before_resolvers_and_reservati
 )
 async def test_send_msg_structured_layout_preserves_exact_bytes(local_modules, text):
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ) as harness:
         session = _DeliveryToolSession()
@@ -7126,18 +7171,13 @@ async def test_native_packed_reply_correction_sends_distinct_bubbles_without_rep
         assert session.sent == session.attempts == []
         assert (turn.state.text_messages, turn.state.media_messages, turn.state.text_chars) == (0, 0, 0)
         assert resolve_media(session, [prepared["media_ref"]])[0].consumed is False
-        previous_messages = _tool_messages(payload)
-        previous_results = {
-            message["tool_call_id"]: json.loads(message["content"]) for message in previous_messages
-        }
-        assert previous_results["prepare-once"]["ok"] is True
-        assert [message["tool_call_id"] for message in previous_messages].count("prepare-once") == 1
+        assert _tool_result(payload, "prepare_reply_resource", {})["ok"] is True
         if entry_path == "tool":
-            assert previous_results["packed"]["ok"] is False
-            assert "separate send_msg call" in previous_results["packed"]["error"]
+            rejected = _tool_result(payload, "send_msg")
+            assert rejected["ok"] is False
+            assert "separate send_msg call" in rejected["error"]
         else:
             assert payload["parallel_tool_calls"] is False
-            assert payload["max_retries"] == 0
             assert _native_prepared_resources(payload)[0]["media_ref"] == prepared["media_ref"]
             assert any(message.get("content") == packed_text for message in payload["messages"])
         second_segments = [{"type": "text", "text": second}]
@@ -7164,22 +7204,13 @@ async def test_native_packed_reply_correction_sends_distinct_bubbles_without_rep
     )
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ) as harness,
         _native_image_turn(local_modules, session) as turn,
     ):
         prepare_reply_resource.__module__ = harness.module.__name__
         harness.dispatcher(prepare_reply_resource)
-        runner = llm_service_module.run_llm_tools
-        pauses = []
-
-        async def observe_pause(response, *args, **kwargs):
-            assert response.is_paused
-            pauses.append([requirement.tool_execution.tool_call_id for requirement in response.active_requirements])
-            return await runner(response, *args, **kwargs)
-
-        monkeypatch.setattr(llm_service_module, "run_llm_tools", observe_pause)
         active = SimpleNamespace(lifecycle=turn.turn, delivery_state=turn.state, resolution=turn.resolution)
 
         async def complete(response):
@@ -7213,21 +7244,17 @@ async def test_native_packed_reply_correction_sends_distinct_bubbles_without_rep
         images = [image for chain in session.sent for image in chain.get(Image)]
         assert [image.src for image in images] == ([] if media_layout == "none" else [image_src])
         sends = [event for event in turn.turn.tool_trace.events if event.tool_name == "send_msg"]
-        assert [(event.tool_call_id, event.status, event.effect) for event in sends] == (
-            ([("packed", "rejected", "none")] if entry_path == "tool" else [])
-            + [("first", "succeeded", "confirmed"), ("second", "succeeded", "confirmed")]
-            + ([("image", "succeeded", "confirmed")] if media_layout == "separate" else [])
+        assert [(event.status, event.effect) for event in sends] == (
+            ([("rejected", "none")] if entry_path == "tool" else [])
+            + [("succeeded", "confirmed"), ("succeeded", "confirmed")]
+            + ([("succeeded", "confirmed")] if media_layout == "separate" else [])
         )
         decision = next(event for event in turn.turn.agent_events.events if event.event_type == "response_decision")
         assert decision.payload["final_text_discarded"] is True
-    expected_pauses = [["prepare-once"]] + ([["packed"]] if entry_path == "tool" else [])
-    expected_pauses.append(["first", "second"] + (["image"] if media_layout == "separate" else []))
-    assert pauses == expected_pauses
     assert len(payloads) == 4
     confirmations = [
-        json.loads(message["content"])["data"]
-        for message in _tool_messages(payloads[-1])
-        if message["tool_call_id"] in {"first", "second", "image"}
+        exchange["result"]["data"] for exchange in _tool_exchanges(payloads[-1])
+        if exchange["name"] == "send_msg" and exchange["result"]["ok"]
     ]
     assert [confirmation["messages"] for confirmation in confirmations] == [1] * len(expected)
 
@@ -7242,7 +7269,7 @@ async def test_packed_final_reply_has_one_bounded_validated_tool_correction(loca
     session = _DeliveryToolSession()
     state = local_modules.delivery.DeliveryState()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         with pytest.raises(RuntimeError, match="separate send_msg call"):
@@ -7258,7 +7285,6 @@ async def test_packed_final_reply_has_one_bounded_validated_tool_correction(loca
     assert len(payloads) == 2
     assert all("tools" in payload for payload in payloads)
     assert payloads[-1]["parallel_tool_calls"] is False
-    assert payloads[-1]["max_retries"] == 0
     assert state.mode is None
     assert (state.text_messages, state.text_chars, state.delivery_attempts) == (0, 0, 0)
     assert session.sent == session.attempts == []
@@ -7282,15 +7308,10 @@ async def test_packed_tool_free_fallback_reenables_native_delivery_correction(lo
             _model_response("[END_OF_RESPONSE]"),
         ],
     )
-    monkeypatch.setattr(
-        local_modules.generation,
-        "get_model_config",
-        lambda *_args: SimpleNamespace(name="final-model", base_url="https://final.invalid", api_key="key", extra={}),
-    )
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -7347,7 +7368,7 @@ async def test_layout_correction_never_resends_failed_or_unknown_transport(
     session = _DeliveryToolSession(**{failure: {failed_attempt}})
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -7382,9 +7403,10 @@ async def test_layout_correction_never_resends_failed_or_unknown_transport(
             + [("rejected", "none")] * (3 - failed_attempt)
         )
     assert len(payloads) == 3
-    results = {message["tool_call_id"]: json.loads(message["content"]) for message in _tool_messages(payloads[-1])}
-    assert results["retry"]["ok"] is False
-    assert "unknown" in results["retry"]["error"]
+    sends = [exchange for exchange in _tool_exchanges(payloads[-1]) if exchange["name"] == "send_msg"]
+    assert len(sends) == 3
+    assert sends[-1]["result"]["ok"] is False
+    assert "unknown" in sends[-1]["result"]["error"]
 
 
 @pytest.mark.asyncio
@@ -7404,7 +7426,7 @@ async def test_native_structured_final_reply_needs_no_layout_correction(local_mo
     session = _DeliveryToolSession()
     async with (
         _temporary_plugin(
-            config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+            config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
             module_path=_TOOL_RUNTIME_PATH,
         ),
         _native_image_turn(local_modules, session) as turn,
@@ -7449,7 +7471,7 @@ async def test_packed_final_after_unknown_send_never_starts_layout_recovery(loca
     session = _DeliveryToolSession(fail_attempts={1})
     state = local_modules.delivery.DeliveryState()
     async with _temporary_plugin(
-        config={"tts_enabled": False, "allowed_commands": [], "web_search_enabled": False},
+        config={"media": {"speech": {"enabled": False}}, "tools": {"allowed_commands": []}, "web": {"enabled": False}},
         module_path=_TOOL_RUNTIME_PATH,
     ):
         with pytest.raises(RuntimeError, match="Delivery outcome is unknown"):

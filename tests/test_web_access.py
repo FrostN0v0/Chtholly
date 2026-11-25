@@ -157,7 +157,7 @@ async def test_client_builds_separate_agno_exa_toolkits_with_exact_configuration
         "enable_answer": False,
         "enable_research": False,
         "show_results": False,
-        "timeout": 60.0,
+        "timeout": 999.0,
         "enable_search": True,
         "enable_get_contents": False,
         "text": True,
@@ -176,7 +176,7 @@ async def test_client_builds_separate_agno_exa_toolkits_with_exact_configuration
         "enable_answer": False,
         "enable_research": False,
         "show_results": False,
-        "timeout": 60.0,
+        "timeout": 999.0,
         "enable_search": False,
         "enable_get_contents": True,
         "text": True,
@@ -230,7 +230,7 @@ async def test_search_normalizes_and_sanitizes_exa_results(web_access_module: Mo
 
     result = await client.search("  latest\n public\t facts  ", max_results=999)
 
-    assert factory.search_toolkit.search_calls == [("latest public facts", 10, None)]
+    assert factory.search_toolkit.search_calls == [("latest public facts", 999, None)]
     assert result == {
         "query": "latest public facts",
         "results": [
@@ -253,13 +253,36 @@ async def test_search_normalizes_and_sanitizes_exa_results(web_access_module: Mo
     }
 
 
-async def test_search_accepts_empty_results_and_clamps_low_result_count(web_access_module: ModuleType) -> None:
+async def test_search_passes_zero_result_count_to_provider(web_access_module: ModuleType) -> None:
     client, factory = _make_client(web_access_module)
 
     result = await client.search("facts", max_results=0)
 
     assert result == {"query": "facts", "results": []}
-    assert factory.search_toolkit.search_calls == [("facts", 1, None)]
+    assert factory.search_toolkit.search_calls == [("facts", 0, None)]
+
+
+@pytest.mark.parametrize(("timeout", "page_chars"), [(0.0, 0), (-1.0, -1), (300.0, 50000)])
+async def test_client_preserves_administrator_timeout_and_page_size(
+    web_access_module: ModuleType, timeout: float, page_chars: int
+) -> None:
+    _, factory = _make_client(web_access_module, timeout=timeout, max_page_chars=page_chars)
+    assert [options["timeout"] for options in factory.calls] == [timeout, timeout]
+    assert factory.calls[1]["text_length_limit"] == page_chars
+
+
+@pytest.mark.parametrize("max_chars", [0, 25000])
+async def test_page_output_respects_zero_and_high_administrator_character_budgets(
+    web_access_module: ModuleType, max_chars: int
+) -> None:
+    content = "x" * 25000
+    client, _ = _make_client(
+        web_access_module,
+        max_page_chars=max_chars,
+        content_result=_json_result([{"url": "https://source.example.org/page", "text": content}]),
+    )
+    result = await client.extract("https://source.example.org/page", focus="facts", max_chars=max_chars)
+    assert result["content"] == content[:max_chars]
 
 
 async def test_query_and_focus_are_normalized_and_capped(web_access_module: ModuleType) -> None:
@@ -673,7 +696,7 @@ def test_web_reference_capture_budget_requires_independent_current_turn_authoriz
 
 
 def test_web_access_budget_enforces_specific_and_total_limits(web_access_module: ModuleType) -> None:
-    normalized = web_access_module.normalize_web_access_limits(-1, 3, 99)
+    normalized = web_access_module.normalize_web_access_limits(0, 3, 3)
     assert normalized == web_access_module.WebAccessLimits(0, 3, 3)
 
     with web_access_module.llm_chat_web_access_scope(normalized):
@@ -690,7 +713,7 @@ def test_web_access_budget_enforces_specific_and_total_limits(web_access_module:
             "Web access budget exhausted; answer from collected evidence without more web tools"
         )
 
-    read_limited = web_access_module.normalize_web_access_limits(2, 1, 99)
+    read_limited = web_access_module.normalize_web_access_limits(2, 1, 3)
     assert read_limited == web_access_module.WebAccessLimits(2, 1, 3)
     with web_access_module.llm_chat_web_access_scope(read_limited):
         web_access_module.consume_llm_chat_web_access("read_web_page")
@@ -705,12 +728,28 @@ def test_web_access_budget_enforces_specific_and_total_limits(web_access_module:
             web_access_module.consume_llm_chat_web_access("web_search")
         assert str(total_after_rejection.value) == str(total_error.value)
 
-    zero_limits = web_access_module.normalize_web_access_limits(0, 0, 10)
+    zero_limits = web_access_module.normalize_web_access_limits(0, 0, 0)
     assert zero_limits == web_access_module.WebAccessLimits(0, 0, 0)
     with web_access_module.llm_chat_web_access_scope(zero_limits):
         with pytest.raises(web_access_module.WebAccessError) as zero_error:
             web_access_module.consume_llm_chat_web_access("web_search")
         assert str(zero_error.value) == str(total_error.value)
+
+
+@pytest.mark.parametrize("values", [(-1, 3, 99), (0, 0, 10), (50, 60, 200)])
+def test_web_budget_preserves_administrator_settings(web_access_module: ModuleType, values) -> None:
+    assert web_access_module.normalize_web_access_limits(*values) == web_access_module.WebAccessLimits(*values)
+
+
+def test_high_web_budget_is_honored_and_excess_model_calls_are_rejected(web_access_module: ModuleType) -> None:
+    limits = web_access_module.normalize_web_access_limits(50, 60, 100)
+    with web_access_module.llm_chat_web_access_scope(limits):
+        for _ in range(50):
+            web_access_module.consume_llm_chat_web_access("web_search")
+        for _ in range(50):
+            web_access_module.consume_llm_chat_web_access("read_web_page")
+        with pytest.raises(web_access_module.WebAccessError, match="Web access budget exhausted"):
+            web_access_module.consume_llm_chat_web_access("read_web_page")
 
 
 async def test_web_access_budget_resets_between_generations_and_shares_with_child_tasks(

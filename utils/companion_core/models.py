@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import json
+from datetime import UTC, datetime
 from typing import Literal, Annotated
 import ipaddress
 from urllib.parse import unquote, urlsplit
@@ -11,12 +12,10 @@ from collections.abc import Mapping, Collection
 
 from pydantic import Field, BaseModel, ConfigDict, AfterValidator, ValidationError, model_validator
 
-ConversationMode = Literal["normal", "companion"]
 
 MAX_REFLECTION_CHARS = 65536
 MAX_IDENTIFIER_CHARS = 64
 MAX_MEMBER_REF_CHARS = 96
-MAX_LIFE_STATE_CHARS = 6000
 _CAPABILITY_RE = re.compile(
     r"(?i)(?:(?<![a-z0-9])(?:media_ref|image_ref|attachment_ref|participant_ref|"
     r"session_ref|channel_ref|account_ref|execution_ref|message_ref|lease_token|"
@@ -145,44 +144,38 @@ class _DurableModel(BaseModel):
     )
 
 
-class LifePlan(_DurableModel):
-    key: StateKey
-    title: Annotated[DurableText, Field(min_length=1, max_length=160)]
-    status: Literal["planned", "active", "paused", "completed"]
-    progress: Annotated[DurableText, Field(max_length=600)]
+def _absolute_time(value: str) -> str:
+    try:
+        moment = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("action times must be absolute ISO timestamps") from exc
+    if moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("action times must include a timezone")
+    return moment.astimezone(UTC).isoformat()
 
 
-class LifeEvent(_DurableModel):
-    key: StateKey
-    summary: Annotated[DurableText, Field(min_length=1, max_length=600)]
-    source: Literal["fictional"] = "fictional"
+ActionTime = Annotated[str, Field(strict=True, min_length=20, max_length=40), AfterValidator(_absolute_time)]
 
 
-class LifeState(_DurableModel):
-    focus: Annotated[DurableText, Field(max_length=500)] = ""
-    interests: Annotated[
-        list[Annotated[DurableText, Field(min_length=1, max_length=120)]],
-        Field(max_length=12),
-        AfterValidator(_immutable_list),
-    ] = Field(default_factory=list)
-    plans: Annotated[list[LifePlan], Field(max_length=12), AfterValidator(_immutable_list)] = Field(
-        default_factory=list
-    )
-    recent_events: Annotated[list[LifeEvent], Field(max_length=16), AfterValidator(_immutable_list)] = Field(
-        default_factory=list
-    )
+class ContactActionWindow(_DurableModel):
+    """Evidence-backed usefulness of this action, never the worker's lease."""
+
+    not_before: ActionTime | None = None
+    not_after: ActionTime | None = None
+    evidence_turn_ids: Evidence
+    reason: Annotated[DurableText, Field(min_length=1, max_length=400)]
 
     @model_validator(mode="after")
-    def unique_keys(self) -> LifeState:
-        if len({plan.key for plan in self.plans}) != len(self.plans):
-            raise ValueError("life plans contain duplicate keys")
-        if len({event.key for event in self.recent_events}) != len(self.recent_events):
-            raise ValueError("life events contain duplicate keys")
-        if len(set(self.interests)) != len(self.interests):
-            raise ValueError("life interests contain duplicates")
-        encoded = json.dumps(self.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
-        if len(encoded) > MAX_LIFE_STATE_CHARS:
-            raise ValueError(f"serialized life state must not exceed {MAX_LIFE_STATE_CHARS} characters")
+    def valid_bounds(self) -> ContactActionWindow:
+        if not self.evidence_turn_ids or len(set(self.evidence_turn_ids)) != len(self.evidence_turn_ids):
+            raise ValueError("action window requires unique source evidence")
+        if self.not_before is None and self.not_after is None:
+            raise ValueError("action window requires at least one absolute boundary")
+        if (
+            self.not_before is not None and self.not_after is not None
+            and datetime.fromisoformat(self.not_before) >= datetime.fromisoformat(self.not_after)
+        ):
+            raise ValueError("action window must end after it starts")
         return self
 
 
@@ -209,6 +202,7 @@ class ContactProposal(_DurableModel):
     reason: Annotated[DurableText, Field(min_length=1, max_length=400)]
     evidence_turn_ids: Evidence = Field(default_factory=list)
     target: Literal["member", "channel"] = "member"
+    action_window: ContactActionWindow | None = None
 
     @model_validator(mode="after")
     def unique_evidence(self) -> ContactProposal:
@@ -220,11 +214,12 @@ class ContactProposal(_DurableModel):
             raise ValueError("channel contacts require share/free_chat without member identity or evidence")
         if len(set(self.evidence_turn_ids)) != len(self.evidence_turn_ids):
             raise ValueError("contact contains duplicate evidence turn IDs")
+        if self.action_window is not None and not set(self.action_window.evidence_turn_ids).issubset(self.evidence_turn_ids):
+            raise ValueError("action window evidence must belong to this contact")
         return self
 
 
 class ReflectionProposal(_DurableModel):
-    life: LifeState
     attention: Annotated[list[AttentionUpdate], Field(max_length=24), AfterValidator(_immutable_list)] = Field(
         default_factory=list
     )
@@ -259,19 +254,15 @@ def _complete_object(value: object, fields: Collection[str], *, label: str) -> N
 
 def _complete_output(value: object) -> None:
     _complete_object(value, ReflectionProposal.model_fields, label="reflection")
-    life = value["life"]
-    _complete_object(life, LifeState.model_fields, label="life")
-    for field, model in (("plans", LifePlan), ("recent_events", LifeEvent)):
-        entries = life[field]
-        if isinstance(entries, list):
-            for entry in entries:
-                _complete_object(entry, model.model_fields, label=field)
     attention = value["attention"]
     if isinstance(attention, list):
         for entry in attention:
             _complete_object(entry, AttentionUpdate.model_fields, label="attention item")
     if value["contact"] is not None:
         _complete_object(value["contact"], set(ContactProposal.model_fields) - {"target"}, label="contact")
+        window = value["contact"].get("action_window")
+        if window is not None:
+            _complete_object(window, ContactActionWindow.model_fields, label="action window")
 
 
 def _turn_set(values: Collection[int], *, label: str) -> set[int]:

@@ -76,7 +76,7 @@ async def pick_image(config: LLMChatConfig, rows: Sequence[ImageTag], context: s
                     continue
                 _image_vectors[row.file_path] = vector
             score = cosine_similarity(query, vector)
-            threshold = config.image_match_min_similarity
+            threshold = config.media.images.retrieval.min_similarity
             if image_tag_has_visible_text(row.tags):
                 threshold = max(threshold, _TEXT_IMAGE_MIN_SIMILARITY)
             if score >= threshold:
@@ -86,7 +86,7 @@ async def pick_image(config: LLMChatConfig, rows: Sequence[ImageTag], context: s
             best = candidates[0][1]
             top = [
                 path
-                for path, score in candidates[: config.image_top_candidates]
+                for path, score in candidates[: config.media.images.retrieval.top_candidates]
                 if score >= best - _SEMANTIC_NEAR_WINDOW
             ]
             if top:
@@ -209,7 +209,7 @@ async def tag_images(
         _LOGGER.info(f"{scope} {total} images ({remaining} remain)")
         if on_progress is not None:
             await on_progress(0, 0, total)
-        semaphore = asyncio.Semaphore(max(1, config.tag_concurrency))
+        semaphore = asyncio.Semaphore(config.media.images.tagging.concurrency)
 
         async def _tag_one(path: Path) -> None:
             rel_path = path.relative_to(IMAGE_DIR).as_posix()

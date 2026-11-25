@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from satori import Event, EventType, ChannelType, MessageObject
@@ -13,13 +13,12 @@ from arclet.entari import Session, MessageChain
 import pytest_asyncio
 from satori.element import Text, Image
 from arclet.letoderea import Contexts, es
-from companion_helpers import NOW, Clock, scope, config, native_rows
+from companion_helpers import NOW, Clock, scope, config, native_rows, set_policy
 from arclet.entari.event.api import SendResponse
 from arclet.entari.event.base import MessageUpdatedEvent
 
 from plugins.llm_chat import agent_events, session_handoff, session_manager
 from plugins.llm_chat.models import AgentTurn, ChatScope, AgentEvent, Conversation, ContextSession
-from plugins.llm_chat.companion import store as companion_store
 from utils.companion_core.speech import SpeechScore, SpeechGateResult
 from plugins.llm_chat.context_reads import payload_digest, public_payload_path, model_readable_payload
 from plugins.llm_chat.delivery_audit import delivery_audit_scope
@@ -247,7 +246,7 @@ async def test_score_batch_keeps_order_and_exact_pre_edit_versions(journal_db, n
 async def test_actual_low_score_discard_is_archived_without_generation(journal_db, native_transport):
     native_scope = await scope(journal_db)
     source = await chat_session(journal_db, native_scope)
-    await companion_store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="alpha", now=NOW)
     clock = Clock()
     calls = []
 
@@ -420,7 +419,7 @@ async def test_native_observer_disposer_drains_receipts_and_unregisters(journal_
 async def test_invalidated_late_score_is_not_a_decision_or_a_generation(journal_db, native_transport):
     native_scope = await scope(journal_db)
     source = await chat_session(journal_db, native_scope)
-    await companion_store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="alpha", now=NOW)
     clock = Clock()
     entered, release = asyncio.Event(), asyncio.Event()
     calls = []
@@ -514,6 +513,7 @@ async def test_blank_receipt_is_an_explicit_gap_not_requested_aggregate(journal_
     assert item["message"]["content_available"] is False
     assert "REQUESTED_AGGREGATE" not in item["message"]["content"]
     assert "协议未返回" in item["message"]["content"]
+    assert item["message"]["delivery_event_refs"] == []
 
 
 @pytest.mark.asyncio
@@ -561,6 +561,8 @@ async def test_native_receipt_event_binding_survives_both_write_orders(journal_d
     links = await native_rows(journal_db, JournalTurnSource)
     assert len(links) == 1
     assert links[0].event_id == delivery.id
+    messages = (await store.message_page(source, session_factory=journal_db.factory))["items"]
+    assert messages[0]["message"]["delivery_event_refs"] == [delivery.event_ref]
 
 
 @pytest.mark.asyncio
@@ -597,6 +599,29 @@ async def test_one_blank_receipt_prevents_hiding_aggregate_delivery_event(journa
     assert coverage["outgoing_event_refs"] == []
     assert coverage["outgoing_count"] == 1
     assert len(await native_rows(journal_db, JournalReceiptBinding)) == 2
+    delivery = next(
+        item for item in await agent_events.load_turn_events(turn.id) if item.event_type == "message_delivery"
+    )
+    messages = (await store.message_page(source, session_factory=journal_db.factory))["items"]
+    assert len(messages) == 2
+    assert all(item["message"]["delivery_event_refs"] == [delivery.event_ref] for item in messages)
+    assert sum(not item["message"]["content_available"] for item in messages) == 1
+    async with journal_db.factory() as db, db.begin():
+        await store.observe_message(
+            db,
+            scope=native_scope,
+            native_message_id="unknown-receipt",
+            direction="outgoing",
+            speaker_id=native_transport.account.self_id,
+            speaker_name="Bot",
+            projection=project([Text("genuine later body")]),
+            observed_at=datetime.utcnow() + timedelta(seconds=5),
+            mutation="update",
+        )
+    messages = (await store.message_page(source, session_factory=journal_db.factory))["items"]
+    updated = next(item["message"] for item in messages if item["message"]["content"] == "genuine later body")
+    assert updated["content_available"] is True
+    assert updated["delivery_event_refs"] == []
 
 
 @pytest.mark.asyncio
@@ -782,3 +807,68 @@ async def test_image_source_snapshot_uses_native_body_not_mutated_event_content(
     assert (await runtime.capture_source(incoming, session_factory=journal_db.factory))["message_ref"] == body[
         "message_ref"
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("echo_kind", ["receipt", "update"])
+async def test_empty_outgoing_echo_cannot_erase_retained_body(journal_db, native_transport, echo_kind):
+    native_scope = await scope(journal_db)
+    source = await chat_session(journal_db, native_scope)
+    incoming = native_transport.session()
+    await runtime.observe_receipts(
+        SendResponse(
+            native_transport.account,
+            "companion-group",
+            MessageChain("actual sent body"),
+            [MessageObject("retained-body", "actual sent body")],
+            incoming,
+        ),
+        session_factory=journal_db.factory,
+    )
+    if echo_kind == "receipt":
+        await runtime.observe_receipts(
+            SendResponse(
+                native_transport.account,
+                "companion-group",
+                MessageChain("must not replace retained body"),
+                [MessageObject("retained-body", "")],
+                incoming,
+            ),
+            session_factory=journal_db.factory,
+        )
+    else:
+        origin = Event(
+            EventType.MESSAGE_UPDATED,
+            datetime.utcnow() + timedelta(seconds=5),
+            native_transport.account.self_info,
+            channel=incoming.channel,
+            user=native_transport.account.self_info.user,
+            message=MessageObject("retained-body", ""),
+        )
+        await runtime.observe_native_event(
+            MessageUpdatedEvent(native_transport.account, origin),
+            mutation="update",
+            session_factory=journal_db.factory,
+        )
+    (item,) = (await store.message_page(source, session_factory=journal_db.factory))["items"]
+    assert item["message"]["content"] == "actual sent body"
+    assert item["message"]["content_available"] is True
+    assert item["message"]["source_revision"] == 1
+    assert item["message"]["edited"] is False
+    assert len(await native_rows(journal_db, JournalMessageVersion)) == 1
+    async with journal_db.factory() as db, db.begin():
+        await store.observe_message(
+            db,
+            scope=native_scope,
+            native_message_id="retained-body",
+            direction="outgoing",
+            speaker_id=native_transport.account.self_id,
+            speaker_name="Bot",
+            projection=None,
+            observed_at=datetime.utcnow() + timedelta(seconds=10),
+            mutation="delete",
+        )
+    (item,) = (await store.message_page(source, session_factory=journal_db.factory))["items"]
+    assert item["message"]["deleted"] is True
+    assert item["message"]["content"] == "actual sent body"
+    assert item["message"]["source_revision"] == 2

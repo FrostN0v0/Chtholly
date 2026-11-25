@@ -22,6 +22,7 @@ from .core.delivery import (
 )
 from .prepared_media import ensure_media_capacity
 from .core.tool_trace import ToolTraceRecorder
+from .core.image_origin import image_origin
 from .tools._delivery import send_with_delivery
 from .core.agent_trace import AgentEventDraft, AgentTurnRecorder
 from .tools._rendering import prepare_image_bytes
@@ -59,6 +60,7 @@ class ActiveChatTurn:
     agent_turn_id: int | None = None
     agent_events: AgentTurnRecorder = field(default_factory=AgentTurnRecorder)
     question_ref: str | None = None
+    exchange_claim: object | None = None
     _tool_events_recorded: bool = field(default=False, init=False)
     _agent_finalize_attempted: bool = field(default=False, init=False)
     _assistant_persist_attempted: bool = field(default=False, init=False)
@@ -164,13 +166,17 @@ class ActiveChatTurn:
             if image.content is not None:
                 data.append(image.content)
             elif image.url is not None:
-                raw = await fetch_public_media(image.url, max_bytes=IMAGE_FETCH_MAX_BYTES, timeout=IMAGE_FETCH_TIMEOUT)
+                raw, _ = await fetch_public_media(
+                    image.url, max_bytes=IMAGE_FETCH_MAX_BYTES, timeout=IMAGE_FETCH_TIMEOUT,
+                )
                 data.append(raw)
             else:
                 raise DeliveryError("Native image has no usable content")
         ensure_media_capacity(len(data), byte_count=sum(map(len, data)))
         for raw in data:
-            await prepare_image_bytes(session, raw, warn=self.warn, tool_name="native_image")
+            await prepare_image_bytes(
+                session, raw, warn=self.warn, tool_name="native_image", origin=image_origin("native_generated"),
+            )
         return True
 
     async def deliver_model_reply(self, session: Session, raw_reply: str) -> bool:

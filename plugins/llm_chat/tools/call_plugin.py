@@ -1,56 +1,61 @@
-"""call_plugin LLM tool implementation."""
+"""Execute a declared live command with its original native permission chain."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from collections.abc import Callable, Sequence, Awaitable
+from collections.abc import Callable, Sequence
 
 from arclet.entari import Session
 from arclet.letoderea import Subscriber
 from arclet.entari.plugin.model import PluginDispatcher
 
-from .support import is_command_allowed
-from ..core.types import JSONType
-from ._registration import register_tool
+from utils.capability_catalog import allowed_command_capabilities, execute_command, resolve_command
 
-CommandExecutor = Callable[[str, Session], Awaitable[object]]
+from ..agent_context import current_agent_access, current_agent_access_is_live
+from ..core.types import JSONType
+from ..tool_policy import current_tool_budget
+from ._registration import register_tool
 
 
 @dataclass
 class CommandToolContext:
-    """Mutable dependencies for whitelisted command execution."""
-
-    allowed_commands: Sequence[str]
-    execute: CommandExecutor
+    allowed_commands: Callable[[], Sequence[str]]
     log_info: Callable[[str], object]
 
 
+def command_actor_is_authorized() -> bool:
+    access = current_agent_access()
+    return bool(
+        access is not None and current_agent_access_is_live()
+        and access.trigger_kind == "message" and access.raw_user_text.strip()
+        and "companion.ambient" not in access.capability_names
+        and access.reminder_task_ref is None
+    )
+
+
 def register_call_plugin(
-    dispatcher: PluginDispatcher[JSONType],
-    runtime: CommandToolContext,
-) -> Subscriber[JSONType] | None:
-    """Register whitelisted command execution when commands are configured."""
-
-    if not runtime.allowed_commands:
-        return None
-
+    dispatcher: PluginDispatcher[JSONType], runtime: CommandToolContext,
+) -> Subscriber[JSONType]:
     async def call_plugin(session: Session, command_line: str) -> str:
-        """Execute one whitelisted bot command only when the user explicitly asks for command execution.
+        """Execute one catalog-declared command explicitly requested by the actual current member.
 
-        Remove one leading '/' or '.' from the command name before passing command_line, preserve the remaining
-        command and necessary arguments, and do not discover, invent, broaden, or retry commands.
+        Native parser, Session identity and permission filters remain authoritative. A command
+        whitelist does not grant permissions. Do not invent, broaden, probe or retry commands.
 
         Args:
-            command_line (str): Full command line, for example "echo hello".
-        Returns:
-            str: Command result text.
+            command_line (str): Exact command and arguments from the request; one configured prefix is allowed.
         """
-
-        allowed, head = is_command_allowed(command_line, runtime.allowed_commands)
-        if not allowed:
-            return f"指令 {head or '(空)'} 不在允许列表中"
-        runtime.log_info(f"call_plugin executing whitelisted command: {head}")
-        result = await runtime.execute(command_line, session)
+        budget = current_tool_budget()
+        if not command_actor_is_authorized() or budget is None or not budget.active or budget.commands is None:
+            raise PermissionError("Command execution requires an authorized current member generation")
+        binding, line = resolve_command(command_line, budget.commands)
+        # A policy revocation takes effect immediately; new grants wait for a new turn.
+        if not any(current.subscriber is binding.subscriber for current in allowed_command_capabilities(runtime.allowed_commands())):
+            raise PermissionError("Command authorization changed before execution")
+        runtime.log_info(f"call_plugin executing declared command: {binding.name}")
+        result = await execute_command(binding, line, session)
         return str(result) if result is not None else "指令已执行"
 
-    return register_tool(dispatcher, call_plugin)
+    registered = register_tool(dispatcher, call_plugin)
+    setattr(registered, "__llm_chat_command_allowlist__", runtime.allowed_commands)
+    return registered

@@ -8,12 +8,12 @@ import json
 import stat
 from uuid import uuid4
 from typing import Any
-from hashlib import sha256
 from pathlib import Path
 from datetime import datetime
 import subprocess
 from collections.abc import Mapping
 
+from utils.webui_config_core.file_set import HASH_SCOPE, ConfigSetError, capture_config_set
 from arclet.entari.plugin import get_plugins
 
 from .saving import SaveError
@@ -28,10 +28,10 @@ _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 
 
-def file_digest(path: Path) -> str | None:
+def file_digest(path: Path, *, env_vars: Mapping[str, str] | None = None) -> str | None:
     try:
-        return sha256(path.read_bytes()).hexdigest()
-    except OSError:
+        return capture_config_set(path, env_vars=env_vars).digest
+    except (OSError, ConfigSetError):
         return None
 
 
@@ -112,15 +112,17 @@ def status_payload(
     *,
     application_mode: str,
     last_application: Mapping[str, object],
+    env_vars: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     available, state = read_status()
-    saved = file_digest(config_path)
+    saved = file_digest(config_path, env_vars=env_vars)
     return {
         "success": True,
         "available": available,
         "state": state,
         "running_sha256": running_sha256,
         "saved_sha256": saved,
+        "hash_scope": HASH_SCOPE,
         "in_sync": running_sha256 is not None and saved == running_sha256,
         "loaded_config_keys": sorted({plug._config_key for plug in get_plugins()}),
         "application_mode": application_mode,

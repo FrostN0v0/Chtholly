@@ -13,7 +13,7 @@ from sqlalchemy import select
 from arclet.letoderea import Contexts
 from companion_helpers import MODEL, config, response, tool_call, native_tools, install_provider
 from arclet.entari.const import ITEM_SESSION
-from entari_plugin_llm.tools import available_functions
+from scripts.native_probe_transport import registered_tool
 
 from plugins.llm_chat.models import AgentTurn, ChatScope, ContextSession, ScopePersonaSelection, SessionPersonaSnapshot
 from plugins.llm_chat.identity import ChatIdentity
@@ -123,6 +123,23 @@ async def test_checkpoint_is_exact_json_and_creation_is_idempotent(questions_db)
     assert "img_oldsecret" not in serialized
     assert "media_oneshot" not in serialized
     assert "base64" not in serialized
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry_hours", [-1, 0, 720])
+async def test_question_expiry_preserves_administrator_duration(questions_db, expiry_hours):
+    before = datetime.utcnow()
+    _, row, created = await intent(questions_db, expiry_hours=expiry_hours)
+    after = datetime.utcnow()
+    assert created
+    assert before + timedelta(hours=expiry_hours) <= row.expires_at <= after + timedelta(hours=expiry_hours)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("expiry_hours", [True, "24", 1.5])
+async def test_question_expiry_keeps_integer_type_validation(questions_db, expiry_hours):
+    with pytest.raises(ValueError, match="Invalid question expiry"):
+        await intent(questions_db, expiry_hours=expiry_hours)
 
 
 @pytest.mark.asyncio
@@ -268,7 +285,7 @@ async def test_semantic_answer_uses_real_own_text_only_and_duplicate_is_consumed
     assert answer.resume is not None
     assert answer.resume.original_work == questions_db.access.raw_user_text
     assert len(payloads) == 1
-    assert payloads[0]["max_retries"] == 0
+    assert all(options["max_retries"] == 0 for options in payloads.client_options)
     assert "tools" not in payloads[0]
     assert payloads[0]["max_tokens"] == 384
     async with questions_db.factory() as db, db.begin():
@@ -364,7 +381,7 @@ async def test_native_ask_pauses_once_preserves_receipt_and_stops_sibling_tools(
     async with native_tools() as dispatcher:
         register_ask_tool(dispatcher)
         register_send_msg(dispatcher, SendMsgToolContext(no_mentions))
-        schema = available_functions["ask"][1].parameters
+        schema = registered_tool("ask").function.parameters
         assert set(schema["properties"]) == {"question", "options", "allow_free_text"}
         assert "session" not in json.dumps(schema)
         await generate_chat_response(
@@ -969,10 +986,10 @@ async def test_native_late_question_quote_is_consumed_without_new_model(question
     )
     late = native_transport.session(message="late-quoted-answer", content='<quote id="question-receipt"/>navy')
 
-    async def forbidden_model(**_kwargs):
+    async def forbidden_model(*_args, **_kwargs):
         raise AssertionError("A late question answer must never start classification or task generation")
 
-    monkeypatch.setattr("litellm.acompletion", forbidden_model)
+    monkeypatch.setattr(runtime, "strict_completion", forbidden_model)
     assert await runtime.has_pending_for_input(late)
     result = await runtime.associate_question_input(
         late,

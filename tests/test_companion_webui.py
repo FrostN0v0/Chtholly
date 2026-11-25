@@ -401,7 +401,7 @@ async def companion_webui(tmp_path, monkeypatch):
                 attempt_ref="attempt_actual_unknown",
                 scope_id=scope.id,
                 persona_key="alpha",
-                mode_revision=3,
+                policy_revision=3,
                 context_revision=7,
                 origin_review_token=reviews[0][0].lease_token,
                 member_ref="member_alice",
@@ -452,7 +452,7 @@ async def companion_webui(tmp_path, monkeypatch):
                 ),
             ]
         )
-    service = AgentAdminService(LLMChatConfig(companion_daily_contacts=24), [])
+    service = AgentAdminService(LLMChatConfig(proactive_contact={'daily_limit': 24}), [])
     app = FastAPI()
 
     async def authenticated(request: Request):

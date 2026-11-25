@@ -17,16 +17,21 @@ from ..core.tool_trace import current_tool_trace
 def create_tool_dispatcher(label: str) -> PluginDispatcher[JSONType]:
     """Keep tool execution independent of inbound filters, inside a live generation."""
     from entari_plugin_llm import LLMToolEvent  # entari: plugin
+    from ..tool_authorization import register_product_tool
 
     @plugin.niche(label, config={})
     def owner(_owner: Plugin) -> None:
         metadata(name=label, role=PluginRole.UTILITY, description="Generation-local native LLM tools.")
 
     async def active_generation() -> bool:
-        return current_tool_trace() is not None
+        from ..tool_policy import current_tool_budget
+
+        budget = current_tool_budget()
+        return current_tool_trace() is not None and budget is not None and budget.active
 
     dispatcher = cast(PluginDispatcher[JSONType], owner.dispatch(LLMToolEvent))
     dispatcher.propagators.append(enter_if(active_generation))
+    dispatcher.register_hooks.append(register_product_tool)
     return dispatcher
 
 

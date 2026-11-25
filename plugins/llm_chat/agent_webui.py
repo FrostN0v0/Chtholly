@@ -4,18 +4,20 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, WebSocket
 from arclet.entari import plugin, plugin_config
 from starlette.routing import BaseRoute
 import entari_plugin_webui as webui_plugin  # entari: plugin
 from entari_plugin_server import get_asgi
 from arclet.entari.plugin.model import Plugin
-from entari_plugin_webui.api.deps import require_auth
+from entari_plugin_webui.api.deps import get_session_store, require_auth
+from entari_plugin_webui.core.error import AuthRequired
 
 from .config import LLMChatConfig
 from .agent_admin import AgentAdminService
-from .tool_runtime import registered_tool_schemas
+from .tool_runtime import get_registered_tool_schemas
 from .agent_webui_api import create_agent_sessions_router
+from .activity_stream import ActivityStream, create_activity_updates_router
 
 _EXTENSION_ID = "llm_chat.sessions"
 _PAGE_KEY = "llm-chat-sessions"
@@ -32,21 +34,33 @@ def _remove_registered_routes(app: FastAPI, routes: tuple[BaseRoute, ...]) -> No
             app.router.routes.remove(route)
 
 
+def _authenticate_socket(socket: WebSocket) -> bool:
+    request = Request({**socket.scope, "type": "http", "method": "GET"})
+    try:
+        require_auth(request, get_session_store())
+    except AuthRequired:
+        return False
+    return True
+
+
 if plug is not None:
     config = plugin_config(LLMChatConfig)
-    service = AgentAdminService(config, registered_tool_schemas)
+    service = AgentAdminService(config, get_registered_tool_schemas())
     plugin.collect_disposes(service.aclose)
     router = create_agent_sessions_router(
         service,
         asset_dir=_ASSET_DIR,
         auth_dependency=require_auth,
     )
+    updates = ActivityStream(_authenticate_socket)
+    plugin.collect_disposes(updates.aclose)
 
     app = get_asgi()
     if not isinstance(app, FastAPI):
         raise RuntimeError("Agent sessions WebUI requires entari-plugin-webui to own the FastAPI application")
     route_start = len(app.router.routes)
     app.include_router(router)
+    app.include_router(create_activity_updates_router(updates))
     registered_routes = tuple(app.router.routes[route_start:])
     plugin.collect_disposes(lambda: _remove_registered_routes(app, registered_routes))
 

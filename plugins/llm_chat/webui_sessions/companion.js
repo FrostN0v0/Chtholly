@@ -18,12 +18,11 @@
     contact_interval: "\u8054\u7cfb\u95f4\u9694\u672a\u5230", duplicate_contact: "\u91cd\u590d\u8054\u7cfb", review_changed: "\u53cd\u601d\u5df2\u53d8\u66f4", member_preference: "\u6210\u5458\u8054\u7cfb\u504f\u597d\u9650\u5236",
     contact_reserved: "\u901a\u8fc7\u5bbf\u4e3b\u68c0\u67e5\u5e76\u9884\u7559", contact_claim_failed: "\u8054\u7cfb\u9884\u7559\u5931\u8d25", reflection_interrupted: "\u590d\u76d8\u88ab\u4e2d\u65ad", reflection_failed: "\u590d\u76d8\u5931\u8d25",
     dialogue_opportunity_queued: "\u5df2\u4ea4\u7ed9\u5f53\u524d\u9891\u9053\u4f1a\u8bdd\u51b3\u5b9a\u65f6\u673a", dialogue_opportunity_pending: "\u9891\u9053\u5df2\u6709\u5f85\u5904\u7406\u673a\u4f1a",
+    action_window_expired: "建议已过适用时间",
   });
   const missing = "\u5386\u53f2\u672a\u8bb0\u5f55";
-  const currentMissing = "\u5f53\u524d\u8bb0\u5f55\u4e0d\u53ef\u7528";
   function label(value) { return LABELS[value] || value || missing; }
   function reason(value) { return REASONS[value] || value || missing; }
-  function scalar(value) { return value == null ? currentMissing : typeof value === "boolean" ? value ? "\u662f" : "\u5426" : String(value); }
   function proposalStatus(record) {
     const proposed = typeof record.contact_proposed === "boolean" ? record.contact_proposed
       : record.proposal && Object.hasOwn(record.proposal, "contact") ? record.proposal.contact !== null : null;
@@ -36,7 +35,7 @@
   }
 
   function create(hooks) {
-    const { node, button, disclosure, date, number, eventButton, selectEvidenceTurn, openNative } = hooks;
+    const { node, button, disclosure, date, number, selectEvidenceTurn, openNative } = hooks;
     function note(text, warning = false) { return node("p", warning ? "partial-notice" : "muted", text); }
     function badge(value) {
       const item = node("span", "badge companion-status", label(value));
@@ -56,54 +55,6 @@
       const item = button(title, () => native ? openNative(evidence.turn_ref) : selectEvidenceTurn(evidence));
       item.dataset.focusKey = key;
       return item;
-    }
-    function overview(data) {
-      const root = node("section", "companion-overview");
-      root.dataset.recordKey = "current-companion";
-      root.append(node("h3", "", "\u5f53\u524d\u966a\u4f34\u72b6\u6001"));
-      if (!data) { root.append(note(currentMissing)); return root; }
-      const mode = data.mode;
-      const heading = node("div", "companion-heading");
-      heading.append(badge(mode?.mode), node("span", "", mode?.persona_key || "\u4eba\u683c\u672a\u8bb0\u5f55"));
-      root.append(heading);
-      if (mode?.mode === "companion" || mode?.next_review_at) root.append(note(`\u4e0b\u6b21\u8ba1\u5212\u590d\u76d8\uff1a${date(mode?.next_review_at)}`));
-      if (mode?.recorded === false) root.append(note("\u6a21\u5f0f\u672a\u6301\u4e45\u5316"));
-      const limits = fold("\u5f53\u524d\u8fd0\u884c\u9650\u5236\u4e0e\u4eca\u65e5\u8ba1\u6570", "current-limits");
-      if (data.current_limits) {
-        const values = node("dl", "companion-facts");
-        for (const [key, value] of Object.entries(data.current_limits)) values.append(node("dt", "", label(key)), node("dd", "", scalar(value)));
-        limits.content.append(values);
-      } else limits.content.append(note(currentMissing));
-      const counts = (values) => values && typeof values === "object" ? Object.entries(values).map(([key, count]) => `${label(key)} ${number(count)}`).join(" / ") || "0" : currentMissing;
-      limits.content.append(note(`\u6a21\u5f0f\u7248\u672c ${number(mode?.revision)} / \u4e0a\u4e0b\u6587\u7248\u672c ${number(mode?.context_revision)} \u00b7 ${date(mode?.updated_at)}`));
-      limits.content.append(note(`${data.daily?.day || currentMissing} \u00b7 ${data.daily?.timezone || currentMissing}`));
-      limits.content.append(note(`\u4eca\u65e5\u53cd\u601d\uff1a${counts(data.daily?.reviews)}\uff1b\u8054\u7cfb\u5c1d\u8bd5\uff1a${counts(data.daily?.contacts)}\uff1b\u786e\u8ba4\u9001\u8fbe\u6d88\u606f\uff1a${number(data.daily?.confirmed_messages)}`));
-      if (data.daily?.confirmed_messages == null) limits.content.append(note("\u786e\u8ba4\u6d88\u606f\u8ba1\u6570\u4e0d\u53ef\u7528", true));
-      root.append(limits.item);
-      const life = data.life;
-      const lifePanel = fold("\u5f53\u524d\u865a\u6784\u751f\u6d3b", "current-life", life?.truncated ? "\u663e\u793a\u5df2\u622a\u65ad" : life ? label(life.capture) : currentMissing);
-      if (life) lifePanel.content.append(note(`\u751f\u6d3b\u7248\u672c ${number(life.version)} \u00b7 ${life.persona_key || currentMissing} \u00b7 ${date(life.updated_at)}`));
-      lifePanel.content.append(SessionContent.invocation(life?.state ?? currentMissing, "arguments"));
-      if (life?.truncated) lifePanel.content.append(note("\u751f\u6d3b\u8bb0\u5f55\u5df2\u622a\u65ad", true));
-      root.append(lifePanel.item);
-      const members = Array.isArray(data.members) ? data.members : null;
-      const memberPanel = fold("\u5f53\u524d\u6210\u5458\u5173\u6ce8\u4e0e\u8054\u7cfb\u504f\u597d", "current-members", members ? `${members.length} \u4f4d\u6210\u5458${data.members_truncated ? " \u00b7 \u5217\u8868\u5df2\u622a\u65ad" : ""}` : currentMissing);
-      if (!members || !members.length) memberPanel.content.append(note(members ? "\u6682\u65e0\u5df2\u8bb0\u5f55\u6210\u5458" : currentMissing));
-      for (const member of members || []) {
-        const entry = node("article", "companion-member");
-        entry.dataset.recordKey = member.member_ref;
-        entry.append(node("h4", "", member.display_name || member.member_ref || currentMissing));
-        entry.append(note(`\u6700\u8fd1\u7528\u6237\u6d3b\u52a8 ${date(member.last_user_at)} \u00b7 \u6700\u8fd1\u8054\u7cfb ${date(member.last_contact_at)} \u00b7 \u7248\u672c ${number(member.version)}`));
-        if (member.preference?.recorded === false) entry.append(note("\u8054\u7cfb\u504f\u597d\u672a\u6301\u4e45\u5316"));
-        entry.append(SessionContent.invocation({ preference: member.preference ?? null, attention: member.attention ?? null }, "arguments"));
-        if (!Array.isArray(member.attention)) entry.append(note("\u5173\u6ce8\u9879\u8bb0\u5f55\u4e0d\u53ef\u7528\u3002", true));
-        else if (!member.attention.length) entry.append(note("\u5df2\u663e\u793a\u7684\u5173\u6ce8\u9879\uff1a0"));
-        if (member.attention_truncated || member.attention?.some((item) => item.truncated)) entry.append(note("\u5173\u6ce8\u9879\u663e\u793a\u5df2\u622a\u65ad", true));
-        memberPanel.content.append(entry);
-      }
-      if (data.members_truncated) memberPanel.content.append(note("\u6210\u5458\u5217\u8868\u5df2\u622a\u65ad", true));
-      root.append(memberPanel.item);
-      return root;
     }
     function contactEntry(contact) {
       const entry = node("article", "companion-contact");
@@ -128,6 +79,7 @@
       const heading = node("header", "companion-heading");
       heading.append(node("h3", "", "\u590d\u76d8\u7ed3\u8bba"), badge(item?.status || "unknown"));
       root.append(heading);
+      if (record.legacy_simulation) root.append(note("已下线模拟机制的历史记录，仅供只读审计，不参与新轮次。"));
       const summary = record.decision_summary ?? record.proposal?.decision_summary;
       root.append(node("p", "companion-decision-summary", summary || "\u590d\u76d8\u7ed3\u8bba\u672a\u8bb0\u5f55"));
       if (record.reason) root.append(node("p", "companion-review-reason", reason(record.reason)));
@@ -163,10 +115,6 @@
       const sources = node("div", "actions companion-navigation");
       const native = navigation(item?.native_turn, "\u8c03\u7528\u8be6\u60c5", `review:${item?.review_ref}:native`, true);
       if (native) sources.append(native);
-      else {
-        const ref = record.events?.decision_event_ref || record.events?.proposal_event_ref || record.events?.state_event_ref || record.events?.context_event_ref;
-        if (ref) sources.append(eventButton(ref, "\u539f\u59cb\u8bb0\u5f55", "", bundle || { inspection: null, events: [] }));
-      }
       for (const turn of item?.evidence_turns || []) {
         const source = navigation(turn, `\u804a\u5929\u8bc1\u636e #${turn.sequence ?? turn.turn_id ?? "?"}`, `review:${item.review_ref}:evidence:${turn.turn_ref}`);
         if (source) sources.append(source);
@@ -174,7 +122,7 @@
       if (sources.childNodes.length) root.append(sources);
       return root;
     }
-    return { overview, review };
+    return { review };
   }
 
   global.SessionCompanion = Object.freeze({ create });

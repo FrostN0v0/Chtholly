@@ -64,8 +64,8 @@
  
      def get_platform(self) -> str:
          return "webui"
---- a/entari_plugin_webui/services/config_ops.py
-+++ b/entari_plugin_webui/services/config_ops.py
+--- a/entari_webui_config_ops.py
++++ b/entari_webui_config_ops.py
 @@ -35,8 +35,17 @@
      return isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray))
  

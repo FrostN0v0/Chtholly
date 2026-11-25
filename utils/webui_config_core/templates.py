@@ -82,6 +82,21 @@ def expand_environment_template(value: str, env: Mapping[str, str]) -> str | Non
     return "".join(pieces)
 
 
+def interpolate_config_values(value: object, env: Mapping[str, str]) -> object:
+    """Resolve a detached value tree for validation/display, never for persistence."""
+    if isinstance(value, Mapping):
+        return {key: interpolate_config_values(child, env) for key, child in value.items()}
+    if isinstance(value, list):
+        return [interpolate_config_values(child, env) for child in value]
+    if isinstance(value, str):
+        def replace(match: re.Match[str]) -> str:
+            reference = environment_reference(match.group("expression"))
+            return reference.resolve(env) if reference is not None else match.group(0)
+
+        return TEMPLATE.sub(replace, value)
+    return value
+
+
 def _list_sources(candidate: object, source: list[object]) -> list[object]:
     if not isinstance(candidate, Mapping):
         return source

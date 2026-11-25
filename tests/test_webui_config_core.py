@@ -127,7 +127,7 @@ def test_non_sensitive_template_defaults_remain_supported():
 def test_optional_get_references_survive_form_round_trips():
     source = source_config()
     source["plugins"]["llm"]["api_key"] = "${{ env.get('GLOBAL_KEY', '') }}"
-    source["plugins"]["llm_chat"] = {"exa_api_key": "${{ env.get('OPTIONAL', '') }}"}
+    source["plugins"]["llm_chat"] = {'web': {'exa': {'api_key': "${{ env.get('OPTIONAL', '') }}"}}}
     candidate = deepcopy(source)
     candidate["plugins"]["llm"]["api_key"] = ENV["GLOBAL_KEY"]
     assert persisted_config(candidate, source) == source
@@ -144,7 +144,7 @@ def test_get_default_does_not_override_an_existing_empty_environment_value():
 
 def test_optional_lookup_cannot_hide_a_literal_credential_default():
     candidate = source_config()
-    candidate["plugins"]["llm_chat"] = {"exa_api_key": "${{ env.get('OPTIONAL', 'hidden-credential') }}"}
+    candidate["plugins"]["llm_chat"] = {'web': {'exa': {'api_key': "${{ env.get('OPTIONAL', 'hidden-credential') }}"}}}
     with pytest.raises(ConfigValidationError) as caught:
         validate_candidate(json.dumps(candidate).encode(), ENV)
     assert caught.value.code == "literal_secret"
@@ -156,43 +156,66 @@ def test_contact_budget_preserves_operator_value_through_prepare_and_reload(plug
     source = source_config()
     candidate = deepcopy(source)
     candidate["plugins"][plugin_key] = {
-        "companion_daily_contacts": 96,
-        "companion_daily_reflections": 48,
-        "companion_reflection_interval_minutes": 15,
+        "proactive_contact": {
+            "daily_limit": 96,
+            "min_interval_minutes": 1,
+            "member_idle_days": 365,
+            "review": {
+                "daily_limit": 100,
+                "interval_minutes": 2880,
+                "request_timeout": 600,
+                "input_chars": 200000,
+                "output_tokens": 32768,
+            },
+        },
+        "participation": {"speaking_threshold": 120, "decision_timeout": 60},
+        "chat": {"questions": {"expiry_hours": 720}},
+        "context": {"channel": {"messages": 100}},
     }
     saved = persisted_config(candidate, source)
     restored = validate_candidate(json.dumps(saved).encode(), ENV)
     assert restored["plugins"][plugin_key] == candidate["plugins"][plugin_key]
 
 
+def test_numeric_configuration_is_not_replaced_by_policy_defaults():
+    candidate = {"plugins": {"llm_chat": {
+        "proactive_contact": {"daily_limit": -1, "review": {"input_chars": 0, "interval_minutes": 0}},
+        "participation": {"speaking_threshold": -1, "decision_timeout": 0},
+        "context": {"channel": {"messages": 0}},
+    }}}
+    saved = prepare_config(candidate, {}, {})
+    assert validate_candidate(json.dumps(saved).encode(), {}) == candidate
+
+
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("path", "value"),
     [
-        ("companion_daily_contacts", -1),
-        ("companion_daily_contacts", True),
-        ("companion_daily_contacts", "96"),
-        ("companion_daily_reflections", 0),
-        ("companion_reflection_interval_minutes", 0),
-        ("companion_request_timeout", float("inf")),
+        (("daily_limit",), True),
+        (("daily_limit",), "96"),
+        (("review", "request_timeout"), float("inf")),
     ],
 )
-def test_invalid_companion_limits_are_rejected_before_config_is_prepared(field, value):
+def test_invalid_contact_limits_are_rejected_before_config_is_prepared(path, value):
     source = source_config()
     candidate = deepcopy(source)
-    candidate["plugins"]["llm_chat"] = {field: value}
+    contact = candidate["plugins"]["llm_chat"] = {"proactive_contact": {}}
+    target = contact["proactive_contact"]
+    for key in path[:-1]:
+        target = target.setdefault(key, {})
+    target[path[-1]] = value
     with pytest.raises(ConfigValidationError) as caught:
         prepare_config(candidate, source, ENV)
-    assert caught.value.path == f"config.plugins.llm_chat.{field}"
+    assert caught.value.path == "config.plugins.llm_chat.proactive_contact." + ".".join(path)
     assert source == source_config()
 
 
 def test_companion_limits_accept_yaml_numeric_wrappers_without_boolean_coercion():
     from ruamel.yaml import YAML
 
-    candidate = YAML().load("plugins:\n  llm_chat:\n    companion_daily_contacts: 096\n")
+    candidate = YAML().load("plugins:\n  llm_chat:\n    proactive_contact:\n      daily_limit: 096\n")
     prepared = prepare_config(candidate, {}, {})
-    assert prepared["plugins"]["llm_chat"]["companion_daily_contacts"] == 96
-    candidate["plugins"]["llm_chat"]["companion_daily_contacts"] = True
+    assert prepared["plugins"]["llm_chat"]["proactive_contact"]["daily_limit"] == 96
+    candidate["plugins"]["llm_chat"]["proactive_contact"]["daily_limit"] = True
     with pytest.raises(ConfigValidationError):
         prepare_config(candidate, {}, {})
 
@@ -200,20 +223,31 @@ def test_companion_limits_accept_yaml_numeric_wrappers_without_boolean_coercion(
 @pytest.mark.parametrize(
     ("field", "value"),
     [
-        ("companion_speaking_threshold", True),
-        ("companion_speaking_threshold", -1),
-        ("companion_speaking_threshold", 101),
-        ("companion_speaking_threshold", "75"),
-        ("companion_decision_timeout", False),
-        ("companion_decision_timeout", 0),
-        ("companion_decision_timeout", 31),
-        ("companion_decision_timeout", float("inf")),
+        ("speaking_threshold", True),
+        ("speaking_threshold", "75"),
+        ("decision_timeout", False),
+        ("decision_timeout", float("inf")),
     ],
 )
 def test_invalid_speech_gate_settings_never_reach_persistence(field, value):
     source = source_config()
     candidate = deepcopy(source)
-    candidate["plugins"]["llm_chat"] = {field: value}
+    candidate["plugins"]["llm_chat"] = {"participation": {field: value}}
     with pytest.raises(ConfigValidationError):
         prepare_config(candidate, source, ENV)
     assert source == source_config()
+
+
+def test_chat_validation_uses_interpolated_values_without_rewriting_templates():
+    candidate = {"plugins": {"llm_chat": {"persona": {
+        "default_persona": "custom",
+        "personas": {"custom": {
+            "name": "${{ env.get('ROLE_NAME', '') }}",
+            "prompt": "An independent character",
+        }},
+    }}}}
+    original = deepcopy(candidate)
+    with pytest.raises(ConfigValidationError):
+        prepare_config(candidate, {}, {})
+    assert prepare_config(candidate, {}, {"ROLE_NAME": "Custom"}) == original
+    assert candidate == original

@@ -9,14 +9,14 @@ import httpx
 import pytest
 from satori import ChannelType
 from arclet.letoderea import Contexts
-from companion_helpers import NOW, Clock, scope, until, config, native_rows
+from companion_helpers import NOW, Clock, scope, until, config, native_rows, set_policy
 
 from plugins.llm_chat.models import ScopePersonaSelection
 from plugins.llm_chat.companion import store
 from utils.companion_core.speech import SpeechScore, SpeechGateResult
 from utils.companion_core.dialogue import DialogueDecision
 from plugins.llm_chat.companion.speech_gate import CompanionSpeechGate
-from plugins.llm_chat.companion.dialogue_models import CompanionDialogue
+from plugins.llm_chat.companion.dialogue_run_models import DialogueRun
 from plugins.llm_chat.companion.decisions_client import DecisionsClient
 from plugins.llm_chat.companion.dialogue_manager import DialogueManager, DialogueOutcome
 
@@ -29,7 +29,7 @@ def scored(raw_score=3, *, context=""):
 
 async def enable(database, *, channel="companion-group"):
     native_scope = await scope(database, channel=channel)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="alpha", now=NOW)
     return native_scope
 
 
@@ -122,7 +122,8 @@ async def test_threshold_is_inclusive_after_quiet_batch_without_duplicate_delive
         assert len(assessments) == 1
         assessed_scope, mode, inputs = assessments[0]
         assert assessed_scope == native_scope.id
-        assert mode.mode == "companion"
+        assert mode.participation == "ambient"
+        assert mode.proactive_contact is False
         assert [item.session for item in inputs] == [alice, bob]
         assert [item.ctx["$event"] for item in inputs] == [alice.event, bob.event]
         assert len(batches) == int(allowed)
@@ -133,7 +134,7 @@ async def test_threshold_is_inclusive_after_quiet_batch_without_duplicate_delive
             assert all(item.speech is not None and item.speech.allowed for item in batches[0].inputs)
             assert batches[0].inputs[0].speech is result
             assert batches[0].inputs[1].speech.context == ""
-            row = (await native_rows(companion_db, CompanionDialogue))[0]
+            row = (await native_rows(companion_db, DialogueRun))[0]
             assert row.confirmed_deliveries == 1
         clock.advance(hours=1)
         await settle(manager)
@@ -215,16 +216,21 @@ async def test_directed_group_and_private_input_bypass_unavailable_gate(companio
         message="bypassed-input",
         channel_type=ChannelType.DIRECT if private else ChannelType.TEXT,
     )
+    from plugins.llm_chat.channel_turns import steer_participant_turn
+    from plugins.llm_chat.participation_admission import MemberAdmission
+    from plugins.llm_chat.steering import current_steering
+    member_inputs = []
+    @steer_participant_turn
+    async def member(actual, ctx):
+        assert current_steering().scope[3] == str(actual.user.id)
+        member_inputs.append((actual, ctx["$event"]))
     try:
-        assert await manager.admit(session, Contexts({"$event": session.event}), directed=not private)
-        clock.advance(seconds=2)
-        await settle(manager)
-        assert assessments == []
-        assert len(batches) == 1
-        assert batches[0].scope.id == native_scope.id
-        assert batches[0].inputs[0].session is session
-        assert batches[0].inputs[0].speech is None
-        assert batches[0].inputs[0].ctx["$event"] is session.event
+        assert not await manager.admit(session, Contexts(), directed=not private)
+        policy = await store.get_scope_policy(native_scope.id)
+        await member(session, Contexts({"$event": session.event,
+            "$llm_chat_member_admission": MemberAdmission(policy, True)}))
+        assert assessments == batches == []
+        assert member_inputs == [(session, session.event)]
     finally:
         await manager.aclose()
 
@@ -257,14 +263,22 @@ async def test_delayed_scope_gate_cannot_block_urgent_input_or_another_group(com
         first = await held.next()
         urgent = native_transport.session(message="urgent-directed")
         other = native_transport.session(channel="other-group", message="independent-ambient")
-        assert await manager.admit(urgent, Contexts(), directed=True)
+        from plugins.llm_chat.channel_turns import steer_participant_turn
+        from plugins.llm_chat.participation_admission import MemberAdmission
+        member_inputs = []
+        @steer_participant_turn
+        async def member(actual, _ctx):
+            member_inputs.append(actual)
+        await member(urgent, Contexts({"$llm_chat_member_admission": MemberAdmission(
+            await store.get_scope_policy(stalled_scope.id), True)}))
         assert await manager.admit(other, Contexts(), directed=False)
         clock.advance(seconds=2)
         manager.wake()
-        await until(lambda: len(batches) == 2)
+        await until(lambda: len(batches) == 1)
         assert not first.release.is_set()
-        assert {batch.scope.id for batch in batches} == {stalled_scope.id, other_scope.id}
-        assert {id(item.session) for batch in batches for item in batch.inputs} == {id(urgent), id(other)}
+        assert member_inputs == [urgent]
+        assert batches[0].scope.id == other_scope.id
+        assert batches[0].inputs[0].session is other
         first.release.set()
         await settle(manager)
         assert len(batches) == 2
@@ -284,6 +298,10 @@ async def test_live_supplement_needs_score_or_fallback_for_push_and_pull_paths(
     clock, batches, accepted = Clock(), [], []
     entered, release_runner = asyncio.Event(), asyncio.Event()
     gate = ControlledGate()
+    async def root_then_gate(actual_scope, policy, inputs):
+        if inputs[0].session.event.message.id == "ambient-live-root":
+            return scored()
+        return await gate(actual_scope, policy, inputs)
 
     async def runner(batch):
         batches.append(batch)
@@ -298,13 +316,15 @@ async def test_live_supplement_needs_score_or_fallback_for_push_and_pull_paths(
         runner,
         clock=clock,
         session_factory=companion_db.factory,
-        speech_gate=gate,
+        speech_gate=root_then_gate,
         max_pending_inputs=1,
     )
     probe_task = None
     try:
-        root = native_transport.session(message="directed-live-root")
-        await manager.admit(root, Contexts(), directed=True)
+        root = native_transport.session(message="ambient-live-root")
+        await manager.admit(root, Contexts(), directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
         await asyncio.wait_for(entered.wait(), 5)
         live = native_transport.session(user="platform-bob", message="ambient-live-supplement")
         original_ctx = Contexts({"$event": live.event})
@@ -409,6 +429,10 @@ async def test_generation_boundary_invalidates_late_live_assessment(companion_db
     clock, batches, accepted = Clock(), [], []
     entered, release_runner = asyncio.Event(), asyncio.Event()
     gate = ControlledGate(ignore_cancellation=True)
+    async def root_then_gate(actual_scope, policy, inputs):
+        if inputs[0].session.event.message.id == "boundary-root":
+            return scored()
+        return await gate(actual_scope, policy, inputs)
 
     async def runner(batch):
         batches.append(batch)
@@ -418,9 +442,12 @@ async def test_generation_boundary_invalidates_late_live_assessment(companion_db
             await release_runner.wait()
         return DialogueOutcome(DialogueDecision("end"))
 
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=gate)
+    manager = DialogueManager(config(), runner, clock=clock, session_factory=companion_db.factory,
+                              speech_gate=root_then_gate)
     try:
-        await manager.admit(native_transport.session(message="boundary-root"), Contexts(), directed=True)
+        await manager.admit(native_transport.session(message="boundary-root"), Contexts(), directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
         await asyncio.wait_for(entered.wait(), 5)
         supplement = native_transport.session(message="boundary-ambient")
         await manager.admit(supplement, Contexts(), directed=False)
@@ -452,9 +479,9 @@ async def test_generation_boundary_invalidates_late_live_assessment(companion_db
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["mode", "persona", "unload"])
+@pytest.mark.parametrize("change", ["policy", "persona", "unload"])
 @pytest.mark.parametrize("late_status", ["scored", "unavailable"])
-async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(
+async def test_policy_persona_and_unload_cancel_assessments_and_drain_shutdown(
     companion_db, native_transport, change, late_status
 ):
     native_scope = await enable(companion_db)
@@ -477,13 +504,13 @@ async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(
         if change == "unload":
             stopping = asyncio.create_task(manager.aclose())
         else:
-            if change == "mode":
-                await store.set_mode(native_scope.id, "normal", persona_key="alpha", now=clock())
+            if change == "policy":
+                await set_policy(native_scope.id, "directed", proactive_contact=False, persona_key="alpha", now=clock())
             else:
                 async with companion_db.factory() as db, db.begin():
                     selection = await db.get(ScopePersonaSelection, native_scope.id)
                     selection.persona_key = "beta"
-                await store.set_mode(native_scope.id, "companion", persona_key="beta", now=clock())
+                await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="beta", now=clock())
             stopping = asyncio.create_task(manager.cancel_scope(native_scope.id))
         await asyncio.wait_for(call.cancelled.wait(), 5)
         assert not stopping.done()
@@ -496,7 +523,7 @@ async def test_mode_persona_and_unload_cancel_assessments_and_drain_shutdown(
         assert batches == []
         assert not manager.active(native_scope.id)
         assert native_transport.network.wire == []
-        rows = await native_rows(companion_db, CompanionDialogue)
+        rows = await native_rows(companion_db, DialogueRun)
         assert all(row.run_token is None and row.status != "running" for row in rows)
     finally:
         gate.release_all()
@@ -531,7 +558,7 @@ async def test_admitted_ambient_unknown_delivery_is_never_replayed_on_wakeup(
         assert await manager.admit(source, Contexts(), directed=False)
         clock.advance(seconds=2)
         await settle(manager)
-        row = (await native_rows(companion_db, CompanionDialogue))[0]
+        row = (await native_rows(companion_db, DialogueRun))[0]
         assert row.status == "unknown"
         assert row.confirmed_deliveries == 0
         assert row.run_token is None
@@ -569,10 +596,7 @@ async def test_missing_or_failed_official_assessment_reaches_main_runner_once(co
         receipts = await batch.session.send("A response chosen by the main runner")
         return DialogueOutcome(DialogueDecision("end"), confirmed_deliveries=len(receipts))
 
-    settings = config(
-        companion_decision_api_key=None if failure == "missing" else "synthetic-fallback-key",
-        companion_decision_timeout=0.2,
-    )
+    settings = config(participation={'decision_api_key': None if failure == "missing" else "synthetic-fallback-key", 'decision_timeout': 0.2})
     async with httpx.AsyncClient(transport=httpx.MockTransport(provider), trust_env=False) as http:
         client = DecisionsClient(client=http)
         gate = CompanionSpeechGate(settings, client=client, perception_provider=lambda: None)

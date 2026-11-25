@@ -10,7 +10,7 @@ from secrets import token_hex
 import binascii
 from datetime import datetime
 
-from sqlalchemy import or_, and_, case, func, select
+from sqlalchemy import LargeBinary, or_, and_, case, cast, func, select
 from sqlalchemy.orm import defer, aliased
 from entari_plugin_database import Base, get_session
 
@@ -28,6 +28,9 @@ from .projection import MessageProjection, utc_naive
 from ..activity_changes import ActivityScope, record_turn_change, record_activity_change, initialize_activity_changes
 from ..companion.persistence import transaction
 from ..companion_admin_projection import CompanionAdminError, utc
+from ..core.image_origin import ImageOrigin, MAX_RECEIPT_ORIGIN_BYTES, MAX_RECEIPT_IMAGES, read_image_origin
+from ..agent_attachments import MAX_EVENT_ATTACHMENTS
+from ..session_activity_context import decode_prefix
 
 _INITIALIZE_LOCK = asyncio.Lock()
 _INSTANCE = token_hex(16)
@@ -154,6 +157,12 @@ async def observe_message(
         return message
     if previous is not None and previous.deleted:
         return message  # A deleted native ID cannot be revived by a stale event.
+    if previous is not None and direction == "outgoing" and not deleted and (
+        projection is None or not projection.content_available
+    ):
+        # Empty protocol echoes report no new body, not removal of the retained
+        # body. An explicit native delete remains a separate tombstone.
+        return message
     if previous is not None and mutation == "create":
         # Create echoes cannot revise/resurrect an existing native source. Only
         # an initially body-less receipt may gain its genuine returned body.
@@ -249,6 +258,31 @@ async def _validate_source(db: Any, source: Any) -> ChatScope:
     return scope
 
 
+def _native_image_origins(
+    raw: bytes | None, native_id: str, fingerprint: str, image_count: int,
+) -> dict[int, ImageOrigin]:
+    entries, omitted = decode_prefix(raw, MAX_RECEIPT_ORIGIN_BYTES)
+    if omitted or not isinstance(entries, list) or len(entries) > MAX_EVENT_ATTACHMENTS:
+        return {}
+    known: dict[int, ImageOrigin] = {}
+    seen: set[int] = set()
+    for item in entries:
+        if not isinstance(item, dict) or item.get("native_message_id") != native_id:
+            continue
+        index = item.get("index")
+        if (
+            item.get("fingerprint") != fingerprint or type(index) is not int
+            or not 0 <= index < min(image_count, MAX_RECEIPT_IMAGES) or index in seen
+        ):
+            return {}
+        seen.add(index)
+        if item.get("no_save") is True or item.get("capture_status") in ("redacted", "overflow"):
+            continue
+        if origin := read_image_origin(item.get("origin")):
+            known[index] = origin
+    return known
+
+
 async def _project_rows(
     db: Any,
     source: Any,
@@ -256,6 +290,7 @@ async def _project_rows(
     rows: list[Any],
     *,
     full: bool = False,
+    reading: bool = False,
     session_factory: Any = get_session,
     previews: dict[int, tuple[str, int]] | None = None,
 ) -> list[dict[str, object]]:
@@ -287,7 +322,7 @@ async def _project_rows(
             .where(JournalAdmissionSource.message_id.in_(ids), JournalAdmission.scope_id == source.scope_id)
             .order_by(JournalAdmission.started_at, JournalAdmissionSource.position)
         )
-    ).all()
+    ).all() if not reading else []
     batch_sources: dict[int, list[dict[str, object]]] = {}
     if full and decision_rows:
         batch_rows = (
@@ -366,10 +401,84 @@ async def _project_rows(
             )
             .join(ContextSession, ContextSession.id == AgentTurn.session_id)
             .where(JournalTurnSource.message_id.in_(ids), ContextSession.scope_id == source.scope_id)
+            .where(ContextSession.id == source.id if reading else True)
         )
     ).all():
         if ref not in turns[message_id]:
             turns[message_id].append(ref)
+    deliveries: dict[int, list[str]] = {key: [] for key in ids}
+    origin_links: dict[int, dict[int, tuple[str, str]]] = {key: {} for key in ids}
+    for message_id, event_ref, event_id, native_id, fingerprint in (
+        await db.execute(
+            select(
+                JournalTurnSource.message_id, AgentEvent.event_ref, AgentEvent.id,
+                JournalReceiptBinding.native_message_id, JournalReceiptBinding.fingerprint,
+            )
+            .select_from(JournalTurnSource)
+            .join(AgentEvent, and_(
+                AgentEvent.id == JournalTurnSource.event_id,
+                AgentEvent.turn_id == JournalTurnSource.turn_id,
+            ))
+            .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+            .join(ContextSession, and_(
+                ContextSession.id == AgentTurn.session_id,
+                ContextSession.id == JournalTurnSource.session_id,
+            ))
+            .join(JournalMessage, JournalMessage.id == JournalTurnSource.message_id)
+            .join(JournalMessageVersion, and_(
+                JournalMessageVersion.id == JournalTurnSource.version_id,
+                JournalMessageVersion.message_id == JournalMessage.id,
+                JournalMessageVersion.version == JournalMessage.version,
+            ))
+            .join(JournalReceiptBinding, and_(
+                JournalReceiptBinding.event_id == AgentEvent.id,
+                JournalReceiptBinding.scope_id == JournalMessage.scope_id,
+                JournalReceiptBinding.turn_id == JournalTurnSource.turn_id,
+                JournalReceiptBinding.session_id == JournalTurnSource.session_id,
+                JournalReceiptBinding.native_message_id == JournalMessage.native_message_id,
+                JournalReceiptBinding.fingerprint == JournalMessageVersion.fingerprint,
+            ))
+            .where(
+                JournalMessage.id.in_(ids),
+                JournalMessage.scope_id == source.scope_id,
+                ContextSession.scope_id == source.scope_id,
+                ContextSession.id == source.id if reading else True,
+                JournalMessage.direction == "outgoing",
+                JournalTurnSource.relation == "delivery",
+                JournalMessageVersion.deleted.is_(False),
+                AgentEvent.event_type == "message_delivery",
+                AgentEvent.status == "confirmed",
+                AgentEvent.effect == "confirmed",
+                AgentEvent.model_visible.is_(False),
+            )
+            .order_by(AgentEvent.sequence, AgentEvent.id)
+        )
+    ).all():
+        if event_ref not in deliveries[message_id]:
+            deliveries[message_id].append(event_ref)
+        origin_links[message_id][event_id] = (native_id, fingerprint)
+    candidates = {
+        message.id: (version.image_count, next(iter(origin_links[message.id].items())))
+        for message, version in rows
+        if reading and len(origin_links[message.id]) == 1 and version.content_available
+        and not version.deleted and not version.no_save and not version.edited and version.image_count
+    }
+    image_origins: dict[int, dict[int, ImageOrigin]] = {}
+    if candidates:
+        safe = case((func.json_valid(AgentEvent.payload_json) == 1, AgentEvent.payload_json), else_="{}")
+        proofs = dict((await db.execute(select(
+            AgentEvent.id,
+            func.substr(cast(func.json_extract(safe, "$.receipt_image_origins"), LargeBinary),
+                        1, MAX_RECEIPT_ORIGIN_BYTES + 1),
+        ).where(
+            AgentEvent.id.in_({event_id for _, (event_id, _) in candidates.values()}),
+            func.json_extract(safe, "$.capture_status").in_(("complete", "partial")),
+            func.coalesce(func.json_type(safe, "$.no_save"), "null") != "true",
+        ))).all())
+        image_origins = {
+            message_id: _native_image_origins(proofs.get(event_id), native_id, fingerprint, count)
+            for message_id, (count, (event_id, (native_id, fingerprint))) in candidates.items()
+        }
     reply_ids = [version.reply_to_native_id for _, version in rows if version.reply_to_native_id]
     replies = (
         dict(
@@ -391,6 +500,7 @@ async def _project_rows(
         preview, content_chars = (
             previews[version.id] if previews is not None else (version.content, len(version.content))
         )
+        known_origins = image_origins.get(message.id, {})
         body: dict[str, object] = {
             "message_ref": message.message_ref,
             "direction": message.direction,
@@ -414,12 +524,14 @@ async def _project_rows(
                         and not version.no_save
                         and index < 32
                     ),
+                    **({"origin": known_origins[index]} if index in known_origins else {}),
                 }
-                for index in range(version.image_count)
+                for index in range(min(version.image_count, 32) if reading else version.image_count)
             ],
             "reply_to_message_ref": replies.get(version.reply_to_native_id),
             "decisions": decisions[message.id],
             "turn_refs": turns[message.id],
+            "delivery_event_refs": deliveries[message.id],
             "source_revision": version.version,
         }
         if full:
@@ -611,7 +723,9 @@ async def message_page(
     }
 
 
-async def message_detail(source: Any, message_ref: str, *, session_factory: Any = get_session) -> dict[str, object]:
+async def message_detail(
+    source: Any, message_ref: str, *, session_factory: Any = get_session, reading: bool = False
+) -> dict[str, object]:
     async with session_factory() as db:
         scope = await _validate_source(db, source)
         rows = (
@@ -633,7 +747,10 @@ async def message_detail(source: Any, message_ref: str, *, session_factory: Any 
         ).all()
         if not rows:
             raise CompanionAdminError("Unknown message", code="message_not_found", status=404)
-        return (await _project_rows(db, source, scope, list(rows), full=True, session_factory=session_factory))[0]
+        items = await _project_rows(
+            db, source, scope, list(rows), full=not reading, reading=reading, session_factory=session_factory
+        )
+        return items[0]
 
 
 async def messages_for_turns(

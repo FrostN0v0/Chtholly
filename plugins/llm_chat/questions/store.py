@@ -133,7 +133,7 @@ async def create_intent(
         raise ValueError("ask requires genuine member-authorized work")
     if not platform_user_id or not access.user_id or access.trigger_kind not in {"message", "question_answer"}:
         raise ValueError("ask requires a real current member, not a scheduled or autonomous principal")
-    if not 1 <= expiry_hours <= 168:
+    if type(expiry_hours) is not int:
         raise ValueError("Invalid question expiry")
     async with transaction(session_factory) as db:
         turn = await db.get(AgentTurn, access.turn_id)

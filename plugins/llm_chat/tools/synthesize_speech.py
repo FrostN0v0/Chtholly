@@ -37,7 +37,7 @@ def register_synthesize_speech(
 ) -> Subscriber[JSONType] | None:
     """Register synthesized speech when TTS is enabled."""
 
-    if not runtime.config.tts_enabled:
+    if not runtime.config.media.speech.enabled:
         return None
 
     async def synthesize_speech(
@@ -78,7 +78,7 @@ def register_synthesize_speech(
             dict | str: Prepared media reference or safe synthesis failure.
         """
 
-        speech = truncate_for_tts(text, runtime.config.tts_max_chars)
+        speech = truncate_for_tts(text, runtime.config.media.speech.max_chars)
         if not speech:
             return "Speech text is empty"
         ensure_media_capacity(1, byte_count=0)

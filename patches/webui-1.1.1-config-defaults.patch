@@ -1,0 +1,705 @@
+diff --git a/src/entari_webui_config_ops.py b/src/entari_webui_config_ops.py
+--- a/src/entari_webui_config_ops.py
++++ b/src/entari_webui_config_ops.py
+@@ -4,6 +4,7 @@
+ from dataclasses import dataclass, field
+ from typing import Any, Literal
+ from typing_extensions import TypeIs
++from urllib.parse import unquote
+ 
+ from ruamel.yaml import CommentedMap, CommentedSeq
+ 
+@@ -205,25 +206,106 @@
+             raise ValueError(f"unknown op: {op.kind}")
+ 
+ 
+-def _strip_mapping(raw: Mapping, desired: Mapping, effective: Mapping) -> dict[str, Any]:
++def _schema_node(schema: Mapping, root: Mapping, seen: frozenset[str] = frozenset()) -> dict[str, Any]:
++    node = dict(schema)
++    ref = node.get("$ref")
++    if isinstance(ref, str) and ref.startswith("#/") and ref not in seen:
++        target: Any = root
++        for token in ref[2:].split("/"):
++            token = unquote(token).replace("~1", "/").replace("~0", "~")
++            target = target.get(token) if _is_mapping(target) else None
++        if _is_mapping(target):
++            node = {**_schema_node(target, root, seen | {ref}), **{k: v for k, v in node.items() if k != "$ref"}}
++    return node
++
++
++def _matches_schema(value: Any, node: Mapping) -> bool:
++    if "const" in node and not _equal(value, node["const"]):
++        return False
++    if "enum" in node and value not in node["enum"]:
++        return False
++    kind = node.get("type")
++    matches = {"null": value is None, "boolean": isinstance(value, bool),
++               "integer": isinstance(value, int) and not isinstance(value, bool),
++               "number": isinstance(value, (int, float)) and not isinstance(value, bool),
++               "string": isinstance(value, str), "object": _is_mapping(value), "array": _is_sequence(value)}
++    if isinstance(kind, str) and not matches.get(kind, False):
++        return False
++    if _is_mapping(value):
++        for key, child in node.get("properties", {}).items():
++            if key in value and _is_mapping(child) and ("const" in child or "enum" in child):
++                if not _matches_schema(value[key], child):
++                    return False
++    return True
++
++
++_OMIT = object()
++
++
++def safe_form_defaults(effective: Any, schema: Mapping) -> Any:
++    """Project model-validated values through the existing public schema, never secrets/unknown extras."""
++    def project(value: Any, source: Mapping) -> Any:
++        node = _schema_node(source, schema)
++        if node.get("writeOnly") or node.get("format") == "password":
++            return _OMIT
++        union = node.get("anyOf", node.get("oneOf"))
++        if isinstance(union, list):
++            options = [_schema_node(option, schema) for option in union if _is_mapping(option)]
++            options = [option for option in options if _matches_schema(value, option)]
++            if len(options) != 1:
++                return _OMIT
++            return project(value, {**options[0], **{k: v for k, v in node.items() if k not in ("anyOf", "oneOf")}})
++        if _is_mapping(value):
++            properties = node.get("properties", {})
++            additional = node.get("additionalProperties")
++            result = {}
++            for key, child in value.items():
++                child_schema = properties.get(key, additional)
++                if not _is_mapping(child_schema):
++                    continue
++                projected = project(child, child_schema)
++                if projected is not _OMIT:
++                    result[key] = projected
++            return result
++        if _is_sequence(value):
++            items = node.get("items")
++            if not _is_mapping(items):
++                return _OMIT
++            result = [project(child, items) for child in value]
++            return _OMIT if any(child is _OMIT for child in result) else result
++        return value if node.get("type") or "const" in node or "enum" in node else _OMIT
++
++    result = project(effective, schema)
++    return {} if result is _OMIT else result
++
++
++def _strip_mapping(raw: Mapping, desired: Mapping, effective: Mapping, schema: Mapping, root: Mapping) -> dict[str, Any]:
+     out: dict[str, Any] = {}
++    node = _schema_node(schema, root)
++    properties = node.get("properties", {})
++    required = node.get("required", [])
+     for key, value in desired.items():
+         if isinstance(key, str) and key.startswith("$"):
+             out[key] = value
+             continue
+-        # The form never materializes defaults. A submitted null is an explicit choice,
+-        # not a missing value, even when the effective default is also None.
+-        if value is None:
+-            out[key] = None
++        # Explicit null/falsy/empty choices are not absence, even when they equal a default.
++        if value is None or value is False or (type(value) in (int, float) and value == 0) or value == [] or value == {}:
++            out[key] = value
+             continue
+         if key not in raw:
+             nested_effective = effective.get(key)
++            child_schema = properties.get(key, node.get("additionalProperties", {}))
++            child_schema = child_schema if _is_mapping(child_schema) else {}
++            # A dictionary entry replaces its factory value; it does not inherit it.
++            # Keep required attributes and factory overrides when materializing that entry.
++            if key not in properties and _is_mapping(node.get("additionalProperties")):
++                nested_effective = {}
+             if _is_mapping(value) and _is_mapping(nested_effective):
+-                stripped = _strip_mapping({}, value, nested_effective)
+-                if stripped:
++                stripped = _strip_mapping({}, value, nested_effective, child_schema, root)
++                if stripped or key in required:
+                     out[key] = stripped
+                 continue
+-            if key in effective and _equal(value, effective[key]):
++            if key not in required and key in effective and _equal(value, effective[key]):
+                 continue
+             out[key] = value
+             continue
+@@ -233,15 +315,17 @@
+                 raw[key],
+                 value,
+                 nested_effective if _is_mapping(nested_effective) else {},
++                properties.get(key, node.get("additionalProperties", {})) if _is_mapping(properties.get(key, node.get("additionalProperties", {}))) else {},
++                root,
+             )
+         else:
+             out[key] = value
+     return out
+ 
+ 
+-def strip_new_defaults(raw: Any, desired: Any, effective: Any) -> Any:
++def strip_new_defaults(raw: Any, desired: Any, effective: Any, schema: Mapping | None = None) -> Any:
+     if _is_mapping(desired):
+-        return _strip_mapping(raw if _is_mapping(raw) else {}, desired, effective if _is_mapping(effective) else {})
++        return _strip_mapping(raw if _is_mapping(raw) else {}, desired, effective if _is_mapping(effective) else {}, schema or {}, schema or {})
+     return desired
+ 
+ 
+diff --git a/src/entari_plugin_webui/services/config_service.py b/src/entari_plugin_webui/services/config_service.py
+--- a/src/entari_plugin_webui/services/config_service.py
++++ b/src/entari_plugin_webui/services/config_service.py
+@@ -192,6 +192,16 @@
+             return {}
+         return config_model_dump(config_model_validate(plug.metadata.config, raw))
+     return {}
++
++
++def get_form_defaults(section: str) -> Any:
++    """Read-only display values from the authoritative model; raw code remains unchanged."""
++    schema = get_schema_for_section(section)["schema"]
++    return config_ops.safe_form_defaults(_effective(section), schema)
++
++
++def strip_section_defaults(section: str, raw: Any, desired: Any) -> Any:
++    return config_ops.strip_new_defaults(raw, desired, _effective(section), get_schema_for_section(section)["schema"])
+ 
+ 
+ def list_sections() -> dict[str, Any]:
+@@ -346,7 +356,7 @@
+         desired = payload(_unwrap(raw)) if mutate else payload
+         if desired is None:
+             desired = {}
+-        desired = config_ops.strip_new_defaults(raw, desired, _effective(section))
++        desired = strip_section_defaults(section, raw, desired)
+         result = config_ops.diff(raw, desired)
+         if not result.ops and not create:
+             return ApplyReport(ok=True, applied=False)
+diff --git a/src/entari_plugin_webui/api/config.py b/src/entari_plugin_webui/api/config.py
+--- a/src/entari_plugin_webui/api/config.py
++++ b/src/entari_plugin_webui/api/config.py
+@@ -5,6 +5,7 @@
+ 
+ from ..services.config_service import (
+     get_etag,
++    get_form_defaults,
+     get_schema_for_section,
+     get_section,
+     list_sections,
+@@ -32,7 +33,7 @@
+ 
+ @router.get("/{section}")
+ async def get_(section: str):
+-    return {"success": True, "section": section, "data": get_section(section), "etag": get_etag()}
++    return {"success": True, "section": section, "data": get_section(section), "defaults": get_form_defaults(section), "etag": get_etag()}
+ 
+ 
+ @router.put("/{section}")
+diff --git a/frontend/src/stores/settings.ts b/frontend/src/stores/settings.ts
+--- a/frontend/src/stores/settings.ts
++++ b/frontend/src/stores/settings.ts
+@@ -90,6 +90,8 @@
+   const configSchema = ref<Record<string, unknown> | null>(null);
+   const metaData = ref<Record<string, unknown>>({});
+   const configData = ref<ConfigData>({});
++  const metaDefaults = ref<Record<string, unknown>>({});
++  const configDefaults = ref<ConfigData>({});
+   const loading = ref(false);
+   const isDirty = ref(false);
+   const savePending = ref(false);
+@@ -144,6 +146,8 @@
+     configSchema.value = null;
+     metaData.value = {};
+     configData.value = {};
++    metaDefaults.value = {};
++    configDefaults.value = {};
+     isDirty.value = false;
+     try {
+       // Schema annotations and model options may change after any config save or reload.
+@@ -156,11 +160,14 @@
+       const split = section.startsWith("plugins:");
+       const { metaSchema: ms, configSchema: cs } = splitSchema(schemaR.data.schema, split);
+       const { metaData: md, configData: cd } = splitData(dataR.data.data, split);
++      const { metaData: defaultsMeta, configData: defaultsConfig } = splitData(dataR.data.defaults, split);
+       rawSchema.value = schemaR.data.schema;
+       metaSchema.value = ms;
+       configSchema.value = cs;
+       metaData.value = md;
+       configData.value = cd;
++      metaDefaults.value = defaultsMeta;
++      configDefaults.value = defaultsConfig;
+       etag.value = dataR.data.etag ?? "";
+     } catch {
+       if (revision === loadRevision) error.value = "加载配置失败，请重新打开此配置项。";
+@@ -243,6 +250,8 @@
+     configSchema,
+     metaData,
+     configData,
++    metaDefaults,
++    configDefaults,
+     loading,
+     isDirty,
+     savePending,
+diff --git a/frontend/src/views/Settings.vue b/frontend/src/views/Settings.vue
+--- a/frontend/src/views/Settings.vue
++++ b/frontend/src/views/Settings.vue
+@@ -69,6 +69,7 @@
+           v-if="store.metaSchema"
+           v-model="store.metaData"
+           :schema="store.metaSchema"
++          :default-value="store.metaDefaults"
+           @update:model-value="store.markDirty"
+         />
+ 
+@@ -91,6 +92,7 @@
+               :key="store.currentSection"
+               v-model="store.configData"
+               :schema="store.configSchema"
++              :default-value="store.configDefaults"
+               lang="json"
+               @update:model-value="store.markDirty"
+               @validity-change="onEditorValidityChange"
+diff --git a/frontend/src/components/config/DualConfigEditor.vue b/frontend/src/components/config/DualConfigEditor.vue
+--- a/frontend/src/components/config/DualConfigEditor.vue
++++ b/frontend/src/components/config/DualConfigEditor.vue
+@@ -18,6 +18,7 @@
+       v-show="view==='form'"
+       v-model="formData"
+       :schema="schema"
++      :default-value="defaultValue"
+     />
+     <div
+       v-show="view==='code'"
+@@ -33,7 +34,7 @@
+ import { useI18n } from "vue-i18n";
+ 
+ type ConfigData = Record<string, unknown> | unknown[];
+-const props = defineProps<{ schema: Record<string, unknown>; modelValue: ConfigData; lang?: "json" }>();
++const props = defineProps<{ schema: Record<string, unknown>; modelValue: ConfigData; defaultValue?: ConfigData; lang?: "json" }>();
+ const emit = defineEmits<{
+   "update:modelValue": [v: ConfigData];
+   validityChange: [valid: boolean];
+diff --git a/frontend/src/components/schema-form/SchemaField.vue b/frontend/src/components/schema-form/SchemaField.vue
+--- a/frontend/src/components/schema-form/SchemaField.vue
++++ b/frontend/src/components/schema-form/SchemaField.vue
+@@ -7,6 +7,7 @@
+         :field-key="fieldKey"
+         :required="required"
+         :model-value="modelValue"
++        :default-value="defaultValue"
+         @update:model-value="emit('update:modelValue', $event)"
+       />
+     </el-collapse-item>
+@@ -22,6 +23,9 @@
+             aria-hidden="true"
+           >*</span>
+         </label>
++        <span v-if="modelValue === undefined" class="default-hint">
++          {{ inheritedValue === undefined ? '未设置' : '未设置（使用默认值）' }}
++        </span>
+         <div class="field-actions">
+           <el-select v-if="nullable" v-model="valueState" :aria-label="`${displayTitle}：值状态`" style="width:150px">
+             <el-option label="未设置（使用默认）" value="unset" />
+@@ -63,7 +67,7 @@
+     </div>
+ 
+     <div class="field-control" role="group" :aria-labelledby="labelId">
+-      <el-input v-if="nullable && modelValue === null" v-bind="controlA11y" model-value="null" disabled />
++      <el-input v-if="nullable && model === null" v-bind="controlA11y" model-value="null" disabled />
+       <!-- const -->
+       <el-input
+         v-else-if="resolved.const !== undefined"
+@@ -75,7 +79,7 @@
+       <el-input
+         v-else-if="resolved.readOnly"
+         v-bind="controlA11y"
+-        :model-value="String(modelValue ?? '')"
++        :model-value="String(model ?? '')"
+         :type="isSecret ? 'password' : 'text'"
+         disabled
+       />
+@@ -114,16 +118,13 @@
+         class="switch-row"
+       >
+         <el-switch v-model="model" v-bind="controlA11y" />
+-        <span
+-          v-if="modelValue === undefined && resolved.default !== undefined"
+-          class="default-hint"
+-        >默认: {{ resolved.default }}</span>
++        <span v-if="model === undefined" class="default-hint">未设置</span>
+       </div>
+       <!-- integer -->
+       <el-input-number
+         v-else-if="resolved.type === 'integer'"
+         v-bind="controlA11y"
+-        v-model="model"
++        v-model="numericModel"
+         :step="1"
+         :placeholder="placeholder"
+         style="width:100%"
+@@ -132,7 +133,7 @@
+       <el-input-number
+         v-else-if="resolved.type === 'number'"
+         v-bind="controlA11y"
+-        v-model="model"
++        v-model="numericModel"
+         :step="0.1"
+         :placeholder="placeholder"
+         style="width:100%"
+@@ -149,7 +150,9 @@
+       <!-- object -->
+       <ObjectField
+         v-else-if="resolved.type === 'object'"
+-        v-model="model"
++        :model-value="modelValue"
++        :default-value="inheritedValue"
++        @update:model-value="model = $event"
+         :object-schema="resolved"
+         :root-schema="rootSchema"
+         :field-key="fieldKey"
+@@ -157,7 +160,9 @@
+       <!-- oneOf -->
+       <OneOfField
+         v-else-if="resolved.oneOf"
+-        v-model="model"
++        :model-value="modelValue"
++        :default-value="inheritedValue"
++        @update:model-value="model = $event"
+         :one-of="castSchemas(resolved.oneOf)"
+         :root-schema="rootSchema"
+         :parent-schema="resolved"
+@@ -166,7 +171,9 @@
+       <!-- anyOf -->
+       <OneOfField
+         v-else-if="resolved.anyOf"
+-        v-model="model"
++        :model-value="modelValue"
++        :default-value="inheritedValue"
++        @update:model-value="model = $event"
+         :one-of="castSchemas(resolved.anyOf)"
+         :root-schema="rootSchema"
+         :parent-schema="resolved"
+@@ -256,6 +263,7 @@
+   fieldKey: string;
+   required?: boolean;
+   modelValue?: unknown;
++  defaultValue?: unknown;
+ }>();
+ const emit = defineEmits<{ "update:modelValue": [v: unknown] }>();
+ const fieldId = useId();
+@@ -267,6 +275,9 @@
+ const resolved = computed(() => shape.value.schema);
+ const nullable = computed(() => shape.value.nullable);
+ const isSecret = computed(() => resolved.value.format === "password" || resolved.value.writeOnly === true);
++const inheritedValue = computed(() => isSecret.value ? undefined
++  : props.defaultValue !== undefined ? props.defaultValue
++  : resolved.value.type === "object" || resolved.value.type === "array" ? undefined : resolved.value.default);
+ const expandedSchema = computed(() => ({ ...props.fieldSchema, "x-ui-collapsed": false }));
+ const displayTitle = computed(() => resolved.value.title || props.fieldKey);
+ const controlA11y = computed(() => ({
+@@ -290,9 +301,13 @@
+ });
+ 
+ const model = computed({
+-  // 缺失值保持 undefined：默认值只用于 placeholder / 提示，不进入表单值
+-  get: () => props.modelValue,
++  // Display defaults without ever emitting them on mount or changing the raw tree.
++  get: () => props.modelValue === undefined ? inheritedValue.value : props.modelValue,
+   set: (v) => emit("update:modelValue", v),
++});
++const numericModel = computed<number | null | undefined>({
++  get: () => typeof model.value === "number" ? model.value : null,
++  set: value => emit("update:modelValue", value ?? undefined),
+ });
+ 
+ type Option = { value: unknown; label: string };
+@@ -316,7 +331,7 @@
+ });
+ const enumSelection = computed({
+   get: () => {
+-    const index = enumOptions.value?.findIndex(option => Object.is(option.value, props.modelValue)) ?? -1;
++    const index = enumOptions.value?.findIndex(option => Object.is(option.value, model.value)) ?? -1;
+     return index < 0 ? undefined : String(index);
+   },
+   set: (index: string) => emit("update:modelValue", enumOptions.value?.[Number(index)]?.value),
+@@ -337,7 +352,8 @@
+     else if (state === "null") emit("update:modelValue", null);
+     else if (props.modelValue == null) {
+       const type = resolved.value.type;
+-      emit("update:modelValue", type === "object" ? {} : type === "array" ? [] : type === "boolean" ? false : type === "number" || type === "integer" ? 0 : "");
++      emit("update:modelValue", inheritedValue.value != null ? JSON.parse(JSON.stringify(inheritedValue.value))
++        : type === "object" ? {} : type === "array" ? [] : type === "boolean" ? false : type === "number" || type === "integer" ? 0 : "");
+     }
+   },
+ });
+diff --git a/frontend/src/components/schema-form/SchemaForm.vue b/frontend/src/components/schema-form/SchemaForm.vue
+--- a/frontend/src/components/schema-form/SchemaForm.vue
++++ b/frontend/src/components/schema-form/SchemaForm.vue
+@@ -13,6 +13,7 @@
+         v-for="(prop, key) in (schema.properties as Record<string, unknown>)"
+         :key="key"
+         :model-value="objectModel[key]"
++        :default-value="objectDefaults[key]"
+         :field-schema="prop as Record<string, unknown>"
+         :root-schema="rootSchema"
+         :field-key="String(key)"
+@@ -23,6 +24,7 @@
+     <ObjectField
+       v-else-if="schema?.type === 'object'"
+       :model-value="objectModel"
++      :default-value="objectDefaults"
+       :object-schema="schema!"
+       :root-schema="rootSchema"
+       field-key="root"
+@@ -32,6 +34,7 @@
+       v-else-if="schema?.additionalProperties"
+       :model-value="objectModel"
+       :value-schema="typeof schema.additionalProperties === 'object' ? (schema.additionalProperties as Record<string, unknown>) : {}"
++      :default-value="objectDefaults"
+       :root-schema="rootSchema"
+       @update:model-value="setRoot($event)"
+     />
+@@ -49,13 +52,14 @@
+ import AdditionalPropertiesEditor from "./AdditionalPropertiesEditor.vue";
+ import ArrayField from "./ArrayField.vue";
+ 
+-const props = defineProps<{ schema?: Record<string, unknown>; modelValue?: T }>();
++const props = defineProps<{ schema?: Record<string, unknown>; modelValue?: T; defaultValue?: Record<string, unknown> | unknown[] }>();
+ const emit = defineEmits<{ "update:modelValue": [v: T] }>();
+ 
+ const rootSchema = computed(() => props.schema ?? {});
+ const model = ref<Record<string, unknown> | unknown[]>(Array.isArray(props.modelValue) ? [...props.modelValue] : { ...(props.modelValue ?? {}) });
+ const objectModel = computed(() => Array.isArray(model.value) ? {} : model.value);
+ const arrayModel = computed(() => Array.isArray(model.value) ? model.value : []);
++const objectDefaults = computed(() => Array.isArray(props.defaultValue) ? {} : props.defaultValue ?? {});
+ 
+ function setRoot(value: unknown) {
+   if (Array.isArray(value) || value && typeof value === "object") {
+diff --git a/frontend/src/components/schema-form/ObjectField.vue b/frontend/src/components/schema-form/ObjectField.vue
+--- a/frontend/src/components/schema-form/ObjectField.vue
++++ b/frontend/src/components/schema-form/ObjectField.vue
+@@ -13,6 +13,7 @@
+             v-for="(p, k) in objectSchema.properties"
+             :key="k"
+             :model-value="model[k]"
++            :default-value="defaults[k]"
+             :field-schema="p"
+             :root-schema="rootSchema"
+             :field-key="String(k)"
+@@ -21,7 +22,9 @@
+           />
+           <AdditionalPropertiesEditor
+             v-if="objectSchema.additionalProperties"
+-            v-model="model"
++            :model-value="rawModel"
++            @update:model-value="model = $event"
++            :default-value="defaults"
+             :excluded-keys="Object.keys(objectSchema.properties!)"
+             :value-schema="typeof objectSchema.additionalProperties === 'object' ? (objectSchema.additionalProperties as Record<string, unknown>) : {}"
+             :root-schema="rootSchema"
+@@ -33,6 +36,7 @@
+           v-for="(p, k) in objectSchema.properties"
+           :key="k"
+           :model-value="model[k]"
++          :default-value="defaults[k]"
+           :field-schema="p"
+           :root-schema="rootSchema"
+           :field-key="String(k)"
+@@ -41,7 +45,9 @@
+         />
+         <AdditionalPropertiesEditor
+           v-if="objectSchema.additionalProperties"
+-          v-model="model"
++          :model-value="rawModel"
++          @update:model-value="model = $event"
++          :default-value="defaults"
+           :excluded-keys="Object.keys(objectSchema.properties!)"
+           :value-schema="typeof objectSchema.additionalProperties === 'object' ? (objectSchema.additionalProperties as Record<string, unknown>) : {}"
+           :root-schema="rootSchema"
+@@ -50,8 +56,10 @@
+     </template>
+     <AdditionalPropertiesEditor
+       v-else-if="objectSchema.additionalProperties"
+-      v-model="model"
++      :model-value="rawModel"
++      @update:model-value="model = $event"
+       :value-schema="typeof objectSchema.additionalProperties === 'object' ? (objectSchema.additionalProperties as Record<string, unknown>) : {}"
++      :default-value="defaults"
+       :root-schema="rootSchema"
+     />
+     <el-input
+@@ -69,13 +77,16 @@
+ import SchemaField from "./SchemaField.vue";
+ import AdditionalPropertiesEditor from "./AdditionalPropertiesEditor.vue";
+ 
+-const props = defineProps<{ objectSchema: Record<string, unknown>; rootSchema?: Record<string, unknown>; fieldKey: string; modelValue?: unknown }>();
++const props = defineProps<{ objectSchema: Record<string, unknown>; rootSchema?: Record<string, unknown>; fieldKey: string; modelValue?: unknown; defaultValue?: unknown }>();
+ const emit = defineEmits<{ "update:modelValue": [v: unknown] }>();
++const defaults = computed(() => (props.defaultValue && typeof props.defaultValue === "object" && !Array.isArray(props.defaultValue)
++  ? props.defaultValue : {}) as Record<string, unknown>);
+ 
+ const model = computed({
+   get: () => (props.modelValue ?? {}) as Record<string, unknown>,
+   set: (v) => emit("update:modelValue", v),
+ });
++const rawModel = computed(() => props.modelValue === undefined ? undefined : model.value);
+ 
+ function setKey(key: string, value: unknown) {
+   const wasPresent = props.modelValue !== undefined;
+diff --git a/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue b/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
+--- a/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
++++ b/frontend/src/components/schema-form/AdditionalPropertiesEditor.vue
+@@ -36,7 +36,8 @@
+       </template>
+       <SchemaField
+         v-if="hasValueSchema"
+-        :model-value="model[String(k)]"
++        :model-value="modelValue?.[String(k)]"
++        :default-value="defaultValue?.[String(k)]"
+         :field-schema="valueSchema!"
+         :root-schema="rootSchema"
+         :field-key="String(k)"
+@@ -65,19 +66,20 @@
+ <script setup lang="ts">
+ import { computed, ref, watch } from "vue";
+ import SchemaField from "./SchemaField.vue";
+-import { resolveRef } from "./resolve-ref";
++import { materializeEntry, resolveRef } from "./resolve-ref";
+ 
+ const props = defineProps<{
+   valueSchema?: Record<string, unknown>;
+   rootSchema?: Record<string, unknown>;
+   excludedKeys?: string[];
+   modelValue?: Record<string, unknown>;
++  defaultValue?: Record<string, unknown>;
+ }>();
+ const emit = defineEmits<{ "update:modelValue": [v: Record<string, unknown>] }>();
+ 
+ const excluded = computed(() => props.excludedKeys ?? []);
+ const model = computed<Record<string, unknown>>({
+-  get: () => props.modelValue ?? {},
++  get: () => props.modelValue ?? props.defaultValue ?? {},
+   set: (v) => emit("update:modelValue", v),
+ });
+ const extra = computed(() =>
+@@ -103,9 +105,11 @@
+   }
+ }
+ function setValue(k: string, v: unknown) {
++  if (v === undefined && props.modelValue === undefined) return;
+   const next = { ...model.value };
+   if (v === undefined) delete next[k];
+-  else next[k] = v;
++  else next[k] = Object.hasOwn(props.modelValue ?? {}, k) ? v
++    : materializeEntry(v, props.defaultValue?.[k], props.valueSchema ?? {}, props.rootSchema ?? {});
+   emit("update:modelValue", next);
+ }
+ function add() {
+diff --git a/frontend/src/components/schema-form/OneOfField.vue b/frontend/src/components/schema-form/OneOfField.vue
+--- a/frontend/src/components/schema-form/OneOfField.vue
++++ b/frontend/src/components/schema-form/OneOfField.vue
+@@ -17,6 +17,7 @@
+     <SchemaField
+       v-else-if="selectedSchema"
+       v-model="model"
++      :default-value="defaultValue"
+       :field-schema="selectedSchema"
+       :root-schema="rootSchema"
+       :field-key="fieldKey"
+@@ -35,6 +36,7 @@
+   parentSchema?: Schema;
+   fieldKey: string;
+   modelValue?: unknown;
++  defaultValue?: unknown;
+ }>();
+ const emit = defineEmits<{ "update:modelValue": [value: unknown] }>();
+ const fieldTitle = computed(() => props.parentSchema?.title || props.fieldKey);
+@@ -78,8 +80,8 @@
+   emit("update:modelValue", empty);
+ }
+ 
+-watch([() => props.modelValue, resolvedOptions], () => {
+-  const value = props.modelValue;
++watch([() => props.modelValue, () => props.defaultValue, resolvedOptions], () => {
++  const value = props.modelValue === undefined ? props.defaultValue : props.modelValue;
+   if (value === undefined) return;
+   const matches = (option: Schema): boolean => {
+     if (Object.hasOwn(option, "const")) return Object.is(option.const, value);
+diff --git a/frontend/src/components/settings/MetaSettings.vue b/frontend/src/components/settings/MetaSettings.vue
+--- a/frontend/src/components/settings/MetaSettings.vue
++++ b/frontend/src/components/settings/MetaSettings.vue
+@@ -21,6 +21,7 @@
+         v-if="patchedSchema"
+         v-model="model"
+         :schema="patchedSchema"
++        :default-value="defaultValue"
+       />
+     </div>
+   </el-card>
+@@ -32,7 +33,7 @@
+ import { ArrowUpBold } from "@element-plus/icons-vue";
+ import SchemaForm from "@/components/schema-form/SchemaForm.vue";
+ 
+-const props = defineProps<{ schema: Record<string, unknown> | null; modelValue: Record<string, unknown> }>();
++const props = defineProps<{ schema: Record<string, unknown> | null; modelValue: Record<string, unknown>; defaultValue?: Record<string, unknown> }>();
+ const open = ref(false);
+ const emit = defineEmits<{ "update:modelValue": [value: Record<string, unknown>] }>();
+ const { t } = useI18n();
+diff --git a/frontend/src/components/schema-form/resolve-ref.ts b/frontend/src/components/schema-form/resolve-ref.ts
+--- a/frontend/src/components/schema-form/resolve-ref.ts
++++ b/frontend/src/components/schema-form/resolve-ref.ts
+@@ -45,3 +45,25 @@
+   }
+   return { schema: resolved, nullable: Array.isArray(resolved.enum) && resolved.enum.includes(null) };
+ }
++
++/** A dictionary entry replaces its factory entry, unlike a nested model.
++ * Carry required fields and factory overrides, but not ordinary optional defaults.
++ */
++export function materializeEntry(value: unknown, inherited: unknown, schema: Schema, root: Schema): unknown {
++  const isObject = (item: unknown): item is Record<string, unknown> =>
++    item !== null && typeof item === "object" && !Array.isArray(item);
++  if (!isObject(value) || !isObject(inherited)) return value;
++  const node = resolveRef(schema, root);
++  const properties = (node.properties ?? {}) as Record<string, Schema>;
++  const required = (node.required ?? []) as string[];
++  const result: Record<string, unknown> = {};
++  for (const [key, fallback] of Object.entries(inherited)) {
++    if (Object.hasOwn(value, key)) continue;
++    const field = resolveRef(properties[key] ?? {}, root);
++    if (required.includes(key) || !Object.hasOwn(field, "default")
++      || JSON.stringify(field.default) !== JSON.stringify(fallback)) {
++      result[key] = fallback;
++    }
++  }
++  return { ...result, ...value };
++}
+diff --git a/frontend/tests/resolve-ref.test.ts b/frontend/tests/resolve-ref.test.ts
+--- a/frontend/tests/resolve-ref.test.ts
++++ b/frontend/tests/resolve-ref.test.ts
+@@ -1,7 +1,7 @@
+ import assert from "node:assert/strict";
+ import test from "node:test";
+ 
+-import { resolveRef } from "../src/components/schema-form/resolve-ref.ts";
++import { materializeEntry, resolveRef } from "../src/components/schema-form/resolve-ref.ts";
+ 
+ const root = {
+   $defs: {
+@@ -56,3 +56,18 @@
+   const schema = { $ref: "#/$defs/Missing" };
+   assert.equal(resolveRef(schema, root), schema);
+ });
++
++test("editing an inherited dictionary entry retains required fields without optional default inflation", () => {
++  const schema = { type: "object", required: ["name", "prompt"], properties: {
++    name: { type: "string" }, prompt: { type: "string" },
++    appearance: { type: "string", default: "" }, reference: { default: null },
++    limit: { type: "integer", default: 5 }, enabled: { type: "boolean", default: true },
++    allowed: { type: "array", default: ["default"] },
++  } };
++  const inherited = { name: "Default", prompt: "Personality", appearance: "Factory appearance", reference: null };
++  const edited = { name: "Edited", limit: 0, enabled: false, allowed: [] };
++  const result = materializeEntry(edited, inherited, schema, {});
++  assert.deepEqual(result, { name: "Edited", prompt: "Personality", appearance: "Factory appearance", limit: 0, enabled: false, allowed: [] });
++  assert.deepEqual(inherited, { name: "Default", prompt: "Personality", appearance: "Factory appearance", reference: null });
++  assert.deepEqual(edited, { name: "Edited", limit: 0, enabled: false, allowed: [] });
++});

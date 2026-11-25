@@ -1,4 +1,4 @@
-"""One cooperative foreground owner per native companion scope, with finite alarms."""
+"""Existing scope owner for ambient input and committed contact opportunities."""
 
 from __future__ import annotations
 
@@ -10,19 +10,20 @@ from contextvars import ContextVar
 from dataclasses import field, dataclass
 from collections.abc import Callable, Awaitable
 
+from satori import ChannelType
 from arclet.entari import Session
 from arclet.entari.logger import log
 from arclet.letoderea.context import Contexts
 
-from utils.companion_core.speech import DEFAULT_SPEAKING_THRESHOLD, SpeechGateResult
+from utils.companion_core.speech import SpeechGateResult
 from utils.companion_core.dialogue import DialogueDecision
 
 from . import dialogue_store, dialogue_admission
-from .types import ModeSnapshot
+from .types import ScopePolicySnapshot
 from ..models import ChatScope
 from .internal import settle_owned
 from .speech_gate import CompanionSpeechGate
-from .dialogue_store import DialogueSchedule
+from .dialogue_store import DialogueRunSnapshot
 from ..session_manager import scope_identity
 from .dialogue_admission import SpeechGate, AdmissionState, DialogueAdmission
 
@@ -72,10 +73,10 @@ class DialogueOutcome:
 @dataclass(slots=True)
 class DialogueBatch:
     scope: ChatScope
-    mode: ModeSnapshot
+    policy: ScopePolicySnapshot
     inputs: tuple[DialogueInput, ...]
     opportunity: Any | None
-    trigger: Literal["input", "wait", "opportunity"]
+    trigger: Literal["input", "opportunity"]
     session: Session
     ctx: Any
     _pull: Callable[[int | None], Awaitable[tuple[DialogueInput, ...]]] = field(repr=False)
@@ -123,8 +124,8 @@ class _Opportunity:
 @dataclass(slots=True)
 class _Owner:
     scope: ChatScope
-    mode: ModeSnapshot
-    schedule: DialogueSchedule | None
+    policy: ScopePolicySnapshot
+    schedule: DialogueRunSnapshot | None
     pending: deque[DialogueInput] = field(default_factory=deque)
     seen_message_ids: set[str] = field(default_factory=set)
     message_order: deque[str] = field(default_factory=deque)
@@ -134,6 +135,7 @@ class _Owner:
     ctx: Any = None
     task: asyncio.Task[None] | None = None
     predecessor: asyncio.Task[None] | None = None
+    predecessor_host: bool = False
     batch: DialogueBatch | None = None
     admitter: Callable[[DialogueInput], bool] | None = None
     admitted: dict[int, DialogueInput] = field(default_factory=dict)
@@ -206,7 +208,7 @@ class DialogueManager:
             speech_gate = self._owned_gate
         self._admission = DialogueAdmission(
             speech_gate,
-            threshold=getattr(config, "companion_speaking_threshold", DEFAULT_SPEAKING_THRESHOLD),
+            threshold=config.participation.speaking_threshold,
             current=lambda owner: not self._closed and not owner.stopped and self._owners.get(owner.scope.id) is owner,
             wake=self.wake,
             push=self._push_pending,
@@ -299,55 +301,61 @@ class DialogueManager:
         async with self._start_lock:
             if self._started or self._closed:
                 return
-            schedules = await dialogue_store.initialize_store(now=self._clock(), session_factory=self._factory)
+            await dialogue_store.initialize_store(now=self._clock(), session_factory=self._factory)
             if self._closed:
                 return
-            for schedule in schedules:
-                self._owners[schedule.scope.id] = _Owner(schedule.scope, schedule.mode, schedule)
             self._started = True
             self._loop = asyncio.create_task(self._run_loop(), name="companion-dialogue-wakeup")
             self.wake()
 
-    async def _owner(self, scope: ChatScope, mode: ModeSnapshot) -> _Owner | None:
+    async def _owner(self, scope: ChatScope, policy: ScopePolicySnapshot) -> _Owner | None:
         async with self._owner_lock:
             predecessor = None
+            predecessor_host = False
             while not self._closed:
                 resolved = await dialogue_store.resolve_id(scope.id, session_factory=self._factory)
                 if resolved is None or self._closed:
                     return None
-                scope, mode = resolved
+                scope, policy = resolved
                 current = self._owners.get(scope.id)
                 if current is not None and (
-                    current.mode.revision != mode.revision or current.mode.persona_key != mode.persona_key
+                    current.policy.revision != policy.revision or current.policy.persona_key != policy.persona_key
                 ):
                     predecessor = current.task or current.predecessor
+                    predecessor_host = (current.batch.trigger == "opportunity" if current.batch is not None
+                                        else current.predecessor_host)
                     await self.cancel_scope(scope.id)
                     current = None
                 if current is not None and not current.stopped:
                     return current
                 if current is not None:
                     predecessor = current.task or current.predecessor or predecessor
-                schedule = await dialogue_store.read_schedule(mode, session_factory=self._factory)
-                # SQL IO can span a mode/persona change. Never publish its stale
-                # owner over a later revision or attach new input to that owner.
+                    predecessor_host = (current.batch.trigger == "opportunity" if current.batch is not None
+                                        else current.predecessor_host)
+                schedule = None
+                # Recheck policy after IO before publishing an owner.
                 latest = await dialogue_store.resolve_id(scope.id, session_factory=self._factory)
                 if latest is None or self._closed:
                     return None
-                if (latest[1].revision, latest[1].persona_key) != (mode.revision, mode.persona_key):
+                if (latest[1].revision, latest[1].persona_key) != (policy.revision, policy.persona_key):
                     continue
-                current = _Owner(latest[0], latest[1], schedule, predecessor=predecessor)
+                current = _Owner(latest[0], latest[1], schedule, predecessor=predecessor,
+                                 predecessor_host=predecessor_host)
                 self._owners[scope.id] = current
                 return current
             return None
 
     async def admit(self, session: Session, ctx: Any, *, directed: bool) -> bool:
-        if self._closed:
+        if self._closed or session.channel.type != ChannelType.TEXT:
             return False
+        scope_key = (str(session.account.platform), str(session.account.self_id), str(session.channel.id))
+        self.fence_host_input(scope_key)
+        await self.settle_host_input(scope_key)
         self._input_sequence += 1
         incoming = DialogueInput(session, ctx, bool(directed), self._clock(), self._input_sequence)
         await self.start()
         resolved = await dialogue_store.resolve_scope(scope_identity(session), session_factory=self._factory)
-        if resolved is None or self._closed:
+        if resolved is None or self._closed or directed or resolved[1].participation != "ambient":
             return False
         owner = await self._owner(*resolved)
         if owner is None:
@@ -376,7 +384,7 @@ class DialogueManager:
             # dropping or copying an overflowing input into an unbounded side queue.
             owner.space.clear()
             await owner.space.wait()
-            if not await dialogue_store.valid(owner.mode, session_factory=self._factory):
+            if not await dialogue_store.valid(owner.policy, session_factory=self._factory):
                 await self.cancel_scope(owner.scope.id)
                 return True
         return True
@@ -434,7 +442,7 @@ class DialogueManager:
             return False
         await self.start()
         resolved = await dialogue_store.resolve_id(scope_id, session_factory=self._factory)
-        if resolved is None or self._closed:
+        if resolved is None or self._closed or not resolved[1].proactive_contact:
             return False
         owner = await self._owner(*resolved)
         if owner is None:
@@ -450,6 +458,33 @@ class DialogueManager:
         owner.opportunity = _Opportunity(opportunity, key, session, ctx)
         self.wake()
         return True
+
+    def fence_host_input(self, scope_key: tuple[str, str, str]) -> None:
+        """Fence only the no-human-input opportunity before any settlement await."""
+        for owner in tuple(self._owners.values()):
+            if (owner.scope.platform, owner.scope.account_id, owner.scope.channel_id) != scope_key:
+                continue
+            owner.opportunity = None
+            batch = owner.batch
+            if batch is not None and batch.trigger == "opportunity":
+                batch._closed = True
+                owner.admitter = None
+                if owner.task is not None and owner.executing:
+                    owner.task.cancel()
+        self.wake()
+
+    async def settle_host_input(self, scope_key: tuple[str, str, str]) -> None:
+        tasks = set()
+        for owner in self._owners.values():
+            if (owner.scope.platform, owner.scope.account_id, owner.scope.channel_id) != scope_key:
+                continue
+            if owner.batch is not None and owner.batch.trigger == "opportunity" and owner.task is not None:
+                tasks.add(owner.task)
+            if owner.predecessor_host and owner.predecessor is not None:
+                tasks.add(owner.predecessor)
+        tasks.discard(asyncio.current_task())
+        if tasks:
+            await asyncio.gather(*(asyncio.shield(task) for task in tasks), return_exceptions=True)
 
     async def cancel_scope(self, scope_id: int) -> None:
         current = asyncio.current_task()
@@ -593,7 +628,7 @@ class DialogueManager:
             return None
         if owner.opportunity is not None:
             return now
-        return owner.schedule.wake_at if owner.schedule is not None else None
+        return None
 
     async def _launch(self, owner: _Owner) -> None:
         resolved = await dialogue_store.resolve_id(owner.scope.id, session_factory=self._factory)
@@ -605,17 +640,17 @@ class DialogueManager:
         ):
             return
         if resolved is None or (resolved[1].revision, resolved[1].persona_key) != (
-            owner.mode.revision,
-            owner.mode.persona_key,
+            owner.policy.revision,
+            owner.policy.persona_key,
         ):
             await self.cancel_scope(owner.scope.id)
             return
         # Live feedback advances context_revision without replacing this owner.
-        owner.scope, owner.mode = resolved
+        owner.scope, owner.policy = resolved
         opportunity = owner.opportunity if not owner.pending else None
         candidate = self._candidate(owner)
         expected_input = bool(owner.pending)
-        if expected_input and candidate is None:
+        if (expected_input and candidate is None) or (not expected_input and opportunity is None):
             return
         anchor = (
             owner.pending[candidate].session
@@ -640,7 +675,7 @@ class DialogueManager:
             raise ValueError("Restored dialogue transport belongs to a different native scope")
         run_token = await settle_owned(
             dialogue_store.begin(
-                owner.mode,
+                owner.policy,
                 now=self._clock(),
                 session_factory=self._factory,
             )
@@ -653,10 +688,11 @@ class DialogueManager:
             or self._closed
             or owner.scope.id in self._isolated
             or (expected_input and self._candidate(owner) is None)
+            or (not owner.pending and owner.opportunity is None)
         ):
             await settle_owned(
                 dialogue_store.finish(
-                    owner.mode,
+                    owner.policy,
                     run_token,
                     DialogueDecision("end"),
                     status="cancelled",
@@ -671,7 +707,7 @@ class DialogueManager:
         inputs = self._take(owner, self._max_batch, self._max_chars)
         dialogue_admission.changed(owner, invalidate=True)
         opportunity = None if inputs else owner.opportunity
-        trigger = "input" if inputs else ("opportunity" if opportunity is not None else "wait")
+        trigger = "input" if inputs else "opportunity"
         if inputs:
             root = next((item for item in inputs if item.directed), inputs[0])
             anchor, ctx = root.session, root.ctx
@@ -688,7 +724,7 @@ class DialogueManager:
         async def valid() -> bool:
             if self._closed or owner.stopped or owner.batch is not batch or batch._closed:
                 return False
-            enabled = await dialogue_store.valid(owner.mode, session_factory=self._factory)
+            enabled = await dialogue_store.valid(owner.policy, session_factory=self._factory)
             return enabled and not self._closed and not owner.stopped and owner.batch is batch and not batch._closed
 
         async def pull(limit: int | None) -> tuple[DialogueInput, ...]:
@@ -727,7 +763,7 @@ class DialogueManager:
 
         batch = DialogueBatch(
             owner.scope,
-            owner.mode,
+            owner.policy,
             inputs,
             opportunity.value if opportunity is not None else None,
             trigger,
@@ -773,7 +809,7 @@ class DialogueManager:
                     outcome = DialogueOutcome(status="cancelled", confirmed_deliveries=outcome.confirmed_deliveries)
                 owner.schedule = await settle_owned(
                     dialogue_store.finish(
-                        owner.mode,
+                        owner.policy,
                         run_token,
                         DialogueDecision("end") if outcome.status == "waiting_input" else outcome.decision,
                         status="completed" if outcome.status == "waiting_input" else outcome.status,

@@ -13,12 +13,12 @@ from contextlib import asynccontextmanager
 import pytest
 from arclet.entari import Image
 from arclet.letoderea import Contexts
-from companion_helpers import NOW, Clock, scope, config, response, tool_call, native_tools, install_provider
+from companion_helpers import NOW, Clock, scope, until, config, response, tool_call, set_policy, native_tools, install_provider
 from arclet.entari.const import ITEM_SESSION
 
 from plugins.llm_chat import identity as identity_runtime, agent_events, steer_inputs, agent_turn_setup
 from plugins.llm_chat.identity import ChatIdentity
-from plugins.llm_chat.steering import steering_scope
+from plugins.llm_chat.steering import steering_scope, current_steering
 from plugins.llm_chat.companion import store, dialogue_execution
 from plugins.llm_chat.generation import generate_chat_response
 from utils.companion_core.speech import SpeechScore, SpeechGateResult
@@ -37,7 +37,7 @@ pytest_plugins = ["companion_helpers"]
 _PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
 
 
-async def allow_speech(_scope, _mode, _inputs):
+async def allow_speech(_scope, _policy, _inputs):
     return SpeechGateResult("scored", SpeechScore(4, 1), 75)
 
 
@@ -68,8 +68,8 @@ async def prepared_dialogue(
     # cases replace this empty script at their explicit completion boundary.
     install_provider(monkeypatch, [])
     native_scope = await scope(database, channel=root.channel.id)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
-    settings = settings or config(max_input_tokens=100_000, output_reserve_tokens=0)
+    await set_policy(native_scope.id, persona_key="alpha", now=NOW)
+    settings = settings or config(context={'max_input_tokens': 100_000, 'output_reserve_tokens': 0})
     root_item = root_item or incoming(root, directed=True, sequence=1)
     state = DialogueSteeringState(root_item, (root_item, *initial), defer_input=defer, feedback=feedback)
     for item in initial:
@@ -113,6 +113,9 @@ async def prepared_dialogue(
             tool_schemas=(),
             is_operator=True,
         )
+        assert prepared.scope_policy == await store.get_scope_policy(native_scope.id)
+        assert prepared.scope_policy.participation == "ambient"
+        assert prepared.scope_policy.proactive_contact
         try:
             yield state, registry, prepared, settings
         finally:
@@ -123,8 +126,8 @@ async def prepared_dialogue(
 def bind_budget(state, prepared, settings, root, *, slack=1200):
     captured = deepcopy(settings)
     base = estimate_tokens(None, [{"role": "system", "content": prepared.system}, *prepared.chat_messages])
-    captured.max_input_tokens = base + slack
-    captured.output_reserve_tokens = 0
+    captured.context.max_input_tokens = base + slack
+    captured.context.output_reserve_tokens = 0
     steer_inputs.bind_steer_inputs(state, prepared, captured, root, model_name=None, warn=pytest.fail)
     return base
 
@@ -171,7 +174,7 @@ async def test_preparation_failure_returns_initial_and_live_sources_without_requ
     monkeypatch,
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, persona_key="alpha", now=NOW)
     root = native_transport.session(message="preparation-root")
     initial = native_transport.session(user="platform-bob", message="preparation-initial")
     live = native_transport.session(user="platform-carol", message="preparation-live")
@@ -179,6 +182,7 @@ async def test_preparation_failure_returns_initial_and_live_sources_without_requ
     entered, release = asyncio.Event(), asyncio.Event()
     original_register = CompanionParticipantRegistry.register_input
     registrations, calls = [], []
+    bound_states = []
 
     async def resolve(session):
         return identity(session)
@@ -186,6 +190,7 @@ async def test_preparation_failure_returns_initial_and_live_sources_without_requ
     async def fail_root_profile(registry, session, member, **kwargs):
         registrations.append(session)
         if session is root:
+            bound_states.append(current_steering())
             entered.set()
             await release.wait()
             raise RuntimeError("Preparation failed before native input binding")
@@ -214,7 +219,10 @@ async def test_preparation_failure_returns_initial_and_live_sources_without_requ
         clock.advance(seconds=2)
         manager.wake()
         await asyncio.wait_for(entered.wait(), 10)
-        await manager.admit(live, live_ctx, directed=True)
+        await manager.admit(live, live_ctx, directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
+        await until(lambda: bound_states and bound_states[0].owns(live))
         live_ctx.clear()
         release.set()
         async with asyncio.timeout(10):
@@ -571,8 +579,8 @@ async def test_oversized_root_and_detached_return_never_claim_successful_deferra
         companion_db, monkeypatch, root, defer=lambda source: returned.append(source) is None
     ) as (state, registry, prepared, settings):
         captured = deepcopy(settings)
-        captured.max_input_tokens = 2048
-        captured.output_reserve_tokens = 1024
+        captured.context.max_input_tokens = 2048
+        captured.context.output_reserve_tokens = 1024
         steer_inputs.bind_steer_inputs(state, prepared, captured, root, model_name=None, warn=pytest.fail)
         with pytest.raises(steer_inputs.SteerInputRejected, match="input_budget_exceeded"):
             await state.prepare_first_request(prepared)
@@ -607,7 +615,7 @@ async def test_real_owner_consumes_oversized_root_refusal_without_automatic_requ
     monkeypatch,
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, persona_key="alpha", now=NOW)
     source = native_transport.session(message="oversized-owned-root", content="oversized root fact " * 5000)
     calls = []
 
@@ -624,11 +632,14 @@ async def test_real_owner_consumes_oversized_root_refusal_without_automatic_requ
                 await state.prepare_first_request(prepared)
         return DialogueOutcome(status="failed")
 
+    clock = Clock()
     manager = DialogueManager(
-        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
     )
     try:
-        assert await manager.admit(source, Contexts(), directed=True)
+        assert await manager.admit(source, Contexts(), directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
         async with asyncio.timeout(10):
             while manager.active(native_scope.id):
                 await asyncio.sleep(0.01)
@@ -649,12 +660,13 @@ async def test_real_owner_receives_exact_source_again_after_native_cumulative_ov
     monkeypatch,
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, persona_key="alpha", now=NOW)
     root = native_transport.session(message="owner-root", content="root fact " * 1500)
     supplement = native_transport.session(user="platform-bob", message="owner-supplement", content="next fact " * 1500)
     original_ctx = Contexts({"$event": supplement.event})
     entered, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
     seen = []
+    states = []
 
     async def runner(batch):
         seen.append(batch)
@@ -667,6 +679,7 @@ async def test_real_owner_receives_exact_source_again_after_native_cumulative_ov
             initial=batch.inputs[1:],
             defer=batch.defer_input,
         ) as (state, registry, prepared, settings):
+            states.append(state)
             batch.bind_admitter(state.admit)
             bind_budget(state, prepared, settings, root_item.session, slack=700)
             if len(seen) == 1:
@@ -683,13 +696,19 @@ async def test_real_owner_receives_exact_source_again_after_native_cumulative_ov
                 finished.set()
         return DialogueOutcome(DialogueDecision("end"))
 
+    clock = Clock()
     manager = DialogueManager(
-        config(), runner, clock=Clock(), session_factory=companion_db.factory, speech_gate=allow_speech
+        config(), runner, clock=clock, session_factory=companion_db.factory, speech_gate=allow_speech
     )
     try:
-        await manager.admit(root, Contexts(), directed=True)
+        await manager.admit(root, Contexts(), directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
         await asyncio.wait_for(entered.wait(), 10)
-        await manager.admit(supplement, original_ctx, directed=True)
+        await manager.admit(supplement, original_ctx, directed=False)
+        clock.advance(seconds=2)
+        manager.wake()
+        await until(lambda: states and states[0].owns(supplement))
         original_ctx.clear()
         release.set()
         await asyncio.wait_for(finished.wait(), 10)

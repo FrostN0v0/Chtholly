@@ -1,4 +1,4 @@
-.companion-overview, .companion-inspection {
+.companion-inspection {
   display: grid;
   gap: 12px;
   min-width: 0;
@@ -25,17 +25,15 @@
 .companion-stage p { margin: 0; }
 .companion-transaction { margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
 .companion-navigation button, .companion-contact > button, .companion-disclosure .disclosure-content > button { min-height: 28px; max-width: 100%; padding: 3px 7px; font-size: 12px; text-align: left; }
-.companion-overview .companion-disclosure, .companion-inspection .companion-disclosure { margin: 0; }
+.companion-inspection .companion-disclosure { margin: 0; }
 .companion-disclosure > .disclosure-summary { max-width: 100%; padding: 2px 0; }
 .companion-disclosure > .disclosure-summary .disclosure-title { font-size: 13px; }
 .companion-disclosure > .disclosure-summary .disclosure-note { font-size: 11px; }
 .companion-disclosure > .disclosure-content { min-width: 0; }
 .companion-disclosure .invocation-content { min-width: 0; max-width: 100%; }
 .companion-disclosure .disclosure-content > button { margin: 0 6px 6px 0; }
-.companion-member, .companion-contact { display: grid; gap: 8px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--border); }
-.companion-member:first-child { padding-top: 0; border-top: 0; }
-.companion-member h4 { margin: 0; font-size: 13px; }
-.companion-member > p, .companion-contact > p { margin: 0; }
+.companion-contact { display: grid; gap: 8px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--border); }
+.companion-contact > p { margin: 0; }
 .companion-contact > button { justify-self: start; }
 .companion-facts { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12px; }
 .companion-facts dt { color: var(--muted); }

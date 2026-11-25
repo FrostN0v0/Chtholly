@@ -12,9 +12,10 @@ from collections import OrderedDict
 from dataclasses import field, dataclass
 
 from sqlalchemy import JSON, case, func, select, type_coerce
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import defer, load_only
 from entari_plugin_database import get_session
 from entari_plugin_llm.config import get_model_config
+from entari_plugin_llm.exception import ModelNotFoundError
 
 from . import channel_turns
 from .config import LLMChatConfig
@@ -26,8 +27,8 @@ from .models import (
     RelationshipEvidence,
     ScopePersonaSelection,
     SessionPersonaSnapshot,
+    MigrationState,
 )
-from .companion import store as companion_store
 from .questions import store as question_store
 from .personality import session_persona, persona_scope_lock, resolve_scope_persona, remember_session_persona
 from .agent_events import load_event_payload, select_payload_path
@@ -37,6 +38,7 @@ from .session_manager import (
     pin_event,
     unpin_event,
     create_session,
+    get_active_session,
     get_scope_by_ref,
     rollover_session,
     clean_channel_name,
@@ -47,13 +49,15 @@ from .activity_changes import activity_revisions
 from .agent_event_view import serialize_event_view, project_relationship_views
 from .core.personality import ResolvedPersona, resolve_persona
 from .session_activity import conversation_activity
+from .session_reading import reading_tool_calls, reading_model_calls, reading_turn_events
+from .session_call_detail import reading_call_detail
 from .agent_attachments import (
     is_agent_attachment,
     resolve_agent_attachment,
     event_attachment_metadata,
 )
-from .companion.context import mode_baseline
-from .companion.evidence import has_member_inputs
+from .companion.context import policy_baseline
+from .participant_evidence import has_member_inputs
 from .session_inspection import (
     turn_events,
     session_usage,
@@ -69,11 +73,18 @@ from .session_inspection import (
 )
 from .conversation_journal import store as journal_store
 from .message_images.runtime import MessageImageReader
-from .relationships.identity import resolve_relationship_owner
+from .canonical_identity import resolve_canonical_owners
+from .scope_policy_store import ensure_scope_policy, invalidate_scope_participation
 from .companion_admin_queries import companion_reviews, companion_review_detail
 from .companion_admin_overview import companion_overview
 from .companion_admin_projection import CompanionAdminError, project_companion
 from .session_activity_companion import review_activity_sources_many
+from .session_search import SessionFilters, message_candidates, candidate_summary, display_summary
+from .scope_policy_store import load_scope_policy, update_scope_policy
+from .scope_policy_migration import MIGRATION_KEY as POLICY_MIGRATION_KEY
+from .companion.types import CompanionConflict
+from .core.self_reference import resolve_self_reference_image
+from .companion.scope_kind_models import CompanionScopeKind
 
 
 class AgentAdminError(ValueError):
@@ -121,21 +132,32 @@ class AgentAdminService:
             raise AgentAdminError("Invalid navigation cursor", code="invalid_cursor") from None
 
     async def _baseline(self, scope: ChatScope, persona: ResolvedPersona):
-        model_name = get_model_config(self.config.model, scope.channel_id).name
+        model_name = get_model_config(self.config.chat.model, scope.channel_id).name
         baseline = build_baseline_fingerprint(
             model_name=model_name,
             persona=persona.baseline_text,
             tool_schemas=self.tool_schemas,
         )
-        mode = await companion_store.get_mode(scope.id, session_factory=get_session)
-        return mode_baseline(baseline, mode.mode)
+        async with get_session() as db, db.begin():
+            policy = await ensure_scope_policy(db, scope, persona.key, default_mode=self.config.participation.default_mode)
+        return policy_baseline(baseline, policy.participation, proactive_contact=policy.proactive_contact)
 
-    async def list_scopes(self, limit: int = 40, *, cursor: str = "") -> dict[str, object]:
+    async def list_scopes(self, limit: int = 40, *, cursor: str = "", search: str = "") -> dict[str, object]:
         maximum = max(1, min(100, limit))
-        position = self._nav_position(cursor, "scopes", "")
+        search = search.strip()
+        if len(search) > 200:
+            raise AgentAdminError("频道搜索过长")
+        owner = sha256(search.encode()).hexdigest()[:24] if search else ""
+        position = self._nav_position(cursor, "scopes", owner)
         statement = select(ChatScope, ScopePersonaSelection.persona_key).outerjoin(
             ScopePersonaSelection, ScopePersonaSelection.scope_id == ChatScope.id
         )
+        if search:
+            statement = statement.where(
+                ChatScope.display_name.icontains(search, autoescape=True)
+                | ChatScope.channel_id.icontains(search, autoescape=True)
+                | ChatScope.platform.icontains(search, autoescape=True)
+            )
         if position:
             try:
                 stamp = datetime.fromisoformat(position[0])
@@ -152,7 +174,7 @@ class AgentAdminService:
             ).all()
         items = []
         for scope, key in rows[:maximum]:
-            persona = resolve_persona(self.config, key if key in self.config.personas else None)
+            persona = resolve_persona(self.config.persona, key if key in self.config.persona.personas else None)
             items.append(
                 {
                     "scope_ref": scope.scope_ref,
@@ -170,18 +192,23 @@ class AgentAdminService:
         boundary = rows[maximum - 1][0] if len(rows) > maximum else None
         return {
             "items": items,
-            "next_cursor": self._nav_cursor("scopes", "", [boundary.updated_at.isoformat(), boundary.id])
+            "next_cursor": self._nav_cursor("scopes", owner, [boundary.updated_at.isoformat(), boundary.id])
             if boundary
             else None,
         }
 
     async def list_sessions(
-        self, scope_ref: str, limit: int = 40, *, purpose: str = "", cursor: str = ""
+        self, scope_ref: str, limit: int = 40, *, purpose: str = "", cursor: str = "",
+        text: str = "", member: str = "", start: str = "", end: str = "",
     ) -> dict[str, object]:
         if purpose and purpose not in {"chat", "reminder", "companion", "companion_reflection"}:
             raise AgentAdminError("Unknown context session purpose", code="invalid_purpose")
         scope = await self._scope(scope_ref)
-        owner = f"{scope.scope_ref}:{purpose}"
+        try:
+            filters = SessionFilters(text, member, start, end)
+        except ValueError as exc:
+            raise AgentAdminError(str(exc), code="invalid_filter") from exc
+        owner = f"{scope.scope_ref}:{purpose}:{filters.fingerprint}"
         position = self._nav_position(cursor, "sessions", owner)
         payload = type_coerce(
             case(
@@ -202,6 +229,16 @@ class AgentAdminService:
             .where(ContextSession.scope_id == scope.id)
             .options(defer(ContextSession.handoff_json))
         )
+        if filters.active:
+            candidates = message_candidates(scope.id, ContextSession.id)
+            hits = select(candidates).where(candidates.c.session_id == ContextSession.id, *filters.conditions(candidates))
+            first_hit = hits.with_only_columns(candidate_summary(candidates)).order_by(
+                candidates.c.at, candidates.c.key, candidates.c.event_ref,
+            ).limit(1).correlate(ContextSession).scalar_subquery()
+            statement = statement.add_columns(first_hit).where(hits.correlate(ContextSession).exists())
+        else:
+            # Navigation needs only session metadata. Do not open the message or event archive for a title.
+            statement = statement.add_columns(type_coerce(None, JSON))
         if purpose:
             statement = statement.where(ContextSession.purpose == purpose)
             if purpose == "chat":
@@ -213,20 +250,109 @@ class AgentAdminService:
         maximum = max(1, min(100, limit))
         async with get_session() as db:
             rows = (await db.execute(statement.order_by(ContextSession.sequence.desc()).limit(maximum + 1))).all()
-        items = [
-            {
+        items = []
+        for item, key, name, appearance, image, match_value in rows[:maximum]:
+            match = display_summary(match_value)
+            items.append({
                 **self._serialize_session(item),
                 "persona": {"key": key, "name": name, "appearance": appearance, "has_reference_image": bool(image)}
                 if key is not None
                 else None,
-            }
-            for item, key, name, appearance, image in rows[:maximum]
-        ]
+                "title": match["content"][:120] if match else "",
+                "match": match,
+            })
         boundary = rows[maximum - 1][0] if len(rows) > maximum else None
         return {
             "items": items,
             "next_cursor": self._nav_cursor("sessions", owner, [boundary.sequence, boundary.id]) if boundary else None,
         }
+
+    async def scope_settings(self, scope_ref: str) -> dict[str, object]:
+        scope = await self._scope(scope_ref)
+        async with persona_scope_lock(scope.id):
+            persona = await resolve_scope_persona(self.config, scope.id)
+            async with get_session() as db:
+                policy = await load_scope_policy(db, scope.id)
+                selection = await db.get(ScopePersonaSelection, scope.id)
+                channel_kind = await db.get(CompanionScopeKind, scope.id)
+                if policy is None:
+                    marker = await db.get(MigrationState, POLICY_MIGRATION_KEY)
+                    details = self._json_object(marker.details_json) if marker else {}
+                    high_water = details.get("last_legacy_scope_id")
+                    if (marker is None or marker.status != "completed" or type(high_water) is not int
+                            or high_water < 0 or scope.id <= high_water):
+                        raise AgentAdminError("范围策略尚未完成迁移，不能修改", code="policy_unavailable", status=409)
+            revision = policy.revision if policy else 0
+            participation = policy.participation if policy else self.config.participation.default_mode
+            proactive = policy.proactive_contact if policy else False
+            fingerprint = sha256(json.dumps([
+                scope.scope_ref, revision, participation, proactive, persona.baseline_text,
+                selection.persona_key if selection else None,
+            ], ensure_ascii=False).encode()).hexdigest()[:24]
+            try:
+                model = get_model_config(self.config.chat.model, scope.channel_id).name
+            except (ValueError, ModelNotFoundError):
+                model = None
+            return {
+                "scope_ref": scope.scope_ref, "persona_key": persona.key,
+                "persona_inherited": selection is None, "participation": participation,
+                "proactive_contact": proactive, "revision": revision,
+                "channel_kind": channel_kind.kind if channel_kind is not None else "unknown",
+                "etag": f'"{scope.scope_ref}:{revision}:{fingerprint}"',
+                "personas": [{"key": key, "name": definition.name} for key, definition in self.config.persona.personas.items()],
+                "model": model,
+                "contact_notice": "仅控制无人输入时的主动联系；成员原有联系偏好与私聊许可仍需满足，管理员不能代为同意。明确提醒不受此开关影响。",
+            }
+
+    async def update_scope_settings(self, scope_ref: str, payload: dict[str, object], *, etag: str) -> dict[str, object]:
+        allowed = {"persona_key", "participation", "proactive_contact"}
+        if set(payload) - allowed or not {"participation", "proactive_contact"} <= set(payload):
+            raise AgentAdminError("设置字段无效", code="invalid_settings")
+        if payload["participation"] not in ("directed", "followup", "ambient") or type(payload["proactive_contact"]) is not bool:
+            raise AgentAdminError("参与方式或主动联系值无效", code="invalid_settings")
+        explicit = "persona_key" in payload
+        if explicit and (not isinstance(payload["persona_key"], str) or payload["persona_key"] not in self.config.persona.personas):
+            raise AgentAdminError("角色不存在", code="invalid_persona")
+        scope = await self._scope(scope_ref)
+        async with persona_scope_lock(scope.id):
+            before = await self.scope_settings(scope_ref)
+            if etag != before["etag"]:
+                raise AgentAdminError("频道设置已被其他操作修改，请重新读取后保存", code="settings_conflict", status=409)
+            persona = resolve_persona(self.config.persona, payload["persona_key"] if explicit else before["persona_key"])
+            persona_changed = persona.key != before["persona_key"]
+            if persona_changed and persona.reference_image and resolve_self_reference_image(persona.reference_image) is None:
+                raise AgentAdminError("角色参考图当前不可用，未保存", code="invalid_persona")
+            baseline = None
+            if persona_changed:
+                try:
+                    baseline = build_baseline_fingerprint(
+                        model_name=get_model_config(self.config.chat.model, scope.channel_id).name,
+                        persona=persona.baseline_text, tool_schemas=self.tool_schemas,
+                    )
+                except (ValueError, ModelNotFoundError) as exc:
+                    raise AgentAdminError("模型配置无效，无法切换角色", code="invalid_model") from exc
+            async with get_session() as db, db.begin():
+                await ensure_scope_policy(db, scope, before["persona_key"], default_mode=self.config.participation.default_mode)
+            try:
+                policy = await update_scope_policy(
+                    scope.id, expected_revision=before["revision"], participation=payload["participation"],
+                    proactive_contact=payload["proactive_contact"], persona_key=persona.key,
+                    explicit_persona=explicit, session_factory=get_session,
+                )
+            except CompanionConflict as exc:
+                raise AgentAdminError("频道设置已被其他操作修改，请重新读取后保存", code="settings_conflict", status=409) from exc
+            if persona_changed:
+                baseline = policy_baseline(baseline, policy.participation, proactive_contact=policy.proactive_contact)
+                current = await get_active_session(scope.id)
+                if current is None:
+                    created = await create_session(scope.id, baseline, start_reason="persona_change")
+                else:
+                    created = await rollover_session(scope, current, baseline, reason="persona_change", handoff_json="{}", carry_handoff=False)
+                await remember_session_persona(created.id, persona)
+                await question_store.cancel_questions(scope_id=scope.id, reason="persona_changed", session_factory=get_session)
+        if persona_changed:
+            await channel_turns.cancel_resumed_participant_turns(scope.id)
+        return await self.scope_settings(scope_ref)
 
     async def companion_overview(self, scope_ref: str) -> dict[str, object]:
         try:
@@ -263,6 +389,7 @@ class AgentAdminService:
                     refs = associations[item["review_ref"]]
                     item["activity_session_refs"] = refs
                     item["activity_association"] = "assigned" if refs else "unassigned"
+                    item["revision"] = sha256(json.dumps(item, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:24]
             return page
         except CompanionAdminError as exc:
             raise AgentAdminError(str(exc), code=exc.code, status=exc.status) from exc
@@ -330,10 +457,18 @@ class AgentAdminService:
         ]
 
     async def list_activity(
-        self, session_ref: str, *, limit: int = 50, cursor: str = "", after: str = ""
+        self, session_ref: str, *, limit: int = 50, cursor: str = "", after: str = "", view: str = "activity"
     ) -> dict[str, object]:
-        context_session = await self._session(session_ref)
         try:
+            if view == "conversation":
+                from .session_activity_reading import conversation_reading_activity
+
+                return await conversation_reading_activity(
+                    session_ref, limit=limit, cursor=cursor, after=after, session_factory=get_session
+                )
+            if view != "activity":
+                raise AgentAdminError("Unknown activity view", code="invalid_view")
+            context_session = await self._session(session_ref)
             page = await conversation_activity(
                 context_session, limit=limit, cursor=cursor, after=after, session_factory=get_session
             )
@@ -383,10 +518,27 @@ class AgentAdminService:
     async def turn_inspection(self, turn_ref: str) -> dict[str, object]:
         return (await self.turn_bundle(turn_ref))["inspection"]
 
-    async def turn_bundle(self, turn_ref: str) -> dict[str, object]:
+    async def turn_bundle(
+        self, turn_ref: str, *, view: str = "diagnostic", event_ref: str = ""
+    ) -> dict[str, object]:
+        if view == "call":
+            if not event_ref:
+                raise AgentAdminError("A call event_ref is required", code="missing_event_ref")
+            item = await reading_call_detail(turn_ref, event_ref, session_factory=get_session)
+            if item is None:
+                raise AgentAdminError("Call not found in this turn", code="event_not_found", status=404)
+            return {"view": view, "item": item}
+        if event_ref:
+            raise AgentAdminError("event_ref requires the call view", code="invalid_view")
+        if view not in {"reading", "diagnostic"}:
+            raise AgentAdminError("Unknown turn view", code="invalid_view")
         turn = await self._turn(turn_ref)
-        events = await turn_events(turn.id)
-        inspection = await self._inspect_turn(turn, events)
+        if view == "reading":
+            events, paths = await reading_turn_events(turn.id, session_factory=get_session)
+            inspection = await self._inspect_turn(turn, events, reading_paths=paths)
+        else:
+            events = await turn_events(turn.id)
+            inspection = await self._inspect_turn(turn, events)
         digest = sha256()
         digest.update(json.dumps(self._serialize_turn(turn, full=True), sort_keys=True, default=str).encode())
         digest.update(
@@ -395,27 +547,33 @@ class AgentAdminService:
                 sort_keys=True,
             ).encode()
         )
+        digest.update(view.encode())
+        if view == "reading":
+            digest.update(json.dumps(inspection, sort_keys=True, default=str).encode())
         for event in events:
             digest.update(f"{event.event_ref}:{event.status}:{event.effect}:{event.duration_ms}:".encode())
             digest.update(event.payload_json.encode())
         return {
+            "view": view,
             "inspection": inspection,
             "events": [self._serialize_event(event) for event in events],
             "revision": digest.hexdigest(),
         }
 
-    async def _inspect_turn(self, turn: AgentTurn, events: list[AgentEvent]) -> dict[str, object]:
+    async def _inspect_turn(
+        self, turn: AgentTurn, events: list[AgentEvent], *, reading_paths: dict[str, tuple[str, str]] | None = None
+    ) -> dict[str, object]:
         context_session = await self._session_id(turn.session_id)
         coverage = (
             await journal_store.message_directions_for_turns(
                 context_session, [turn.turn_ref], session_factory=get_session
             )
         ).get(turn.turn_ref, {})
-        relationship = project_relationship_views(events)
-        persona = await self._historical_persona(turn.session_id)
-        companion = project_companion(events)
-        companion["review"] = await self._turn_companion_review(turn, context_session, events, persona)
-        return {
+        model_calls = (
+            project_model_calls(events, turn_status=turn.status)
+            if reading_paths is None else reading_model_calls(events, turn_status=turn.status)
+        )
+        result = {
             "turn": {
                 **self._serialize_turn(turn, full=True),
                 "purpose": context_session.purpose,
@@ -430,21 +588,45 @@ class AgentAdminService:
                     "outgoing": coverage.get("outgoing_event_refs", []),
                 },
             },
-            "persona": persona,
             "usage": summarize_usage(events),
-            "context": project_context(events),
-            "model_calls": project_model_calls(events, turn_status=turn.status),
-            "tool_calls": project_tool_calls(events, turn_status=turn.status),
+            "model_calls": model_calls,
             "outputs": project_outputs(events),
+        }
+        if reading_paths is not None:
+            return {
+                **result,
+                "persona": None,
+                "context": None,
+                "tool_calls": reading_tool_calls(events, reading_paths, turn_status=turn.status),
+                "companion": project_companion(events),
+                "evidence_turns": [],
+            }
+        relationship = project_relationship_views(events)
+        persona = await self._historical_persona(turn.session_id)
+        companion = project_companion(events)
+        companion["review"] = await self._turn_companion_review(turn, context_session, events, persona)
+        return {
+            **result,
+            "persona": persona,
+            "context": project_context(events),
+            "tool_calls": project_tool_calls(events, turn_status=turn.status),
             **relationship,
             "companion": companion,
             "evidence_turns": await self._relationship_evidence_turns(turn, relationship, events=events),
         }
 
-    async def message_detail(self, session_ref: str, message_ref: str) -> dict[str, object]:
-        source = await self._session(session_ref)
+    async def message_detail(
+        self, session_ref: str, message_ref: str, *, view: str = "diagnostic"
+    ) -> dict[str, object]:
+        if view not in {"diagnostic", "conversation"}:
+            raise AgentAdminError("Unknown message view", code="invalid_view")
+        source = await self._session(session_ref, membership_only=view == "conversation")
+        if view == "conversation" and (source.purpose != "chat" or source.reminder_task_ref):
+            raise AgentAdminError("Message reading requires an ordinary session", code="invalid_activity_session")
         try:
-            return await journal_store.message_detail(source, message_ref, session_factory=get_session)
+            return await journal_store.message_detail(
+                source, message_ref, session_factory=get_session, reading=view == "conversation"
+            )
         except CompanionAdminError as exc:
             raise AgentAdminError(str(exc), code=exc.code, status=exc.status) from exc
 
@@ -569,50 +751,68 @@ class AgentAdminService:
                 raise AgentAdminError("Scope not found", code="not_found", status=404)
             requested: dict[int, set[str]] = {}
 
-            async def collect(owner_id: str, ids: object) -> None:
-                owner = await resolve_relationship_owner(db, owner_id, scope.channel_id)
+            def collect(owner_id: str, ids: object) -> None:
                 if isinstance(ids, list):
                     for value in ids:
                         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
-                            requested.setdefault(value, set()).add(owner)
+                            requested.setdefault(value, set()).add(owner_id)
 
-            async def snapshot_refs(owner_id: str, snapshot: object) -> None:
+            def snapshot_refs(owner_id: str, snapshot: object) -> None:
                 if isinstance(snapshot, dict) and isinstance(snapshot.get("emotions"), list):
                     for emotion in snapshot["emotions"]:
                         if isinstance(emotion, dict):
-                            await collect(owner_id, emotion.get("evidence_turn_ids"))
+                            collect(owner_id, emotion.get("evidence_turn_ids"))
 
-            await snapshot_refs(turn.user_id, views.get("relationship"))
+            snapshot_refs(turn.user_id, views.get("relationship"))
             for evaluation in evaluations:
                 if not isinstance(evaluation, dict):
                     continue
                 owner = evaluation.get("owner_user_id", turn.user_id)
                 if not isinstance(owner, str) or not owner:
                     continue
-                await collect(owner, evaluation.get("evidence_turn_ids"))
-                await snapshot_refs(owner, evaluation.get("before"))
-                await snapshot_refs(owner, evaluation.get("after"))
+                collect(owner, evaluation.get("evidence_turn_ids"))
+                snapshot_refs(owner, evaluation.get("before"))
+                snapshot_refs(owner, evaluation.get("after"))
             if not requested:
                 return []
-            rows = (
-                await db.execute(
-                    select(
-                        AgentTurn,
-                        ContextSession.session_ref,
-                        RelationshipEvidence.user_id,
-                        RelationshipEvidence.subject_user_id,
-                    )
-                    .options(defer(AgentTurn.final_text))
-                    .join(ContextSession, AgentTurn.session_id == ContextSession.id)
-                    .join(RelationshipEvidence, RelationshipEvidence.turn_id == AgentTurn.id)
-                    .where(
-                        AgentTurn.id.in_(requested),
-                        ContextSession.scope_id == context_session.scope_id,
-                        RelationshipEvidence.user_id.in_(set().union(*requested.values())),
-                        RelationshipEvidence.channel_id == scope.channel_id,
-                    )
+            # Historical evidence is immutable. Select referenced turns in this
+            # exact scope first, then resolve only their captured identity bindings.
+            rows = []
+            ids = sorted(requested)
+            for offset in range(0, len(ids), 100):
+                rows.extend(
+                    (
+                        await db.execute(
+                            select(
+                                AgentTurn,
+                                ContextSession.session_ref,
+                                RelationshipEvidence.user_id,
+                                RelationshipEvidence.subject_user_id,
+                            )
+                            .options(defer(AgentTurn.final_text))
+                            .join(ContextSession, AgentTurn.session_id == ContextSession.id)
+                            .join(RelationshipEvidence, RelationshipEvidence.turn_id == AgentTurn.id)
+                            .where(
+                                AgentTurn.id.in_(ids[offset : offset + 100]),
+                                ContextSession.scope_id == context_session.scope_id,
+                                RelationshipEvidence.channel_id == scope.channel_id,
+                            )
+                            .order_by(AgentTurn.id, RelationshipEvidence.subject_user_id)
+                        )
+                    ).all()
                 )
-            ).all()
+            canonical = await resolve_canonical_owners(
+                db,
+                {owner for owners in requested.values() for owner in owners}
+                | {identifier for _, _, owner, subject in rows for identifier in (owner, subject)},
+                scope.channel_id,
+            )
+            requested = {turn_id: {canonical[owner] for owner in owners} for turn_id, owners in requested.items()}
+            rows = [
+                (source, session_ref, canonical[owner], subject)
+                for source, session_ref, owner, subject in rows
+                if canonical[owner] in requested[source.id] and canonical[subject] == canonical[owner]
+            ]
             links = []
             authorized = await has_member_inputs(
                 db,
@@ -621,7 +821,7 @@ class AgentAdminService:
                 events_by_turn={turn.id: events},
             )
             for source, session_ref, owner, subject in rows:
-                if owner not in requested[source.id] or not authorized.get((source.id, subject, subject), False):
+                if not authorized.get((source.id, subject, subject), False):
                     continue
                 links.append(
                     {
@@ -750,11 +950,11 @@ class AgentAdminService:
             },
             **context,
             "current_limits": {
-                "max_input_tokens": self.config.max_input_tokens,
-                "output_reserve_tokens": self.config.output_reserve_tokens,
-                "rollover_ratio": self.config.context_rollover_ratio,
-                "minimum_recent_turns": self.config.context_min_recent_turns,
-                "inline_event_chars": self.config.context_inline_event_chars,
+                "max_input_tokens": self.config.context.max_input_tokens,
+                "output_reserve_tokens": self.config.context.output_reserve_tokens,
+                "rollover_ratio": self.config.context.rollover_ratio,
+                "minimum_recent_turns": self.config.context.min_recent_turns,
+                "inline_event_chars": self.config.context.inline_event_chars,
             },
         }
 
@@ -768,6 +968,8 @@ class AgentAdminService:
                 raise AgentAdminError("Internal sessions are read-only", code="unsupported_purpose", status=409)
             if context_session.status != "active":
                 raise AgentAdminError("Only the active session can be rolled over", code="not_active", status=409)
+            if not carry_handoff:
+                await invalidate_scope_participation(scope.id, session_factory=get_session)
             persona = await resolve_scope_persona(self.config, scope.id)
             handoff = "{}"
             reason = "webui_new"
@@ -776,10 +978,10 @@ class AgentAdminService:
                 handoff = await generate_session_handoff(
                     context_session,
                     scope=scope,
-                    model_name=self.config.model,
-                    timeout=self.config.session_handoff_timeout,
-                    source_max_chars=self.config.session_handoff_source_max_chars,
-                    output_max_chars=self.config.session_handoff_max_chars,
+                    model_name=self.config.chat.model,
+                    timeout=self.config.context.handoff.timeout,
+                    source_max_chars=self.config.context.handoff.source_max_chars,
+                    output_max_chars=self.config.context.handoff.max_chars,
                 )
             created = await rollover_session(
                 scope,
@@ -799,6 +1001,7 @@ class AgentAdminService:
     async def hard_reset(self, scope_ref: str) -> dict[str, object]:
         scope = await self._scope(scope_ref)
         async with persona_scope_lock(scope.id):
+            await invalidate_scope_participation(scope.id, session_factory=get_session)
             persona = await resolve_scope_persona(self.config, scope.id)
             baseline = await self._baseline(scope, persona)
             await seal_scope_sessions(scope.id)
@@ -949,11 +1152,15 @@ class AgentAdminService:
         return scope
 
     @staticmethod
-    async def _session(session_ref: str) -> ContextSession:
+    async def _session(session_ref: str, *, membership_only: bool = False) -> ContextSession:
+        lookup = select(ContextSession).where(ContextSession.session_ref == session_ref.strip())
+        if membership_only:
+            lookup = lookup.options(load_only(
+                ContextSession.id, ContextSession.scope_id, ContextSession.session_ref,
+                ContextSession.purpose, ContextSession.reminder_task_ref,
+            ))
         async with get_session() as db:
-            context_session = await db.scalar(
-                select(ContextSession).where(ContextSession.session_ref == session_ref.strip())
-            )
+            context_session = await db.scalar(lookup)
         if context_session is None:
             raise AgentAdminError("Unknown session_ref", code="session_not_found", status=404)
         return context_session

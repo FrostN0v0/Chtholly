@@ -8,21 +8,22 @@ from collections.abc import Sequence
 
 from sqlalchemy import func, select
 
-from utils.companion_core import LifePlan, LifeEvent, LifeState, ReflectionProposal
+from hashlib import sha256
 
-from .types import ReviewClaim, ModeSnapshot, CompanionConflict, ReflectionSnapshot, CompanionCorruptState, freeze
+from utils.companion_core import ReflectionProposal
+
+from .types import ReviewClaim, CommittedReview, ScopePolicySnapshot, CompanionConflict, ReflectionSnapshot, CompanionCorruptState, freeze
 from .models import (
-    CompanionLife,
-    CompanionMode,
+    ContactReview,
     CompanionMember,
     CompanionReview,
     CompanionContact,
     CompanionAttention,
-    CompanionLifeRecord,
     CompanionChatEvidence,
 )
 from ..models import AgentTurn, ChatScope, ContextSession, ScopePersonaSelection
-from .evidence import has_member_input
+from ..scope_policy_models import ScopePolicy
+from ..participant_evidence import has_member_input
 from .persistence import (
     ACTIVE,
     SHANGHAI,
@@ -30,20 +31,19 @@ from .persistence import (
     dumps,
     naive,
     token,
-    decode,
     bounded,
     session,
     positive,
     permitted,
-    life_state,
     review_rows,
     transaction,
-    enabled_mode,
-    mode_snapshot,
+    contact_policy,
+    policy_snapshot,
     attention_state,
     contact_snapshot,
     validate_contact_target,
 )
+from .validity import bind_action_window, proposal_sources
 
 
 async def validate_evidence(
@@ -99,67 +99,28 @@ async def validate_evidence(
     return member
 
 
-async def preserve_life_continuity(
-    db: Any, claim: ReviewClaim, previous: LifeState, proposed: LifeState, now: datetime
-) -> None:
-    new_plans = {plan.key: plan for plan in proposed.plans}
-    for plan in previous.plans:
-        if plan.status != "completed" and plan.key not in new_plans:
-            raise CompanionConflict("An unfinished fictional plan cannot disappear")
-        if plan.status == "completed" and plan.key in new_plans and new_plans[plan.key].status != "completed":
-            raise CompanionConflict("A completed fictional plan cannot revert under the same key")
-    new_events = {event.key: event for event in proposed.recent_events}
-    for event in previous.recent_events:
-        if event.key in new_events and event.model_dump(mode="json") != new_events[event.key].model_dump(mode="json"):
-            raise CompanionConflict("A retained fictional event cannot be rewritten")
-    for kind, items, model in (("plan", proposed.plans, LifePlan), ("event", proposed.recent_events, LifeEvent)):
-        for item in items:
-            key = (claim.scope_id, claim.persona_key, kind, item.key)
-            recorded = await db.get(CompanionLifeRecord, key)
-            if recorded is not None:
-                old = decode(model, recorded.state_json, f"fictional {kind} record")
-                if old.key != item.key:
-                    raise CompanionCorruptState("Fictional life record does not match its stable key")
-                if kind == "plan" and old.status == "completed" and item.status != "completed":
-                    raise CompanionConflict("A completed fictional plan cannot revert under the same key")
-                if kind == "event" and old.model_dump(mode="json") != item.model_dump(mode="json"):
-                    raise CompanionConflict("A recorded fictional event cannot be rewritten")
-                recorded.state_json, recorded.updated_at = dumps(item.model_dump(mode="json")), now
-            else:
-                db.add(
-                    CompanionLifeRecord(
-                        scope_id=claim.scope_id,
-                        persona_key=claim.persona_key,
-                        kind=kind,
-                        key=item.key,
-                        state_json=dumps(item.model_dump(mode="json")),
-                        updated_at=now,
-                    )
-                )
 
 
-async def due_scopes(*, now: datetime, limit: int = 20) -> tuple[ModeSnapshot, ...]:
+async def due_scopes(*, now: datetime, limit: int = 20) -> tuple[ScopePolicySnapshot, ...]:
     current_time = naive(now)
     positive(limit, "limit", maximum=100)
     async with session() as db:
         rows = (
             await db.scalars(
-                select(CompanionMode)
-                .join(
-                    ScopePersonaSelection,
-                    ScopePersonaSelection.scope_id == CompanionMode.scope_id,
-                )
+                select(ScopePolicy)
+                .outerjoin(ScopePersonaSelection, ScopePersonaSelection.scope_id == ScopePolicy.scope_id)
                 .where(
-                    CompanionMode.mode == "companion",
-                    CompanionMode.persona_key == ScopePersonaSelection.persona_key,
-                    CompanionMode.next_review_at <= current_time,
-                    (CompanionMode.review_token.is_(None)) | (CompanionMode.review_deadline <= current_time),
+                    ScopePolicy.proactive_contact.is_(True),
+                    (ScopePersonaSelection.scope_id.is_(None))
+                    | (ScopePolicy.persona_key == ScopePersonaSelection.persona_key),
+                    ScopePolicy.next_review_at <= current_time,
+                    (ScopePolicy.review_token.is_(None)) | (ScopePolicy.review_deadline <= current_time),
                 )
-                .order_by(CompanionMode.next_review_at, CompanionMode.scope_id)
+                .order_by(ScopePolicy.next_review_at, ScopePolicy.scope_id)
                 .limit(limit)
             )
         ).all()
-        return tuple(mode_snapshot(row, row.scope_id) for row in rows)
+        return tuple(policy_snapshot(row, row.scope_id) for row in rows)
 
 
 async def claim_review(
@@ -171,11 +132,13 @@ async def claim_review(
     daily_limit: int = 12,
 ) -> ReviewClaim | None:
     current_time = naive(now)
-    positive(lease_seconds, "lease_seconds", maximum=3600)
-    positive(daily_limit, "daily_limit", maximum=48)
+    if type(lease_seconds) is not int:
+        raise ValueError("Invalid lease_seconds")
+    if type(daily_limit) is not int:
+        raise ValueError("Invalid daily_limit")
     budget_day = now.astimezone(SHANGHAI).date().isoformat()
     async with transaction() as db:
-        mode = await enabled_mode(db, scope_id, persona_key)
+        mode = await contact_policy(db, scope_id, persona_key)
         if mode is None or mode.next_review_at is None or mode.next_review_at > current_time:
             return None
         if mode.review_token is not None:
@@ -183,34 +146,29 @@ async def claim_review(
                 raise CompanionCorruptState("Reflection lease is missing its deadline")
             if mode.review_deadline > current_time:
                 return None
-            old = await db.get(CompanionReview, mode.review_token)
+            old = await db.get(ContactReview, mode.review_token)
             if old is not None and old.status == ACTIVE:
                 old.status, old.reason, old.finished_at = "expired", "lease_expired", current_time
             mode.review_token = mode.review_deadline = None
-        used = await db.scalar(
-            select(func.count())
-            .select_from(CompanionReview)
-            .where(
-                CompanionReview.scope_id == scope_id,
-                CompanionReview.budget_day == budget_day,
+        used = 0
+        for model in (CompanionReview, ContactReview):
+            used += await db.scalar(
+                select(func.count()).select_from(model).where(
+                    model.scope_id == scope_id, model.budget_day == budget_day
+                )
             )
-        )
         if used >= daily_limit:
             next_day = now.astimezone(SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
             mode.next_review_at = naive(next_day)
             return None
-        life = await db.get(CompanionLife, (scope_id, persona_key))
-        life_state(life)
         lease_token = token("review")
         deadline = current_time + timedelta(seconds=lease_seconds)
-        version = life.version if life else 0
-        review = CompanionReview(
+        review = ContactReview(
             lease_token=lease_token,
             scope_id=scope_id,
             persona_key=persona_key,
-            mode_revision=mode.revision,
+            policy_revision=mode.revision,
             context_revision=mode.context_revision,
-            life_version=version,
             lease_deadline=deadline,
             budget_day=budget_day,
             status=ACTIVE,
@@ -219,13 +177,14 @@ async def claim_review(
         db.add(review)
         mode.review_token, mode.review_deadline = lease_token, deadline
         return ReviewClaim(
-            scope_id, persona_key, mode.revision, mode.context_revision, lease_token, aware(deadline), version
+            scope_id, persona_key, mode.revision, mode.context_revision, lease_token, aware(deadline)
         )
 
 
 async def load_reflection(claim: ReviewClaim, *, now: datetime, member_idle_days: int = 14) -> ReflectionSnapshot:
     current_time = naive(now)
-    positive(member_idle_days, "member_idle_days", maximum=90)
+    if type(member_idle_days) is not int:
+        raise ValueError("Invalid member_idle_days")
     async with session() as db:
         rows = await review_rows(db, claim, current_time)
         if rows is None:
@@ -287,11 +246,8 @@ async def load_reflection(claim: ReviewClaim, *, now: datetime, member_idle_days
                 .limit(20)
             )
         ).all()
-        life = await db.get(CompanionLife, (claim.scope_id, claim.persona_key))
         return ReflectionSnapshot(
-            mode_snapshot(mode, mode.scope_id),
-            life_state(life),
-            life.version if life else 0,
+            policy_snapshot(mode, mode.scope_id),
             members,
             tuple(attention),
             tuple(contact_snapshot(row) for row in contact_rows),
@@ -305,23 +261,18 @@ async def finish_review(
     *,
     now: datetime,
     next_review_at: datetime,
-) -> bool:
+) -> CommittedReview | None:
     current_time = naive(now)
     desired_due = naive(next_review_at, "next_review_at")
-    desired_due = max(current_time + timedelta(minutes=10), min(desired_due, current_time + timedelta(hours=24)))
     # Revalidate nested containers rather than trusting a frozen model's mutable lists.
     validated = ReflectionProposal.model_validate(proposal.model_dump(mode="json"))
-    if len({item.key for item in validated.life.plans}) != len(validated.life.plans):
-        raise ValueError("Duplicate life plan keys")
-    if len({item.key for item in validated.life.recent_events}) != len(validated.life.recent_events):
-        raise ValueError("Duplicate life event keys")
     keys = {(item.member_ref, item.key) for item in validated.attention}
     if len(keys) != len(validated.attention):
         raise ValueError("Duplicate attention keys")
     async with transaction() as db:
         rows = await review_rows(db, claim, current_time)
         if rows is None:
-            return False
+            return None
         mode, review = rows
         for item in validated.attention:
             await validate_evidence(
@@ -339,23 +290,8 @@ async def finish_review(
                     item.evidence_turn_ids,
                     required=item.purpose in {"check_in", "continue"},
                 )
-        life = await db.get(CompanionLife, (claim.scope_id, claim.persona_key))
-        encoded = dumps(validated.life.model_dump(mode="json"))
-        previous_life = life_state(life)
-        await preserve_life_continuity(db, claim, previous_life, validated.life, current_time)
-        old_encoded = dumps(previous_life.model_dump(mode="json"))
-        if life is None:
-            life = CompanionLife(
-                scope_id=claim.scope_id,
-                persona_key=claim.persona_key,
-                state_json=encoded,
-                version=1 if encoded != old_encoded else 0,
-                updated_at=current_time,
-            )
-            db.add(life)
-        elif encoded != old_encoded:
-            life.state_json, life.updated_at = encoded, current_time
-            life.version += 1
+            sources = await proposal_sources(db, claim.scope_id, claim.persona_key, item)
+            await bind_action_window(db, claim.scope_id, claim.persona_key, item, sources)
         for item in validated.attention:
             key = (claim.scope_id, claim.persona_key, item.member_ref, item.key)
             attention = await db.get(CompanionAttention, key)
@@ -379,31 +315,31 @@ async def finish_review(
                 if dumps(prior.model_dump(mode="json")) != encoded_attention:
                     attention.state_json, attention.updated_at = encoded_attention, current_time
                     attention.version += 1
-        review.committed_life_version = life.version
-        review.contact_proposal_json = (
-            dumps(validated.contact.model_dump(mode="json")) if validated.contact is not None else None
-        )
+        review.proposal_json = dumps(validated.model_dump(mode="json"))
+        review.proposal_digest = sha256(review.proposal_json.encode("utf-8")).hexdigest()
+        review.committed_ref = token("committed_review")
         review.status, review.finished_at = "completed", current_time
         mode.review_token = mode.review_deadline = None
         mode.next_review_at, mode.updated_at = desired_due, current_time
-        return True
+        return CommittedReview(
+            claim.scope_id, claim.persona_key, claim.policy_revision, claim.context_revision,
+            review.committed_ref, review.proposal_digest
+        )
 
 
 async def fail_review(claim: ReviewClaim, *, now: datetime, retry_at: datetime, reason: str) -> bool:
     current_time = naive(now)
-    retry = max(
-        current_time + timedelta(minutes=1), min(naive(retry_at, "retry_at"), current_time + timedelta(hours=24))
-    )
+    retry = naive(retry_at, "retry_at")
     bounded(reason, "reason", 1000, required=False)
     async with transaction() as db:
-        mode = await enabled_mode(db, claim.scope_id, claim.persona_key)
-        review = await db.get(CompanionReview, claim.lease_token)
+        mode = await contact_policy(db, claim.scope_id, claim.persona_key)
+        review = await db.get(ContactReview, claim.lease_token)
         if (
             mode is None
             or review is None
             or review.status != ACTIVE
             or mode.review_token != claim.lease_token
-            or mode.revision != claim.mode_revision
+            or mode.revision != claim.policy_revision
             or mode.context_revision != claim.context_revision
         ):
             return False

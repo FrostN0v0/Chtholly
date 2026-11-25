@@ -5,22 +5,25 @@ from __future__ import annotations
 import json
 from typing import Any, cast
 from datetime import UTC, datetime
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from collections.abc import Mapping, Callable, Sequence
 
 from satori import ChannelType
 from arclet.entari import Session
 from entari_plugin_llm.tools import available_functions
 
+from .tool_authorization import registration_is_active
+
 from utils.turn_resolution_core import TurnResolution
-from utils.relationship_core.policy import read_emotions, build_relationship_context
 
 from . import session_manager as context_sessions
 from .config import LLMChatConfig
-from .models import ChatScope, UserRelation, ContextSession
+from .models import ChatScope, ContextSession
 from .identity import ChatIdentity
 from .companion import store as companion_store
-from .core.types import JSONType, ChatMessage
+from .companion.types import ScopePolicySnapshot
+from .scope_policy_store import ensure_scope_policy, rebind_scope_persona
+from .core.types import ChatMessage
 from .perception import MentionedParticipant
 from .web.policy import WebAccessLimits, normalize_web_access_limits
 from .personality import (
@@ -35,7 +38,7 @@ from .chat_context import (
     reply_with_image_views,
     requests_recent_channel_context,
 )
-from .core.compose import energy_at, compose_persona_prompt
+from .core.compose import compose_persona_prompt
 from .core.forward import ForwardedMessage
 from .image_inputs import ImageInputs
 from .agent_context import (
@@ -44,7 +47,7 @@ from .agent_context import (
     AgentAccessContext,
 )
 from .core.delivery import DeliveryState, normalize_delivery_limits
-from .persona.store import get_mood, append_message, delete_message
+from .persona.store import append_message, delete_message
 from .reply_context import ReplyContext
 from .turn_lifecycle import ActiveChatTurn
 from .channel_context import read_channel_context
@@ -76,12 +79,11 @@ from .core.agent_trace import AgentTurnRecorder
 from .core.personality import ResolvedPersona
 from .companion.context import (
     AUTONOMOUS_CONTACT_CONTRACT,
-    mode_baseline,
-    companion_prompt,
+    policy_baseline,
+    contact_prompt,
 )
 from .questions.runtime import own_input, input_revision, current_question_resume
 from .core.media_delivery import MediaIntent, build_media_intent
-from .relationships.state import snapshot_relationship, load_relationship_snapshot
 from .core.artifact_access import is_artifact_request
 from .core.channel_context import attach_channel_context
 from .core.context_snapshot import build_context_snapshot
@@ -90,14 +92,14 @@ from .persona.memory_context import MemoryContext, load_memory_context
 from .scheduled_chat_context import ScheduledChatSnapshot, read_scheduled_chat_snapshot
 from .conversation_journal.runtime import stamp_user_input_sources
 
+from .temporal import input_time_context
+from .core.user_turns import update_user_payload
 WarningSink = Callable[[str], None]
 
 
 @dataclass(slots=True)
 class PreparedAgentTurn:
-    relation: UserRelation
     persona: ResolvedPersona
-    mood: float
     memory_context: MemoryContext
     chat_messages: list[ChatMessage]
     system: str
@@ -109,11 +111,9 @@ class PreparedAgentTurn:
     lifecycle: ActiveChatTurn
     agent_events: AgentTurnRecorder
     agent_access: AgentAccessContext
-    relationship_snapshot: dict[str, JSONType]
     resolution: TurnResolution
     speaker_id: str
-    conversation_mode: str = "normal"
-    companion_revision: int = 0
+    scope_policy: ScopePolicySnapshot
 
 
 async def prepare_scheduled_agent_turn(
@@ -248,7 +248,7 @@ def _scheduled_task(content: str, task_ref: str, context: Mapping[str, object]) 
 def _scheduled_chat_snapshot_budget(config: LLMChatConfig) -> int:
     """Reserve a bounded share of the joint input budget for ordinary chat."""
 
-    available = max(1024, int(config.max_input_tokens) - max(0, int(config.output_reserve_tokens)))
+    available = max(1024, int(config.context.max_input_tokens) - max(0, int(config.context.output_reserve_tokens)))
     return max(256, min(6000, available // 3))
 
 
@@ -300,6 +300,7 @@ async def prepare_agent_turn(
     scheduled = trigger_kind == "scheduled"
     autonomous = trigger_kind == "autonomous"
     host_triggered = scheduled or autonomous
+    source_time = None if host_triggered else input_time_context(session)
     host_input: _HostInput | None = None
     if scheduled:
         scheduled_facts = _scheduled_task(content, reminder_task_ref or "", scheduled_context or {})
@@ -323,31 +324,9 @@ async def prepare_agent_turn(
     user_id = identity.user_id
     user_name = identity.display_name
     if autonomous and not user_id:
-        # Channel openings have no human owner. Keep the legacy return shape
-        # without creating an empty identity in durable member state.
-        relation = UserRelation(
-            user_id="",
-            channel_id=channel_id,
-            affection=30.0,
-            trust=30.0,
-            dependence=0.0,
-            resentment=0.0,
-            familiarity=0.0,
-            impression="",
-        )
-        relationship_snapshot = snapshot_relationship(relation, None)
         memory_context = MemoryContext({}, [], [], {"enabled": False, "host_only": True})
     else:
-        relation, relationship_snapshot = await load_relationship_snapshot(user_id, channel_id)
         memory_context = await load_memory_context(config, user_id, channel_id, content)
-    relationship_context = build_relationship_context(
-        axes=cast(Mapping[str, float], relationship_snapshot["axes"]),
-        description=cast(str, relationship_snapshot["description"]),
-        impression=relation.impression,
-        emotions=read_emotions(relationship_snapshot["emotions"]),
-        now=datetime.fromisoformat(cast(str, relationship_snapshot["observed_at"]).replace("Z", "+00:00")).timestamp(),
-    )
-    mood = await get_mood(channel_id)
 
     current_messages = cast(
         list[ChatMessage],
@@ -361,6 +340,10 @@ async def prepare_agent_turn(
             current_reply_to=reply_to,
         ),
     )
+    if source_time is not None:
+        current_messages[-1] = update_user_payload(
+            current_messages[-1], lambda payload: {**payload, "source_time": source_time}
+        )
     channel_context = (
         None if host_triggered or resume is not None else await read_channel_context(config, session, warn=warn)
     )
@@ -377,28 +360,25 @@ async def prepare_agent_turn(
         media_intent = MediaIntent(media_requested=media_intent.media_requested)
 
     web_limits = normalize_web_access_limits(
-        config.web_search_max_calls_per_generation,
-        config.web_page_max_calls_per_generation,
-        config.web_total_max_calls_per_generation,
+        config.web.search_max_calls_per_generation,
+        config.web.page_max_calls_per_generation,
+        config.web.total_max_calls_per_generation,
     )
     delivery_limits = normalize_delivery_limits(
-        config.delivery_min_interval_seconds,
-        config.delivery_default_interval_seconds,
-        config.delivery_max_interval_seconds,
-        config.delivery_max_text_messages_per_generation,
-        config.delivery_max_text_chars_per_message,
-        config.delivery_max_forward_nodes,
-        config.delivery_max_forward_chars_per_node,
-        config.delivery_max_total_text_chars_per_generation,
-        config.delivery_max_media_messages_per_generation,
+        config.delivery.min_interval_seconds,
+        config.delivery.default_interval_seconds,
+        config.delivery.max_interval_seconds,
+        config.delivery.max_text_messages_per_generation,
+        config.delivery.max_text_chars_per_message,
+        config.delivery.max_forward_nodes,
+        config.delivery.max_forward_chars_per_node,
+        config.delivery.max_total_text_chars_per_generation,
+        config.delivery.max_media_messages_per_generation,
     )
-    energy = energy_at(datetime.now(UTC))
     media_requested = media_intent.media_requested or artifact_requested or is_artifact_request(raw_user_text, "send")
     resolution = TurnResolution()
     delivery_state = DeliveryState(limits=delivery_limits)
     scheduled_chat_snapshot: ScheduledChatSnapshot | None = None
-    conversation_mode = "normal"
-    companion_revision = 0
     companion_snapshot: dict[str, object] | None = None
     scope = await get_or_create_scope(await resolve_scope_identity(session))
     participants = current_companion_participants()
@@ -416,19 +396,24 @@ async def prepare_agent_turn(
         ):
             await transition(resume.question_ref, ("open", "answered"), "persona_changed")
             raise ValueError("Question task persona or scope is no longer current")
-        if not scheduled:
-            mode = await companion_store.get_mode(scope.id, session_factory=context_sessions.get_session)
-            conversation_mode = mode.mode
-            companion_revision = mode.revision
-            if autonomous and (mode.mode != "companion" or mode.persona_key != persona.key):
-                raise ValueError("Autonomous contact mode or persona is no longer current")
-            if mode.mode == "companion":
-                companion_snapshot = await companion_store.read_companion_context(
-                    scope.id, persona.key, user_id, session_factory=context_sessions.get_session
-                )
-                if companion_snapshot is None:
-                    raise ValueError("Enabled companion state does not match the captured persona")
-        if conversation_mode != "companion":
+        async with context_sessions.get_session() as db:
+            scope_policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode, now=datetime.now(UTC))
+            await db.commit()
+        if scope_policy.persona_key != persona.key:
+            if not scheduled:
+                raise ValueError("Scope policy persona is no longer current")
+            scope_policy = await rebind_scope_persona(
+                scope.id, persona.key, now=datetime.now(UTC), session_factory=context_sessions.get_session
+            )
+        if autonomous and not scope_policy.proactive_contact:
+            raise ValueError("Autonomous contact policy is no longer current")
+        if not scheduled and scope_policy.proactive_contact:
+            companion_snapshot = await companion_store.read_companion_context(
+                scope.id, persona.key, user_id, session_factory=context_sessions.get_session
+            )
+            if companion_snapshot is None:
+                raise ValueError("Contact context does not match the captured persona")
+        if scope_policy.participation != "ambient" or scheduled:
             participants = None
         elif not host_triggered:
             if participants is None:
@@ -449,13 +434,14 @@ async def prepare_agent_turn(
             persona=persona.baseline_text,
             tool_schemas=tool_schemas,
         )
-        if not scheduled:
-            baseline = mode_baseline(baseline, conversation_mode)
+        baseline = policy_baseline(
+            baseline, scope_policy.participation, proactive_contact=scope_policy.proactive_contact
+        )
         context_session, rollover_reason = await ensure_active_session(
             scope,
             baseline,
-            idle_minutes=config.session_idle_minutes,
-            max_turns=config.session_max_turns,
+            idle_minutes=config.context.idle_minutes,
+            max_turns=config.context.max_turns,
             purpose=purpose,
             reminder_task_ref=reminder_task_ref or "",
         )
@@ -483,18 +469,15 @@ async def prepare_agent_turn(
         def compose_system() -> str:
             system = compose_persona_prompt(
                 persona.prompt,
-                mood,
-                energy,
                 persona_name=persona.name,
                 appearance=persona.appearance,
-                relationship=relationship_context,
                 profile=memory_context.chat_profile,
                 relevant_memories=memory_context.relevant_memories,
                 agent_session=render_session_baseline(context_session, anchors),
                 user_name=user_name,
                 current_participant_ref=identity.participant_ref,
                 shared_group=(
-                    conversation_mode == "companion" and not scheduled and session.channel.type != ChannelType.DIRECT
+                    participants is not None and not scheduled and session.channel.type != ChannelType.DIRECT
                 ),
                 persona_reference_configured=bool(persona.reference_image),
                 web_search_limit=web_limits.search_limit,
@@ -504,7 +487,7 @@ async def prepare_agent_turn(
             )
             if scheduled:
                 return f"{system}\n\n{_SCHEDULED_REMINDER_CONTRACT}"
-            mode_prompt = companion_prompt(
+            mode_prompt = contact_prompt(
                 companion_snapshot,
                 is_private=companion_snapshot is not None and session.channel.type == ChannelType.DIRECT,
             )
@@ -540,7 +523,7 @@ async def prepare_agent_turn(
             system=system,
             model_name=model_name,
             fresh_context=fresh_context,
-            companion_visible=conversation_mode == "companion",
+            companion_visible=scope_policy.participation == "ambient" or scope_policy.proactive_contact,
         )
         if selection.rollover_required:
             handoff = "{}" if autonomous else await _handoff(config, scope, context_session)
@@ -563,7 +546,7 @@ async def prepare_agent_turn(
                 system=system,
                 model_name=model_name,
                 fresh_context=fresh_context,
-                companion_visible=conversation_mode == "companion",
+                companion_visible=scope_policy.participation == "ambient" or scope_policy.proactive_contact,
             )
         await remember_session_persona(context_session.id, persona)
 
@@ -610,12 +593,15 @@ async def prepare_agent_turn(
             payload={"question_ref": resume.question_ref, "task_ref": resume.task_ref},
             model_visible=False,
         )
-    if not scheduled:
-        agent_events.append(
-            "conversation_mode",
-            payload={"mode": conversation_mode, "revision": companion_revision},
-            model_visible=False,
-        )
+    agent_events.append(
+        "scope_policy",
+        payload={
+            "participation": scope_policy.participation,
+            "proactive_contact": scope_policy.proactive_contact,
+            "revision": scope_policy.revision,
+        },
+        model_visible=False,
+    )
     if host_triggered:
         agent_events.append(
             "companion_trigger" if autonomous else "reminder_trigger",
@@ -634,7 +620,9 @@ async def prepare_agent_turn(
             input_views,
             reply_to=reply_with_image_views(reply_to, input_views),
             durable=True,
+            source_time=source_time,
         )
+        recorded_inputs = len(agent_events.events)
         if participants is not None:
             participants.record_input(
                 agent_events,
@@ -651,28 +639,18 @@ async def prepare_agent_turn(
                 attachments=input_attachments,
                 structured=True,
             )
-        await stamp_user_input_sources(agent_events, session)
+        if len(agent_events.events) > recorded_inputs:
+            draft = agent_events.events[-1]
+            agent_events.events[-1] = replace(draft, payload={**draft.payload, "source_time": source_time})
+            await stamp_user_input_sources(agent_events, session)
     agent_events.record_persona_state(
         {
-            "relation": {
-                "affection": round(relation.affection, 3),
-                "trust": round(relation.trust, 3),
-                "dependence": round(relation.dependence, 3),
-                "resentment": round(relation.resentment, 3),
-                "familiarity": round(relation.familiarity, 3),
-                "impression": relation.impression,
-            },
-            "relationship": relationship_snapshot,
-            "state": {
-                "mood": round(mood, 3),
-                "energy": round(energy, 3),
-            },
             "memory": memory_context.retrieval,
             "prompt_profile": memory_context.chat_profile,
             "prompt_memories": list(memory_context.relevant_memories),
             "budgets": {
-                "max_input_tokens": config.max_input_tokens,
-                "output_reserve_tokens": config.output_reserve_tokens,
+                "max_input_tokens": config.context.max_input_tokens,
+                "output_reserve_tokens": config.context.output_reserve_tokens,
                 "estimated_tokens": selection.estimated_tokens,
                 "full_session_tokens": selection.full_session_tokens,
             },
@@ -715,11 +693,11 @@ async def prepare_agent_turn(
             },
             selection=snapshot_selection,
             budgets={
-                "max_input_tokens": max(2048, config.max_input_tokens),
-                "output_reserve_tokens": max(0, config.output_reserve_tokens),
-                "rollover_ratio": config.context_rollover_ratio,
-                "minimum_recent_turns": max(0, config.context_min_recent_turns),
-                "inline_event_chars": max(256, config.context_inline_event_chars),
+                "max_input_tokens": config.context.max_input_tokens,
+                "output_reserve_tokens": config.context.output_reserve_tokens,
+                "rollover_ratio": config.context.rollover_ratio,
+                "minimum_recent_turns": config.context.min_recent_turns,
+                "inline_event_chars": config.context.inline_event_chars,
             },
         ),
         model_visible=False,
@@ -740,9 +718,7 @@ async def prepare_agent_turn(
     )
     image_inputs.persona_reference_path = persona.reference_image
     return PreparedAgentTurn(
-        relation=relation,
         persona=persona,
-        mood=mood,
         memory_context=memory_context,
         chat_messages=selection.messages,
         system=system,
@@ -753,11 +729,9 @@ async def prepare_agent_turn(
         media_intent=media_intent,
         lifecycle=lifecycle,
         agent_events=agent_events,
-        relationship_snapshot=relationship_snapshot,
         resolution=resolution,
         speaker_id=derive_speaker_id(scope.scope_ref, user_id),
-        conversation_mode=conversation_mode,
-        companion_revision=companion_revision,
+        scope_policy=scope_policy,
         agent_access=AgentAccessContext(
             scope_id=scope.id,
             session_id=context_session.id,
@@ -816,10 +790,10 @@ async def _handoff(config: LLMChatConfig, scope: ChatScope, context_session: Con
     return await generate_session_handoff(
         context_session,
         scope=scope,
-        model_name=config.model,
-        timeout=config.session_handoff_timeout,
-        source_max_chars=config.session_handoff_source_max_chars,
-        output_max_chars=config.session_handoff_max_chars,
+        model_name=config.chat.model,
+        timeout=config.context.handoff.timeout,
+        source_max_chars=config.context.handoff.source_max_chars,
+        output_max_chars=config.context.handoff.max_chars,
     )
 
 
@@ -842,12 +816,15 @@ async def _select_context(
         system=system,
         current_message=current_message,
         model_name=model_name,
-        tool_parameters={name: function.parameters for name, (_, function) in available_functions.items()},
-        max_input_tokens=max(2048, config.max_input_tokens),
-        output_reserve_tokens=max(0, config.output_reserve_tokens),
-        rollover_ratio=config.context_rollover_ratio,
-        minimum_recent_turns=max(0, config.context_min_recent_turns),
-        inline_event_chars=max(256, config.context_inline_event_chars),
+        tool_parameters={
+            entry.function.name: entry.function.parameters
+            for entry in available_functions.values() if registration_is_active(entry)
+        },
+        max_input_tokens=config.context.max_input_tokens,
+        output_reserve_tokens=config.context.output_reserve_tokens,
+        rollover_ratio=config.context.rollover_ratio,
+        minimum_recent_turns=config.context.min_recent_turns,
+        inline_event_chars=config.context.inline_event_chars,
         fresh_context=fresh_context,
         companion_visible=companion_visible,
     )

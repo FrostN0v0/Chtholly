@@ -101,6 +101,27 @@ class CompanionReview(Base):
     contact_proposal_json: Mapped[str | None] = mapped_column(Text, default=None)
 
 
+class ContactReview(Base):
+    """Life-free review lease and immutable committed planning evidence."""
+
+    __tablename__ = "chat_contact_reviews"
+    __table_args__ = (Index("ix_contact_review_budget", "scope_id", "budget_day"),)
+    lease_token: Mapped[str] = mapped_column(primary_key=True)
+    scope_id: Mapped[int] = mapped_column(index=True)
+    persona_key: Mapped[str]
+    policy_revision: Mapped[int]
+    context_revision: Mapped[int]
+    lease_deadline: Mapped[datetime]
+    budget_day: Mapped[str]
+    status: Mapped[str] = mapped_column(default="active")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    started_at: Mapped[datetime]
+    finished_at: Mapped[datetime | None] = mapped_column(default=None)
+    committed_ref: Mapped[str | None] = mapped_column(unique=True, default=None)
+    proposal_json: Mapped[str | None] = mapped_column(Text, default=None)
+    proposal_digest: Mapped[str | None] = mapped_column(default=None)
+
+
 class CompanionContact(Base):
     __tablename__ = "chat_companion_contacts"
     __table_args__ = (
@@ -112,9 +133,11 @@ class CompanionContact(Base):
     attempt_ref: Mapped[str] = mapped_column(primary_key=True)
     scope_id: Mapped[int] = mapped_column(index=True)
     persona_key: Mapped[str]
-    mode_revision: Mapped[int]
+    policy_revision: Mapped[int] = mapped_column("mode_revision")
     context_revision: Mapped[int]
     origin_review_token: Mapped[str]
+    origin_proposal_digest: Mapped[str | None] = mapped_column(default=None)
+    source_items_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     member_ref: Mapped[str]
     member_version: Mapped[int]
     user_id: Mapped[str]
@@ -138,6 +161,19 @@ class CompanionContact(Base):
     finished_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
+class ContactSourceItem(Base):
+    """Stable source evidence keeps action bounds independent of prose and leases."""
+
+    __tablename__ = "chat_contact_source_items"
+    scope_id: Mapped[int] = mapped_column(primary_key=True)
+    persona_key: Mapped[str] = mapped_column(primary_key=True)
+    member_ref: Mapped[str] = mapped_column(primary_key=True)
+    identity: Mapped[str] = mapped_column(primary_key=True)
+    source_items_json: Mapped[str] = mapped_column(Text)
+    not_before: Mapped[datetime | None] = mapped_column(default=None)
+    not_after: Mapped[datetime | None] = mapped_column(default=None)
+
+
 OWNED_TABLES = (
     CompanionMode.__table__,
     CompanionLife.__table__,
@@ -147,4 +183,6 @@ OWNED_TABLES = (
     CompanionReview.__table__,
     CompanionContact.__table__,
     CompanionLifeRecord.__table__,
+    ContactReview.__table__,
+    ContactSourceItem.__table__,
 )

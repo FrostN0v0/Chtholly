@@ -18,8 +18,6 @@ from .prose_linebreaks import prose_layout_error
 
 DeliveryMode = Literal["segments"]
 _END_OF_RESPONSE = "[END_OF_RESPONSE]"
-_MIN_INTERVAL_HARD_FLOOR = 1.1
-_MAX_INTERVAL_HARD_CEILING = 5.0
 _TRAILING_END_OF_RESPONSE = re.compile(rf"(?:\s*{re.escape(_END_OF_RESPONSE)})+\s*$")
 _INTERNAL_PARTICIPANT_REF = re.compile(r"(?<!\w)participant_[0-9a-f]{10}(?!\w)", re.IGNORECASE)
 _INTERNAL_IMAGE_REF = re.compile(
@@ -86,20 +84,8 @@ _DELIVERY_STATE: ContextVar[DeliveryState | None] = ContextVar(
 )
 
 
-def _finite_or_default(value: float, default: float) -> float:
-    try:
-        normalized = float(value)
-    except (TypeError, ValueError):
-        return default
-    return normalized if math.isfinite(normalized) else default
-
-
 def _clamp_float(value: float, minimum: float, maximum: float) -> float:
     return min(maximum, max(minimum, value))
-
-
-def _tighten_int(value: int, hard_ceiling: int) -> int:
-    return min(hard_ceiling, max(0, int(value)))
 
 
 def normalize_delivery_limits(
@@ -113,67 +99,18 @@ def normalize_delivery_limits(
     max_total_text_chars: int,
     max_media_messages: int,
 ) -> DeliveryLimits:
-    """Clamp generation delivery settings to the immutable safety envelope."""
+    """Build generation delivery limits from the administrator's settings."""
 
-    minimum = _clamp_float(
-        _finite_or_default(
-            min_interval_seconds,
-            DEFAULT_DELIVERY_LIMITS.min_interval_seconds,
-        ),
-        _MIN_INTERVAL_HARD_FLOOR,
-        _MAX_INTERVAL_HARD_CEILING,
-    )
-    maximum = _clamp_float(
-        _finite_or_default(
-            max_interval_seconds,
-            DEFAULT_DELIVERY_LIMITS.max_interval_seconds,
-        ),
-        minimum,
-        _MAX_INTERVAL_HARD_CEILING,
-    )
-    default = _clamp_float(
-        _finite_or_default(
-            default_interval_seconds,
-            DEFAULT_DELIVERY_LIMITS.default_interval_seconds,
-        ),
-        minimum,
-        maximum,
-    )
-    total_chars = _tighten_int(
-        max_total_text_chars,
-        DEFAULT_DELIVERY_LIMITS.max_total_text_chars,
-    )
     return DeliveryLimits(
-        min_interval_seconds=minimum,
-        default_interval_seconds=default,
-        max_interval_seconds=maximum,
-        max_text_messages=_tighten_int(
-            max_text_messages,
-            DEFAULT_DELIVERY_LIMITS.max_text_messages,
-        ),
-        max_text_chars_per_message=min(
-            total_chars,
-            _tighten_int(
-                max_text_chars_per_message,
-                DEFAULT_DELIVERY_LIMITS.max_text_chars_per_message,
-            ),
-        ),
-        max_forward_nodes=_tighten_int(
-            max_forward_nodes,
-            DEFAULT_DELIVERY_LIMITS.max_forward_nodes,
-        ),
-        max_forward_chars_per_node=min(
-            total_chars,
-            _tighten_int(
-                max_forward_chars_per_node,
-                DEFAULT_DELIVERY_LIMITS.max_forward_chars_per_node,
-            ),
-        ),
-        max_total_text_chars=total_chars,
-        max_media_messages=_tighten_int(
-            max_media_messages,
-            DEFAULT_DELIVERY_LIMITS.max_media_messages,
-        ),
+        min_interval_seconds=min_interval_seconds,
+        default_interval_seconds=default_interval_seconds,
+        max_interval_seconds=max_interval_seconds,
+        max_text_messages=max_text_messages,
+        max_text_chars_per_message=max_text_chars_per_message,
+        max_forward_nodes=max_forward_nodes,
+        max_forward_chars_per_node=max_forward_chars_per_node,
+        max_total_text_chars=max_total_text_chars,
+        max_media_messages=max_media_messages,
     )
 
 
@@ -355,15 +292,16 @@ def normalize_delivery_delay(delay_seconds: object) -> float | None:
 
 
 def delivery_interval_seconds(limits: DeliveryLimits, delay_seconds: float | None = None) -> float:
-    target = limits.default_interval_seconds if delay_seconds is None else delay_seconds
-    return _clamp_float(target, limits.min_interval_seconds, limits.max_interval_seconds)
+    if delay_seconds is None:
+        return limits.default_interval_seconds
+    return _clamp_float(delay_seconds, limits.min_interval_seconds, limits.max_interval_seconds)
 
 
 async def wait_for_delivery(
     state: DeliveryState,
     delay_seconds: float | None = None,
 ) -> None:
-    """Wait until the requested, safely clamped inter-message interval elapses."""
+    """Wait until the administrator-configured inter-message interval elapses."""
 
     if state.last_delivery_at is None:
         return

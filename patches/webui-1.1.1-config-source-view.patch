@@ -1,0 +1,181 @@
+diff --git a/src/entari_plugin_webui/services/config_service.py b/src/entari_plugin_webui/services/config_service.py
+--- a/src/entari_plugin_webui/services/config_service.py
++++ b/src/entari_plugin_webui/services/config_service.py
+@@ -3,6 +3,7 @@
+ import asyncio
+ import hashlib
+ from collections.abc import Callable
++from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, TypedDict
+ 
+@@ -32,6 +33,50 @@
+ 
+ _save_lock = asyncio.Lock()
+ _etag_providers: list[tuple[object, Callable[[EntariConfig], str]]] = []
++_MISSING = object()
++
++
++@dataclass(frozen=True)
++class SectionSnapshot:
++    """One source identity; resolved values remain internal to schema projection."""
++
++    data: Any
++    resolved: Any
++    etag: str
++
++
++_section_readers: list[tuple[object, Callable[[str], SectionSnapshot]]] = []
++
++
++def install_section_reader(reader: Callable[[str], SectionSnapshot]) -> Callable[[], None]:
++    registration = (object(), reader)
++    _section_readers.append(registration)
++
++    def dispose() -> None:
++        for index, current in enumerate(_section_readers):
++            if current is registration:
++                del _section_readers[index]
++                return
++
++    return dispose
++
++
++def get_section_snapshot(section: str) -> SectionSnapshot:
++    if _section_readers:
++        return _section_readers[-1][1](section)
++    data = get_section(section)
++    return SectionSnapshot(data, data, get_etag())
++
++
++def get_section_view(section: str) -> dict[str, Any]:
++    try:
++        snapshot = get_section_snapshot(section)
++        defaults = get_form_defaults(section, resolved=snapshot.resolved)
++        return {"data": snapshot.data, "defaults": defaults, "etag": snapshot.etag}
++    except AppError:
++        raise
++    except Exception:
++        raise AppError(message="Configuration could not be read safely", code="config_read_failed", status=400) from None
+ 
+ 
+ def _unwrap(obj: Any) -> Any:
+@@ -175,33 +220,37 @@
+     return compute_etag(EntariConfig.instance)
+ 
+ 
+-def _effective(section: str) -> Any:
+-    cfg = EntariConfig.instance
++def _effective(section: str, resolved: Any = _MISSING) -> Any:
++    if resolved is _MISSING:
++        resolved = get_section_snapshot(section).resolved
+     if section == "basic":
+-        try:
+-            return config_model_dump(cfg.basic)
+-        except (AttributeError, TypeError):
+-            return cfg.basic if isinstance(cfg.basic, dict) else {}
++        return config_model_dump(config_model_validate(BasicConfig, resolved))
+     if section.startswith("plugins:"):
+         key = section[len("plugins:") :]
+         plug = _resolve_plugin(key)
+         if plug is None or plug.metadata is None or plug.metadata.config is None:
+-            return {}
+-        raw = read_section(cfg, section)
++            return None
++        raw = resolved
+         if not isinstance(raw, dict):
+-            return {}
++            return None
+         return config_model_dump(config_model_validate(plug.metadata.config, raw))
+-    return {}
+-
+-
+-def get_form_defaults(section: str) -> Any:
++    return None
++
++
++def get_form_defaults(section: str, *, resolved: Any = _MISSING) -> Any:
+     """Read-only display values from the authoritative model; raw code remains unchanged."""
++    effective = _effective(section, resolved)
++    if effective is None:
++        return {}
+     schema = get_schema_for_section(section)["schema"]
+-    return config_ops.safe_form_defaults(_effective(section), schema)
+-
+-
+-def strip_section_defaults(section: str, raw: Any, desired: Any) -> Any:
+-    return config_ops.strip_new_defaults(raw, desired, _effective(section), get_schema_for_section(section)["schema"])
++    return config_ops.safe_form_defaults(effective, schema)
++
++
++def strip_section_defaults(section: str, raw: Any, desired: Any, *, resolved: Any = _MISSING) -> Any:
++    effective = _effective(section, resolved)
++    if effective is None:
++        return desired
++    return config_ops.strip_new_defaults(raw, desired, effective, get_schema_for_section(section)["schema"])
+ 
+ 
+ def list_sections() -> dict[str, Any]:
+@@ -469,7 +518,7 @@
+     """Project only configured names and aliases; never return provider credentials."""
+     plug = _resolve_plugin("entari_plugin_llm") or _resolve_plugin("llm")
+     section = f"plugins:{plug.id}" if plug is not None else "plugins:llm"
+-    raw = read_section(EntariConfig.instance, section)
++    raw = get_section_snapshot(section).resolved
+     models = raw.get("models", []) if isinstance(raw, dict) else []
+     if not isinstance(models, list):
+         return []
+diff --git a/src/entari_plugin_webui/api/config.py b/src/entari_plugin_webui/api/config.py
+--- a/src/entari_plugin_webui/api/config.py
++++ b/src/entari_plugin_webui/api/config.py
+@@ -4,10 +4,8 @@
+ from pydantic import BaseModel
+ 
+ from ..services.config_service import (
+-    get_etag,
+-    get_form_defaults,
+     get_schema_for_section,
+-    get_section,
++    get_section_view,
+     list_sections,
+     report_to_dict,
+     update_section,
+@@ -33,7 +31,7 @@
+ 
+ @router.get("/{section}")
+ async def get_(section: str):
+-    return {"success": True, "section": section, "data": get_section(section), "defaults": get_form_defaults(section), "etag": get_etag()}
++    return {"success": True, "section": section, **get_section_view(section)}
+ 
+ 
+ @router.put("/{section}")
+@@ -43,6 +41,5 @@
+         "success": report.ok,
+         "message": "已保存" if report.ok else "部分配置未生效",
+         "apply": report_to_dict(report),
+-        "data": get_section(section),
+-        "etag": get_etag(),
++        **get_section_view(section),
+     }
+\ No newline at end of file
+diff --git a/src/entari_plugin_webui/api/plugins.py b/src/entari_plugin_webui/api/plugins.py
+--- a/src/entari_plugin_webui/api/plugins.py
++++ b/src/entari_plugin_webui/api/plugins.py
+@@ -5,7 +5,7 @@
+ 
+ from ..api.deps import require_auth
+ from ..services import market_service
+-from ..services.config_service import get_etag, get_section, report_to_dict
++from ..services.config_service import get_section_view, report_to_dict
+ from ..services.plugin_service import (
+     get_plugin,
+     list_plugins,
+@@ -90,6 +90,5 @@
+         "success": report.ok,
+         "message": "已保存" if report.ok else "部分配置未生效",
+         "apply": report_to_dict(report),
+-        "data": get_section(section),
+-        "etag": get_etag(),
++        **get_section_view(section),
+     }
+\ No newline at end of file

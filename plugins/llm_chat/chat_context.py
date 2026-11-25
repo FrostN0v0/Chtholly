@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 import litellm
 from arclet.entari import Image, Session, MessageChain
@@ -46,9 +46,12 @@ def serialize_user_turn(
     *,
     reply_to: ReplyContext | None = None,
     durable: bool = False,
+    source_time: Mapping[str, object] | None = None,
 ) -> str:
     """Serialize one user turn as unambiguous structured JSON data."""
     payload: dict[str, object] = {"speaker": user_name, "content": content}
+    if source_time is not None:
+        payload["source_time"] = dict(source_time)
     if reply_to is not None:
         payload["reply_to"] = _durable_reply(reply_to) if durable else reply_to
     if input_images:
@@ -200,7 +203,7 @@ async def build_multimodal_user_content(
     """Expose original references and attach actual pixels with source provenance."""
     inputs = current_image_inputs()
     views = inputs.input_views(session=session) if inputs is not None else []
-    cap = max(0, config.image_describe_max_per_message) if config.image_understanding_enabled else 0
+    cap = config.media.images.understanding.max_per_message if config.media.images.understanding.enabled else 0
     image_parts: list[dict[str, Any]] = []
     for offset, view in enumerate(views):
         ref = str(view["image_ref"])
@@ -218,7 +221,7 @@ async def build_multimodal_user_content(
                 {"type": "image_url", "image_url": {"url": raw_to_image_data_url(snapshot.data)}},
             ]
         )
-    if config.image_understanding_enabled:
+    if config.media.images.understanding.enabled:
         image_parts.extend(await _forward_image_content(config, session, forwarded_messages, warn, visual=True))
     views = inputs.input_views(session=session) if inputs is not None else []
     reply = reply_with_image_views(reply_to if reply_to is not None else collect_reply_context(session), views)
@@ -291,7 +294,7 @@ async def build_image_notes(
     inputs = current_image_inputs()
     if inputs is None:
         return []
-    cap = max(0, config.image_describe_max_per_message) if config.image_understanding_enabled else 0
+    cap = config.media.images.understanding.max_per_message if config.media.images.understanding.enabled else 0
     for offset, view in enumerate(inputs.input_views(session=session)):
         if offset < cap:
             try:
@@ -301,7 +304,7 @@ async def build_image_notes(
                 inputs.mark_observed(ref, description=description)
             except Exception as exc:
                 warn(f"image describe failed: {type(exc).__name__}")
-    if config.image_understanding_enabled:
+    if config.media.images.understanding.enabled:
         await _forward_image_content(config, session, forwarded_messages, warn, visual=False)
     return direct_image_notes(inputs.input_views(session=session))
 

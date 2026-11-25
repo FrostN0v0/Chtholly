@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 from dataclasses import dataclass
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from collections.abc import Callable
 
 from aiohttp import TCPConnector, ClientSession, ClientTimeout, DummyCookieJar
@@ -16,6 +16,7 @@ from ..core.types import JSONType
 from ..web.policy import WebAccessError, normalize_public_url
 from ._registration import register_tool
 from ..core.delivery import DeliveryError
+from ..core.image_origin import image_origin
 from ..prepared_media import prepare_media, ensure_media_capacity
 from ..core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
 from ..web.public_resolver import PublicResolver
@@ -51,8 +52,8 @@ def _normalize_inline_source(source: str) -> str:
     return f"base64://{''.join(source.split())}"
 
 
-async def fetch_public_media(source: str, *, max_bytes: int, timeout: float = 15.0) -> bytes:
-    """Fetch bounded bytes with public-only pinned DNS and validated redirects."""
+async def fetch_public_media(source: str, *, max_bytes: int, timeout: float = 15.0) -> tuple[bytes, str]:
+    """Fetch bounded bytes and the final hostname using pinned DNS and validated redirects."""
 
     try:
         current_url = normalize_public_url(source)
@@ -88,7 +89,7 @@ async def fetch_public_media(source: str, *, max_bytes: int, timeout: float = 15
                         body.extend(chunk)
                     if not body:
                         raise DeliveryError("Public media returned empty content")
-                    return bytes(body)
+                    return bytes(body), urlsplit(current_url).hostname or ""
             raise DeliveryError("Public media exceeded the redirect limit")
     except DeliveryError:
         raise
@@ -153,12 +154,15 @@ def register_prepare_external_media(
             raise DeliveryError("Media source is required")
         ensure_media_capacity(1, byte_count=0)
         candidate = source.strip()
+        origin = None
         if candidate.lower().startswith(("http://", "https://")):
-            data = await fetch_public_media(
+            data, hostname = await fetch_public_media(
                 candidate,
                 max_bytes=IMAGE_FETCH_MAX_BYTES if kind == "image" else _MAX_MEDIA_BYTES,
                 timeout=IMAGE_FETCH_TIMEOUT if kind == "image" else 15.0,
             )
+            if kind == "image":
+                origin = image_origin("web", site=hostname)
         elif kind == "image":
             data = await fetch_image_bytes(session, _normalize_inline_source(candidate))
             if not data:
@@ -173,6 +177,7 @@ def register_prepare_external_media(
             byte_count=len(data),
             tool_name="prepare_external_media",
             history_marker=markers[kind],
+            origin=origin,
         )
 
     return register_tool(dispatcher, prepare_external_media)

@@ -24,14 +24,16 @@ from utils.companion_core import ReflectionProposal, next_review_at
 
 from . import store, dialogue_store
 from .types import ReviewClaim, CompanionConflict
-from .models import CompanionMode, CompanionReview, CompanionContact
+from .models import ContactReview, CompanionContact
+from ..scope_policy_models import ScopePolicy
 from ..config import LLMChatConfig
 from ..models import AgentTurn, ChatScope, ContextSession, ScopePersonaSelection
 from .context import companion_limits
 from .accounts import AccountAvailability
 from .internal import settle_owned, run_reflection
 from .scope_kinds import bind_scope_channel
-from ..personality import persona_scope_lock, select_scope_persona, resolve_scope_persona
+from ..personality import persona_scope_lock, resolve_scope_persona
+from ..scope_policy_store import rebind_scope_persona
 from .participants import current_companion_participants
 from .opportunities import build_opportunity
 from ..channel_turns import participant_turn_active
@@ -179,14 +181,19 @@ class CompanionService(Service):
         self.wake()
 
     def interrupt_input(self, session: Session) -> None:
-        """Synchronously fence all old ideas for this addressed account/channel."""
+        """Fence review ideas and only the host opportunity, never member FIFO or ask."""
         key = _key(session.account)
         channel_id = str(session.channel.id)
         scope_key = (*key, channel_id)
         self._input_revisions[scope_key] = self._input_revisions.get(scope_key, 0) + 1
+        self.dialogues.fence_host_input(scope_key)
         for worker in tuple(self._workers.values()):
             if _key(worker.account) == key and worker.scope.channel_id == channel_id:
                 self._stop(worker)
+
+    async def settle_input_fence(self, session: Session) -> None:
+        """Drain the fenced opportunity's existing send settlement before real input."""
+        await self.dialogues.settle_host_input((*_key(session.account), str(session.channel.id)))
 
     async def cancel_scope(self, scope_id: int) -> None:
         worker = self._workers.get(scope_id)
@@ -235,11 +242,11 @@ class CompanionService(Service):
                     continue
                 if (context.purpose, turn.trigger_kind) == ("companion_reflection", "reflection"):
                     live = await db.scalar(
-                        select(CompanionReview.lease_token)
+                        select(ContactReview.lease_token)
                         .where(
-                            CompanionReview.scope_id == context.scope_id,
-                            CompanionReview.status == "active",
-                            CompanionReview.lease_deadline > moment,
+                            ContactReview.scope_id == context.scope_id,
+                            ContactReview.status == "active",
+                            ContactReview.lease_deadline > moment,
                         )
                         .limit(1)
                     )
@@ -264,22 +271,30 @@ class CompanionService(Service):
         async with get_session() as db:
             rows = (
                 await db.execute(
-                    select(CompanionMode.scope_id, CompanionMode.persona_key, ScopePersonaSelection.persona_key)
-                    .outerjoin(ScopePersonaSelection, ScopePersonaSelection.scope_id == CompanionMode.scope_id)
-                    .where(CompanionMode.mode == "companion")
+                    select(ScopePolicy.scope_id, ScopePolicy.persona_key, ScopePersonaSelection.persona_key)
+                    .outerjoin(ScopePersonaSelection, ScopePersonaSelection.scope_id == ScopePolicy.scope_id)
+                    .where(ScopePolicy.proactive_contact.is_(True))
                 )
             ).all()
         for scope_id, previous, selected in rows:
-            if previous == selected and selected in self.config.personas:
+            effective = selected if selected in self.config.persona.personas else self.config.persona.default_persona
+            invalid_selection = selected is not None and selected not in self.config.persona.personas
+            if previous == effective and not invalid_selection:
                 continue
-            worker = self._workers.get(scope_id)
-            if worker is not None:
-                self._stop(worker)
             async with persona_scope_lock(scope_id):
                 persona = await resolve_scope_persona(self.config, scope_id)
-                if selected != persona.key:
-                    await select_scope_persona(self.config, scope_id, persona.key)
-                await store.rebind_persona(scope_id, persona.key, now=self._clock())
+                policy = await store.get_scope_policy(scope_id, session_factory=get_session)
+                async with get_session() as db:
+                    selection = await db.get(ScopePersonaSelection, scope_id)
+                invalid_selection = selection is not None and selection.persona_key not in self.config.persona.personas
+                if policy.persona_key == persona.key and not invalid_selection:
+                    continue
+                worker = self._workers.get(scope_id)
+                if worker is not None:
+                    self._stop(worker)
+                await rebind_scope_persona(
+                    scope_id, persona.key, now=self._clock(), explicit_persona=invalid_selection,
+                )
 
     def _refresh_accounts(self) -> None:
         if self._accounts_provider is None:
@@ -299,11 +314,11 @@ class CompanionService(Service):
         if not self._owned_current(worker):
             return False
         if worker.review_committing:
-            mode = await store.get_mode(worker.scope.id)
-            if (mode.mode, mode.persona_key, mode.revision, mode.context_revision) != (
-                "companion",
+            mode = await store.get_scope_policy(worker.scope.id)
+            if (mode.proactive_contact, mode.persona_key, mode.revision, mode.context_revision) != (
+                True,
                 worker.review.persona_key,
-                worker.review.mode_revision,
+                worker.review.policy_revision,
                 worker.review.context_revision,
             ):
                 return False
@@ -351,7 +366,7 @@ class CompanionService(Service):
                 return
             self._refresh_accounts()
             limits = companion_limits(self.config)
-            lease_seconds = min(3600, max(180, math.ceil(limits.request_timeout) + 120))
+            lease_seconds = max(180, math.ceil(limits.request_timeout) + 120)
             for mode in due:
                 if capacity <= 0 or self._closed:
                     break
@@ -429,7 +444,7 @@ class CompanionService(Service):
                 decision.set("interrupted", "participant_active", at=self._clock())
                 return
             if not await self._review_current(worker):
-                decision.set("blocked", "mode_changed", at=self._clock())
+                decision.set("blocked", "policy_changed", at=self._clock())
                 raise CompanionConflict("Companion reflection was revoked before generation")
             if not await self._availability.online(worker.account):
                 decision.set("blocked", "account_unavailable", at=self._clock())
@@ -454,16 +469,17 @@ class CompanionService(Service):
             if not isinstance(proposal, ReflectionProposal):
                 raise TypeError("Companion reflection must return a validated ReflectionProposal")
             if not await self._review_current(worker):
-                decision.set("blocked", "mode_changed", at=self._clock())
+                decision.set("blocked", "policy_changed", at=self._clock())
                 raise CompanionConflict("Companion reflection changed before state commit")
             committed_at = self._clock()
             worker.review_committing = True
-            review_finished = await store.finish_review(
+            committed = await store.finish_review(
                 claim,
                 proposal,
                 now=committed_at,
                 next_review_at=next_review_at(committed_at, proposal.review_after_minutes, limits=limits),
             )
+            review_finished = committed is not None
             if not review_finished:
                 decision.set("blocked", "state_not_committed", at=self._clock())
                 return
@@ -473,20 +489,20 @@ class CompanionService(Service):
             if proposal.contact is None:
                 decision.set("not_proposed", "no_contact_proposed", at=self._clock())
                 return
-            current = await store.get_mode(claim.scope_id)
-            if (current.mode, current.persona_key, current.revision, current.context_revision) != (
-                "companion",
+            current = await store.get_scope_policy(claim.scope_id)
+            if (current.proactive_contact, current.persona_key, current.revision, current.context_revision) != (
+                True,
                 claim.persona_key,
-                claim.mode_revision,
+                claim.policy_revision,
                 claim.context_revision,
             ):
-                decision.set("blocked", "mode_changed", at=self._clock())
+                decision.set("blocked", "policy_changed", at=self._clock())
                 return
             queued = await self.dialogues.offer_opportunity(
                 claim.scope_id,
-                build_opportunity(claim, proposal.contact),
+                build_opportunity(committed, proposal.contact),
                 session=native_session,
-                key=claim.lease_token,
+                key=committed.review_ref,
             )
             decision.set(
                 "queued" if queued else "blocked",
@@ -528,22 +544,22 @@ class CompanionService(Service):
                 await settle_owned(audit_decision())
 
     async def record_chat(self, session: Session, prepared: PreparedAgentTurn) -> None:
-        """Record only completed native ordinary-chat feedback under its captured mode."""
+        """Record completed actual-author evidence under the captured scope policy."""
         access = prepared.agent_access
         participants = current_companion_participants()
         if (
             self._closed
-            or prepared.conversation_mode != "companion"
+            or not prepared.scope_policy.proactive_contact
             or (access.trigger_kind != "message" and participants is None)
             or not access.turn_id
         ):
             return
         async with persona_scope_lock(access.scope_id):
-            current = await store.get_mode(access.scope_id)
-            if (current.mode, current.persona_key, current.revision) != (
-                "companion",
+            current = await store.get_scope_policy(access.scope_id)
+            if (current.proactive_contact, current.persona_key, current.revision) != (
+                True,
                 prepared.persona.key,
-                prepared.companion_revision,
+                prepared.scope_policy.revision,
             ):
                 return
             async with get_session() as db:
@@ -578,14 +594,14 @@ class CompanionService(Service):
                     display_name=display_name,
                     turn_id=access.turn_id,
                     now=self._clock(),
-                    expected_revision=prepared.companion_revision,
+                    expected_revision=prepared.scope_policy.revision,
                 )
         if member is not None:
-            current = await store.get_mode(access.scope_id)
+            current = await store.get_scope_policy(access.scope_id)
             worker = self._workers.get(access.scope_id)
             if worker is not None:
                 claim = worker.review
-                if (claim.persona_key, claim.mode_revision, claim.context_revision) != (
+                if (claim.persona_key, claim.policy_revision, claim.context_revision) != (
                     current.persona_key,
                     current.revision,
                     current.context_revision,
@@ -639,6 +655,9 @@ class CompanionService(Service):
                 self._accounts_provider = lambda: manager.get_component("entari.service").accounts.values()
         async with self.stage("blocking"):
             await database.status.wait_for("blocking")
+            from ..agent_runtime import initialize_agent_store
+
+            await initialize_agent_store()
             await self.start()
             await manager.status.wait_for_sigexit()
         async with self.stage("cleanup"):

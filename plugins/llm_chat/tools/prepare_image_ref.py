@@ -7,6 +7,7 @@ from arclet.letoderea import Subscriber
 from arclet.entari.plugin.model import PluginDispatcher
 
 from ..core.types import JSONType
+from ..core.image_origin import image_origin
 from ..image_inputs import ImageInputError, current_image_inputs
 from ._registration import register_tool
 from ..prepared_media import prepare_media, ensure_media_capacity
@@ -41,6 +42,8 @@ def register_prepare_image_ref(dispatcher: PluginDispatcher[JSONType]) -> Subscr
             history_marker="[发送了图片]",
             image_ref=snapshot.image_ref,
             resource_ref=snapshot.resource_ref,
+            origin=image_origin("original"),
+            no_save=snapshot.no_save,
         )
 
     return register_tool(dispatcher, prepare_image_ref)

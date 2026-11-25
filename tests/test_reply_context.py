@@ -146,7 +146,7 @@ async def test_failed_direct_and_ready_self_reply_keep_independent_pixels_and_au
     cast(SimpleNamespace, session).download = download
     monkeypatch.setattr(chat_context, "describe_image_bytes", describe)
     inputs = ImageInputs(attachment_root=tmp_path)
-    config = LLMChatConfig(image_describe_max_per_message=2)
+    config = LLMChatConfig(media={'images': {'understanding': {'max_per_message': 2}}})
     warnings: list[str] = []
     try:
         with image_inputs_scope(inputs):
@@ -227,7 +227,7 @@ async def test_acquired_but_unobserved_pixels_are_not_claimed_as_model_input(tmp
             register_message_image_inputs(session, inputs)
             await capture_user_input_images(session, inputs)
             content, stored = await build_multimodal_user_content(
-                LLMChatConfig(image_understanding_enabled=False),
+                LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}),
                 session,
                 "Alice",
                 "Current question",
@@ -300,7 +300,10 @@ async def test_inspected_quoted_pixels_keep_snapshot_attribution_at_continuation
             inputs.queue_inspection(snapshot)
             messages = []
             append_inspected_images(messages)
-            label = json.loads(messages[0].content[1]["text"])
+            descriptions = [json.loads(line) for line in messages[0].content.splitlines() if line.startswith("{")]
+            label = next(item for item in descriptions if item["image_ref"] == snapshot.image_ref)
+            assert messages[0].images[0].content == snapshot.data
+            assert messages[0].images[0].mime_type == snapshot.mime
             assert label["image_ref"] == snapshot.image_ref
             assert label["speaker_role"] == "assistant"
             assert label["message_context"] == "reply_to"

@@ -7,6 +7,7 @@ ENV UV_PYTHON_DOWNLOADS=never UV_LINK_MODE=copy UV_NO_PROGRESS=1
 COPY pyproject.toml uv.lock ./
 # Only the trusted collector's mandatory patched distributions enter this context.
 COPY vendor/entari/ vendor/entari/
+COPY vendor/launart/ vendor/launart/
 COPY vendor/webui/ vendor/webui/
 COPY vendor/htmlrender/ vendor/htmlrender/
 COPY vendor/llm/ vendor/llm/
@@ -40,16 +41,18 @@ LABEL org.chtholly.workshop.protocol="1" \
       org.chtholly.workshop.base="${BASE_IMAGE}"
 COPY --from=dependencies /opt/workshop/.venv /opt/workshop/.venv
 COPY --from=dependencies /opt/workshop/browsers /opt/workshop/browsers
-# Use the same immutable Debian snapshot for Chromium libraries and local fonts.
+# Keep the snapshot's font version while avoiding its unavailable archive route.
+ADD --checksum=sha256:6afd9014550e04b58bccf64b94f92ae1dbfd8018489b92de835408970234c24c \
+    https://deb.debian.org/debian/pool/main/f/fonts-inter/fonts-inter_4.0~beta7+ds-1_all.deb /tmp/fonts-inter.deb
 RUN rm -f /etc/apt/sources.list.d/debian.sources && \
     printf 'deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/20260901T000000Z bookworm main\n' > /etc/apt/sources.list && \
     apt-get -o Acquire::Check-Valid-Until=false update && \
-    apt-get install --no-install-recommends -y ca-certificates fontconfig fonts-inter fonts-noto-cjk \
+    apt-get install --no-install-recommends -y ca-certificates fontconfig /tmp/fonts-inter.deb fonts-noto-cjk \
       libasound2 libatk-bridge2.0-0 libatk1.0-0 libatspi2.0-0 libcairo2 libcups2 \
       libdbus-1-3 libdrm2 libgbm1 libglib2.0-0 libnspr4 libnss3 libpango-1.0-0 \
       libx11-6 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxkbcommon0 \
       libxrandr2 && \
-    fc-cache -f && rm -rf /var/lib/apt/lists/*
+    fc-cache -f && rm -rf /var/lib/apt/lists/* /tmp/fonts-inter.deb
 COPY worker/ /opt/workshop/worker/
 # Runtime enforces a read-only root filesystem; copied files remain root-owned.
 RUN mkdir /workspace && chmod 0755 /workspace

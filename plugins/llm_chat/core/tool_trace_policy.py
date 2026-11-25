@@ -32,7 +32,7 @@ ToolStatus = Literal["succeeded", "pending", "failed", "rejected", "cancelled"]
 ToolEffect = Literal["observed", "confirmed", "partial", "none", "unknown"]
 
 _DELIVERY_TOOLS = {"send_msg", "call_plugin", "ask"}
-_CONTROL_TOOLS = {"companion_dialogue"}
+_CONTROL_TOOLS = {"finish_turn"}
 _PREPARATION_TOOLS = {
     "edit_image",
     "generate_image",
@@ -49,6 +49,9 @@ _PREPARATION_TOOLS = {
     "synthesize_speech",
 }
 _OBSERVATION_TOOLS = {
+    "list_capabilities",
+    "get_skill_instructions",
+    "get_skill_reference",
     "get_channel_avatar",
     "inspect_image",
     "find_channel_participants",

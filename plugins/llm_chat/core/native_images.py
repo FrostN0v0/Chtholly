@@ -153,16 +153,13 @@ def _provider_message_images(response: object) -> Sequence[object]:
 
 
 def extract_native_images(response: object) -> tuple[AgnoImage, ...]:
-    """Extract safe images from Agno run output or a direct LiteLLM response."""
+    """Extract safe images from public native output or a raw provider response."""
 
     cached = _read(response, "_llm_chat_native_images")
     if isinstance(cached, tuple) and all(isinstance(image, AgnoImage) for image in cached):
         return cached
 
     candidates: list[object] = []
-    run_output = _read(response, "_run_output")
-    if run_output is not _MISSING and run_output is not None:
-        candidates.extend(_iter_values(_read(run_output, "images")))
     candidates.extend(_iter_values(_read(response, "images")))
     candidates.extend(_provider_message_images(response))
 

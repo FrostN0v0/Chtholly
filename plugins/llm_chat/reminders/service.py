@@ -358,7 +358,7 @@ class ReminderService(Service):
             ):
                 try:
                     try:
-                        model_name = pin_main_model(get_model_config(turn_config.model, channel.id)).name
+                        model_name = pin_main_model(get_model_config(turn_config.chat.model, channel.id)).name
                     except Exception as exc:
                         _LOGGER.warning(f"reminder model resolution failed: {type(exc).__name__}")
                         failure = "model_unavailable"

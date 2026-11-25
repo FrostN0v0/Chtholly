@@ -19,9 +19,9 @@ async def read_channel_context(
     get_perception: PerceptionProvider = get_channel_perception,
 ) -> ChannelContextSnapshot | None:
     """Read before the real trigger; never widen a missing anchor to current history."""
-    if not config.channel_context_enabled or session.channel.type == ChannelType.DIRECT:
+    if not config.context.channel.enabled or session.channel.type == ChannelType.DIRECT:
         return None
-    count = config.channel_context_messages
+    count = config.context.channel.messages
     message = getattr(session.event, "message", None)
     anchor = str(getattr(message, "id", "") or "")
     if not anchor:

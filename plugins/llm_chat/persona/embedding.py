@@ -47,12 +47,12 @@ def extract_embedding(response: object) -> list[float]:
 
 async def _embed_multimodal(config: LLMChatConfigLike, text: str) -> list[float]:
     """Call Ark's multimodal endpoint; vision models reject plain /embeddings."""
-    model = config.memory_embedding_model.split("/", 1)[-1]
-    url = config.memory_embedding_base_url.rstrip("/") + "/embeddings/multimodal"
+    model = config.memory.embedding.model.split("/", 1)[-1]
+    url = config.memory.embedding.base_url.rstrip("/") + "/embeddings/multimodal"
     async with httpx.AsyncClient(timeout=20.0) as client:
         response = await client.post(
             url,
-            headers={"Authorization": f"Bearer {config.memory_embedding_api_key}"},
+            headers={"Authorization": f"Bearer {config.memory.embedding.api_key}"},
             json={"model": model, "input": [{"type": "text", "text": text}]},
         )
         response.raise_for_status()
@@ -70,22 +70,22 @@ async def embed_text(config: LLMChatConfigLike, text: str) -> list[float] | None
     """Return an embedding or None; embedding failures never block replies."""
     global _missing_embedding_key_warned
 
-    if not config.memory_enabled or not text.strip():
+    if not config.memory.enabled or not text.strip():
         return None
-    if _MULTIMODAL_MARKER in config.memory_embedding_model and not (config.memory_embedding_api_key or "").strip():
+    if _MULTIMODAL_MARKER in config.memory.embedding.model and not (config.memory.embedding.api_key or "").strip():
         if not _missing_embedding_key_warned:
             _LOGGER.warning("embedding skipped: memory_embedding_api_key is required for multimodal embedding model")
             _missing_embedding_key_warned = True
         return None
     try:
-        if _MULTIMODAL_MARKER in config.memory_embedding_model:
+        if _MULTIMODAL_MARKER in config.memory.embedding.model:
             embedding = await _embed_multimodal(config, text)
         else:
             response = await litellm.aembedding(
-                model=config.memory_embedding_model,
+                model=config.memory.embedding.model,
                 input=[text],
-                api_key=config.memory_embedding_api_key,
-                api_base=config.memory_embedding_base_url,
+                api_key=config.memory.embedding.api_key,
+                api_base=config.memory.embedding.base_url,
                 encoding_format="float",
             )
             embedding = extract_embedding(response)

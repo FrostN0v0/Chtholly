@@ -1,14 +1,5 @@
 """Shared import-safe helpers for llm_chat tool implementations."""
 
-from collections.abc import Sequence
-
-
-def is_command_allowed(command_line: str, allowed_commands: Sequence[str]) -> tuple[bool, str]:
-    """Return whether a command head is explicitly whitelisted."""
-    head = command_line.split(maxsplit=1)[0] if command_line.strip() else ""
-    return bool(head and head in allowed_commands), head
-
-
 def _sentence_truncate(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
@@ -38,4 +29,4 @@ def audio_mime_type(suffix: str) -> str:
     }.get(normalized, "application/octet-stream")
 
 
-__all__ = ["audio_mime_type", "truncate_for_tts", "is_command_allowed"]
+__all__ = ["audio_mime_type", "truncate_for_tts"]

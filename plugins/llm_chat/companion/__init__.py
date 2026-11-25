@@ -1,8 +1,7 @@
 """Opt-in autonomous companion persistence; importing registers only additive tables."""
 
 from .store import (
-    get_mode,
-    set_mode,
+    get_scope_policy,
     due_scopes,
     fail_review,
     record_chat,
@@ -14,7 +13,6 @@ from .store import (
     recover_stale,
     renew_contact,
     finish_contact,
-    rebind_persona,
     load_reflection,
     record_receipts,
     register_member,
@@ -27,7 +25,8 @@ from .store import (
 from .types import (
     ReviewClaim,
     ContactClaim,
-    ModeSnapshot,
+    ScopePolicySnapshot,
+    CommittedReview,
     CompanionError,
     MemberSnapshot,
     CompanionConflict,
@@ -35,6 +34,7 @@ from .types import (
     CompanionCorruptState,
 )
 from .models import (
+    ContactReview,
     CompanionLife,
     CompanionMode,
     CompanionMember,
@@ -59,7 +59,9 @@ __all__ = [
     "CompanionError",
     "ContactClaim",
     "MemberSnapshot",
-    "ModeSnapshot",
+    "ScopePolicySnapshot",
+    "CommittedReview",
+    "ContactReview",
     "ReflectionSnapshot",
     "ReviewClaim",
     "bind_contact_turn",
@@ -70,18 +72,16 @@ __all__ = [
     "fail_review",
     "finish_contact",
     "finish_review",
-    "get_mode",
+    "get_scope_policy",
     "initialize_store",
     "load_reflection",
     "read_companion_context",
     "read_contact_history",
     "read_members",
-    "rebind_persona",
     "record_chat",
     "record_receipts",
     "record_transport_started",
     "recover_stale",
     "register_member",
     "renew_contact",
-    "set_mode",
 ]

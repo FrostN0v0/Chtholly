@@ -19,6 +19,8 @@ ADMIN_ONLY_EVENT_TYPES = frozenset(
         "turn_timing",
         "message_delivery",
         "persona_state",
+        "memory_extraction",
+        "scope_policy",
         "relationship_evaluation",
         "response_decision",
         "companion_trigger",

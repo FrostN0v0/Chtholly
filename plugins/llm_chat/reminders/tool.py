@@ -92,11 +92,6 @@ class CancelReminder(_StrictModel):
     reason: str = Field(default="cancelled_by_user", max_length=1000)
 
 
-class ReminderPreferences(_StrictModel):
-    action: Literal["preferences"]
-    enabled: bool
-
-
 class ResolveReminder(_StrictModel):
     action: Literal["resolve"]
     task_ref: str | None = Field(default=None, max_length=300)
@@ -116,7 +111,7 @@ class ResolveReminder(_StrictModel):
 
 
 ReminderRequest = Annotated[
-    CreateReminder | ListReminders | UpdateReminder | CancelReminder | ReminderPreferences | ResolveReminder,
+    CreateReminder | ListReminders | UpdateReminder | CancelReminder | ResolveReminder,
     Field(discriminator="action"),
 ]
 REMINDER_REQUEST_ADAPTER = TypeAdapter(ReminderRequest)
@@ -580,27 +575,6 @@ async def _cancel(owner: BoundReminderOwner, request: CancelReminder) -> dict[st
     return _task_payload(cancelled, effect="confirmed")
 
 
-async def _preferences(owner: BoundReminderOwner, request: ReminderPreferences) -> dict[str, JSONType]:
-    if owner.access.trigger_kind == "scheduled":
-        raise DeliveryRejected("scheduled generations may not change reminder preferences")
-    operation_id = current_tool_execution_ref()
-    if not operation_id:
-        raise DeliveryRejected("reminder durable effects require a tracked tool execution")
-    try:
-        preference = await store.set_preference(
-            operation_id=operation_id,
-            account_id=owner.account_id,
-            unified_user_id=owner.unified_user_id,
-            enabled=request.enabled,
-        )
-    except Exception as exc:
-        raise DeliveryRejected(str(exc)) from None
-    return {
-        "status": "enabled" if preference.enabled else "disabled",
-        "effect": "confirmed",
-    }
-
-
 async def _resolve(owner: BoundReminderOwner, request: ResolveReminder) -> dict[str, JSONType]:
     task_ref = request.task_ref or owner.access.reminder_task_ref or ""
     task = await _owned_task(owner, task_ref)
@@ -649,9 +623,9 @@ async def reminder(session: Session, request: ReminderRequestBody) -> str:
 
     Choose create for the current user's future work or a concrete follow-up appropriate to the conversation.
     No fixed reminder phrase or repeated permission is required; do not turn every casual future remark into
-    a task. In companion mode, reminders can complement regular reflections with a proactive conversation at
-    a chosen time when this turn has reminder access. Use list, update, cancel and preferences for the current
-    user's tasks; resolve only the current scheduled task. Times must be future ISO-8601 with an explicit UTC
+    a task. Explicitly delegated reminders are independent of autonomous contact preferences.
+    Use list, update and cancel for the current user's tasks; resolve only the current scheduled task.
+    Times must be future ISO-8601 with an explicit UTC
     offset matching the IANA timezone. Respect contact preferences and existing destination permissions.
     Claim arrangement only after create returns a confirmed result.
     """
@@ -667,8 +641,6 @@ async def reminder(session: Session, request: ReminderRequestBody) -> str:
         payload = await _update(owner, parsed)
     elif isinstance(parsed, CancelReminder):
         payload = await _cancel(owner, parsed)
-    elif isinstance(parsed, ReminderPreferences):
-        payload = await _preferences(owner, parsed)
     elif isinstance(parsed, ResolveReminder):
         payload = await _resolve(owner, parsed)
     else:
@@ -690,7 +662,6 @@ __all__ = [
     "ReminderRequestBody",
     "ListReminders",
     "REMINDER_REQUEST_ADAPTER",
-    "ReminderPreferences",
     "ReminderRequest",
     "ResolveReminder",
     "UpdateReminder",

@@ -19,7 +19,7 @@ def register_web_search(
 
     async def web_search(query: str) -> WebSearchData:
         consume_llm_chat_web_access("web_search")
-        data = await runtime.get_client().search(query, max_results=runtime.config.web_search_max_results)
+        data = await runtime.get_client().search(query, max_results=runtime.config.web.search_max_results)
         runtime.log_info(f"web_search returned {len(data['results'])} results")
         return data
 

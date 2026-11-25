@@ -25,7 +25,6 @@ from arclet.entari.plugin import (
     unload_plugin_async,
 )
 from arclet.letoderea.utils import set_event_loop
-from arclet.entari.localdata import local_data
 from arclet.entari.plugin.service import plugin_service
 from graia.amnesia.builtins.memcache import MemcacheService
 
@@ -283,7 +282,6 @@ class Acceptance:
                 manager.add_component(plugin_service)
                 manager.add_component(AiohttpClientService())
                 manager.add_component(MemcacheService())
-                manager.add_component(local_data)
 
         app = IsolatedEntari.from_config(EntariConfig.load(config_path))
         self.manager.add_component(app)

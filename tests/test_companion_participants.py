@@ -8,11 +8,10 @@ from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
-from companion_helpers import NOW, scope, config, native_rows
+from companion_helpers import NOW, scope, config, native_rows, set_policy
 
 from plugins.llm_chat import (
     identity as identity_state,
-    agent_admin,
     agent_events,
     context_builder,
     session_handoff,
@@ -26,25 +25,22 @@ from plugins.llm_chat.models import (
     UserMemory,
     UserRelation,
     UserProfileFact,
-    RelationshipEvidence,
 )
 from plugins.llm_chat.persona import memory_context
 from plugins.llm_chat.identity import ChatIdentity
 from plugins.llm_chat.companion import store, observations
-from plugins.llm_chat.core.eval import parse_eval_response
+from plugins.llm_chat.memory.extraction import parse_extraction_response
 from plugins.llm_chat.image_inputs import ImageInputs
-from plugins.llm_chat.relationships import evidence, evaluation_store
-from utils.relationship_core.models import AXIS_KEYS
-from utils.relationship_core.policy import read_emotions
+from plugins.llm_chat.memory import evidence, store as extraction_store
+from plugins.llm_chat.memory.models import MemoryEvidence
 from plugins.llm_chat.companion.types import CompanionConflict
 from plugins.llm_chat.core.user_turns import derive_speaker_id, project_event_user_content
 from plugins.llm_chat.session_manager import BaselineFingerprint
-from plugins.llm_chat.agent_event_view import project_relationship_views
 from plugins.llm_chat.companion.models import CompanionChatEvidence
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 from plugins.llm_chat.companion.context import companion_limits
-from plugins.llm_chat.companion.evidence import member_input_text, eligible_member_inputs
-from plugins.llm_chat.relationships.types import RelationshipConflict
+from plugins.llm_chat.participant_evidence import member_input_text, eligible_member_inputs
+from plugins.llm_chat.memory.types import MemoryConflict
 from plugins.llm_chat.companion.state_store import validate_evidence
 from plugins.llm_chat.companion.participants import CompanionParticipantRegistry, companion_participants_scope
 
@@ -69,6 +65,24 @@ async def _prepare(session, identity, settings):
         tool_schemas=(),
         is_operator=True,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["directed", "followup", "ambient"])
+async def test_new_scope_turn_admission_uses_configured_participation_default(
+    companion_db, native_transport, mode,
+):
+    native_scope = await scope(companion_db)
+    settings = config(participation={"default_mode": mode})
+    prepared = await _prepare(
+        native_transport.session(),
+        ChatIdentity("alice-unified", "Alice", ""),
+        settings,
+    )
+    policy = await store.get_scope_policy(native_scope.id)
+    assert policy.participation == mode
+    assert policy.proactive_contact is False
+    await _finish(prepared)
 
 
 async def _finish(prepared, registry=None, *, confirmed=True):
@@ -110,14 +124,14 @@ async def test_native_shared_prepare_projects_every_author_and_learns_only_their
     monkeypatch,
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", persona_key="alpha", now=NOW)
     alice = native_transport.session(content="Alice's own concern", message="alice-source")
     bob = native_transport.session(user="platform-bob", content="Bob's own answer", message="bob-source")
     identities = (
         ChatIdentity("alice-unified", "Same name", "participant-alice"),
         ChatIdentity("bob-unified", "Same name", "participant-bob"),
     )
-    settings = config(memory_enabled=True)
+    settings = config(memory={'enabled': True})
 
     embedding_queries = []
 
@@ -126,7 +140,7 @@ async def test_native_shared_prepare_projects_every_author_and_learns_only_their
         return {"Alice's own concern": [1.0, 0.0], "Bob's own answer": [0.0, 1.0]}[query]
 
     monkeypatch.setattr(memory_context, "embed_text", embed_query)
-    monkeypatch.setattr(evaluation_store, "get_session", companion_db.factory)
+    monkeypatch.setattr(extraction_store, "get_session", companion_db.factory)
     async with companion_db.factory() as db, db.begin():
         for identity, trust, fact, memory, embedding in zip(
             identities,
@@ -186,10 +200,13 @@ async def test_native_shared_prepare_projects_every_author_and_learns_only_their
         assert "Bob likes carpentry" not in snapshot[0]["profile"]
         assert "Bob likes carpentry" in snapshot[1]["profile"]
         assert "Alice likes astronomy" not in snapshot[1]["profile"]
-        assert snapshot[0]["relationship"]["axes"]["trust"] == 11.0
-        assert snapshot[1]["relationship"]["axes"]["trust"] == 77.0
-        assert snapshot[0]["relevant_memories"] == "Alice watched a comet"
-        assert snapshot[1]["relevant_memories"] == "Bob built a table"
+        assert all("relationship" not in item for item in snapshot)
+        alice_memory = json.loads(snapshot[0]["relevant_memories"])
+        bob_memory = json.loads(snapshot[1]["relevant_memories"])
+        assert alice_memory["text"] == "Alice watched a comet"
+        assert bob_memory["text"] == "Bob built a table"
+        assert alice_memory["temporal_kind"] == bob_memory["temporal_kind"] == "unknown"
+        assert alice_memory["source_evidence"] == bob_memory["source_evidence"] == []
         assert embedding_queries[:2] == ["Alice's own concern", "Bob's own answer"]
         assert not prepared.agent_access.is_operator
         assert prepared.agent_access.raw_user_text == ""
@@ -224,19 +241,15 @@ async def test_native_shared_prepare_projects_every_author_and_learns_only_their
         }
     turn_id = prepared.agent_access.turn_id
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 2
     )
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 0
     )
     async with companion_db.factory() as db:
-        jobs = (await db.scalars(select(RelationshipEvidence).where(RelationshipEvidence.turn_id == turn_id))).all()
+        jobs = (await db.scalars(select(MemoryEvidence).where(MemoryEvidence.turn_id == turn_id))).all()
         turn = await db.get(AgentTurn, turn_id)
         context_session = await db.get(session_manager.ContextSession, turn.session_id)
     payloads = {job.user_id: json.loads(job.payload_json) for job in jobs}
@@ -244,42 +257,20 @@ async def test_native_shared_prepare_projects_every_author_and_learns_only_their
     assert payloads[identities[1].user_id]["user"] == "Bob's own answer"
     assert "Third person's" not in json.dumps(payloads)
     assert len(await native_rows(companion_db, AgentTurn)) == 1
-    batch = await evaluation_store.claim_evaluation(
-        identities[1].user_id, native_scope.channel_id, batch_size=4, model="test"
-    )
-    result = parse_eval_response(
-        json.dumps(
-            {
-                "deltas": {name: 4.0 if name == "trust" else 0.0 for name in AXIS_KEYS},
-                "description": "Bob's own interaction",
-                "impression": "Attentive",
-                "emotions": [],
-                "processed_turn_ids": list(batch.turn_ids),
-                "profile_patches": [],
-                "memory_items": [],
-            }
-        ),
+    batch = await extraction_store.claim_memory_extraction(identities[1].user_id, native_scope.channel_id, batch_size=4, model="test")
+    result = parse_extraction_response(
+        json.dumps({"processed_turn_ids": list(batch.turn_ids), "profile_patches": [], "memory_items": []}),
         expected_turn_ids=batch.turn_ids,
-        previous_emotions=read_emotions(batch.before["emotions"]),
-        now=time.time(),
     )
     assert result is not None
-    await evaluation_store.commit_evaluation(batch, result)
+    await extraction_store.commit_memory_extraction(batch, result)
     async with companion_db.factory() as db:
         assert (await db.get(UserRelation, (identities[0].user_id, native_scope.channel_id))).trust == 11.0
-        assert (await db.get(UserRelation, (identities[1].user_id, native_scope.channel_id))).trust == 81.0
-        assert (await db.get(RelationshipEvidence, (turn_id, identities[0].user_id))).status == "pending"
-        assert (await db.get(RelationshipEvidence, (turn_id, identities[1].user_id))).status == "processed"
-    monkeypatch.setattr(agent_admin, "get_session", companion_db.factory)
-    views = project_relationship_views(await agent_events.load_turn_events(turn_id))
-    assert views["relationship_evaluation"] is None
-    assert {item["subject_user_id"] for item in views["relationship_evaluations"]} == {
-        identity.user_id for identity in identities
-    }
-    links = await agent_admin.AgentAdminService(settings, [])._relationship_evidence_turns(turn, views)
-    assert {(item["turn_id"], item["owner_user_id"], item["subject_user_id"]) for item in links} == {
-        (turn_id, identity.user_id, identity.user_id) for identity in identities
-    }
+        assert (await db.get(UserRelation, (identities[1].user_id, native_scope.channel_id))).trust == 77.0
+        assert (await db.get(MemoryEvidence, (turn_id, identities[0].user_id))).status == "pending"
+        assert (await db.get(MemoryEvidence, (turn_id, identities[1].user_id))).status == "processed"
+    events = await agent_events.load_turn_events(turn_id)
+    assert not any(event.event_type == "relationship_evaluation" for event in events)
     for session, identity in ((alice, identities[0]), (bob, identities[1])):
         await store.record_chat(
             native_scope.id,
@@ -350,7 +341,7 @@ async def test_native_shared_prepare_projects_every_author_and_learns_only_their
 @pytest.mark.asyncio
 async def test_silent_ambient_observation_never_creates_member_evidence(companion_db, native_transport):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", persona_key="alpha", now=NOW)
     session = native_transport.session(content="Ambient observation", message="ambient-only")
     identity = ChatIdentity("ambient-member", "Ambient", "participant-ambient")
     registry = CompanionParticipantRegistry(config(), session, identity)
@@ -361,12 +352,10 @@ async def test_silent_ambient_observation_never_creates_member_evidence(companio
         await _finish(prepared, registry, confirmed=False)
         assert registry.evidence_members() == ()
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=prepared.agent_access.turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=prepared.agent_access.turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 0
     )
-    assert await native_rows(companion_db, RelationshipEvidence) == []
+    assert await native_rows(companion_db, MemoryEvidence) == []
     with pytest.raises(CompanionConflict, match="no eligible input"):
         await store.record_chat(
             native_scope.id,
@@ -448,7 +437,7 @@ async def test_channel_opportunity_without_human_identity_never_creates_empty_me
     companion_db, native_transport
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", persona_key="alpha", now=NOW)
     prepared = await agent_turn_setup.prepare_autonomous_agent_turn(
         config(),
         native_transport.session(),
@@ -492,14 +481,14 @@ async def test_registry_keeps_root_authority_and_detaches_read_only_snapshots(co
     registry = CompanionParticipantRegistry(config(), alice, identity)
     registry.bind_scope(native_scope.scope_ref)
     returned = await registry.register_input(alice, identity, own_text="Own words", directed=True)
-    returned["relationship"]["axes"]["trust"] = -999
+    returned["profile"] = "Untrusted detached edit"
     snapshot = registry.snapshot()
-    snapshot[0]["relationship"]["axes"]["trust"] = -888
-    assert registry.snapshot()[0]["relationship"]["axes"]["trust"] == 30.0
+    snapshot[0]["profile"] = "Another detached edit"
+    assert registry.snapshot()[0]["profile"] not in {returned["profile"], snapshot[0]["profile"]}
     assert "participant_ref" not in registry.snapshot()[0]
     assert "evidence_turn_ids" not in json.dumps(registry.snapshot())
     assert "271828" not in json.dumps(registry.snapshot())
-    assert "Own observed conversation" in json.dumps(registry.snapshot())
+    assert "Own observed conversation" not in json.dumps(registry.snapshot())
     with pytest.raises(ValueError, match="root authority"):
         await registry.register_input(alice, ChatIdentity("bob", "Bob", "bob-capability"), own_text="Own words")
     with pytest.raises(ValueError, match="cannot change"):
@@ -605,64 +594,6 @@ def test_current_and_legacy_evidence_require_exact_sources_and_never_credit_quot
     assert json.loads(companion_history)["content"] == "Still visible"
 
 
-@pytest.mark.asyncio
-async def test_empty_host_root_admits_real_supplement_evidence_without_becoming_a_member(
-    companion_db, native_transport
-):
-    native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
-    host = native_transport.session(message="host-opportunity")
-    host_identity = ChatIdentity("", "", "")
-    actual = native_transport.session(user="platform-bob", message="real-supplement", content="Bob's real reply")
-    actual_identity = ChatIdentity("bob", "Bob", "bob-live-capability")
-    registry = CompanionParticipantRegistry(config(), host, host_identity)
-    await registry.register_input(actual, actual_identity, own_text="Bob's real reply", directed=False)
-    with companion_participants_scope(registry):
-        prepared = await agent_turn_setup.prepare_autonomous_agent_turn(
-            config(),
-            host,
-            host_identity,
-            model_name="test-model",
-            content="Channel opening",
-            contact_context={"target": "channel", "purpose": "free_chat", "topic": "colors"},
-            image_inputs=ImageInputs(),
-            warn=pytest.fail,
-            tool_schemas=(),
-        )
-        assert prepared.agent_access.user_id == ""
-        assert not prepared.agent_access.is_operator
-        assert not registry.root_is_directed()
-        registry.record_input(prepared.agent_events, actual, '{"content":"Bob model context"}')
-        registry.engage([derive_speaker_id(native_scope.scope_ref, "bob")])
-        await _finish(prepared, registry)
-        assert registry.evidence_members() == ((actual, actual_identity),)
-    assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=prepared.agent_access.turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
-        == 1
-    )
-    member = await store.record_chat(
-        native_scope.id,
-        "alpha",
-        user_id="bob",
-        platform_user_id=actual.user.id,
-        display_name="Bob",
-        turn_id=prepared.agent_access.turn_id,
-        now=NOW,
-    )
-    assert member.user_id == "bob"
-    assert {row.user_id for row in await native_rows(companion_db, UserRelation)} == {"bob"}
-    with pytest.raises(ValueError, match="Invalid user_id"):
-        await store.record_chat(
-            native_scope.id,
-            "alpha",
-            user_id="",
-            platform_user_id=host.user.id,
-            display_name="",
-            turn_id=prepared.agent_access.turn_id,
-            now=NOW,
-        )
 
 
 @pytest.mark.asyncio
@@ -670,7 +601,7 @@ async def test_explicit_direct_input_keeps_own_silent_evidence_and_canonical_mem
     companion_db, native_transport, monkeypatch
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", persona_key="alpha", now=NOW)
     session = native_transport.session(content="Please give me a moment")
     identity = ChatIdentity("old-alice", "Alice", "alice-capability")
     registry = CompanionParticipantRegistry(config(), session, identity)
@@ -683,9 +614,7 @@ async def test_explicit_direct_input_keeps_own_silent_evidence_and_canonical_mem
         assert registry.evidence_members() == ((session, identity),)
     turn_id = prepared.agent_access.turn_id
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 1
     )
     original = await store.record_chat(
@@ -712,9 +641,7 @@ async def test_explicit_direct_input_keeps_own_silent_evidence_and_canonical_mem
     assert updated.user_id == "current-alice"
     assert len(await native_rows(companion_db, CompanionChatEvidence)) == 1
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 0
     )
 
@@ -724,7 +651,7 @@ async def test_canonical_identity_merge_claims_all_original_authors_of_one_turn_
     companion_db, native_transport, monkeypatch
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", persona_key="alpha", now=NOW)
     alice = native_transport.session(content="First binding's own words", message="first-binding")
     bob = native_transport.session(user="platform-bob", content="Second binding's own words", message="second-binding")
     first = ChatIdentity("old-first", "Alice", "first-capability")
@@ -738,69 +665,52 @@ async def test_canonical_identity_merge_claims_all_original_authors_of_one_turn_
         await _finish(prepared, registry)
     turn_id = prepared.agent_access.turn_id
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 2
     )
-    monkeypatch.setattr(evaluation_store, "get_session", companion_db.factory)
+    monkeypatch.setattr(extraction_store, "get_session", companion_db.factory)
     monkeypatch.setattr(identity_state, "get_session", companion_db.factory)
-    stale = await evaluation_store.claim_evaluation(first.user_id, native_scope.channel_id, batch_size=1, model="test")
+    stale = await extraction_store.claim_memory_extraction(first.user_id, native_scope.channel_id, batch_size=1, model="test")
     await identity_state.migrate_legacy_user_state(
         native_scope.channel_id, [first.user_id, second.user_id], "current-alice"
     )
 
     def result_for(batch):
-        return parse_eval_response(
-            json.dumps(
-                {
-                    "deltas": {name: 4.0 if name == "trust" else 0.0 for name in AXIS_KEYS},
-                    "description": "One complete real conversation",
-                    "impression": "Attentive",
-                    "emotions": [],
-                    "processed_turn_ids": list(batch.turn_ids),
-                    "profile_patches": [],
-                    "memory_items": [],
-                }
-            ),
+        return parse_extraction_response(
+            json.dumps({"processed_turn_ids": list(batch.turn_ids), "profile_patches": [], "memory_items": []}),
             expected_turn_ids=batch.turn_ids,
-            previous_emotions=read_emotions(batch.before["emotions"]),
-            now=time.time(),
         )
 
-    with pytest.raises(RelationshipConflict):
-        await evaluation_store.commit_evaluation(stale, result_for(stale))
-    batch = await evaluation_store.claim_evaluation(
-        "current-alice", native_scope.channel_id, batch_size=1, model="test"
-    )
+    with pytest.raises(MemoryConflict):
+        await extraction_store.commit_memory_extraction(stale, result_for(stale))
+    batch = await extraction_store.claim_memory_extraction("current-alice", native_scope.channel_id, batch_size=1, model="test")
     assert batch.turn_ids == (turn_id,)
     assert len(batch.event_ids) == 2
     assert len(batch.episodes) == 1
     assert batch.episodes[0]["user"] == "First binding's own words\n\nSecond binding's own words"
     assert set(batch.episodes[0]["subject_user_ids"]) == {first.user_id, second.user_id}
-    await evaluation_store.commit_evaluation(batch, result_for(batch))
-    rows = await native_rows(companion_db, RelationshipEvidence)
+    await extraction_store.commit_memory_extraction(batch, result_for(batch))
+    rows = await native_rows(companion_db, MemoryEvidence)
     assert {(row.turn_id, row.subject_user_id, row.user_id, row.status) for row in rows} == {
         (turn_id, first.user_id, "current-alice", "processed"),
         (turn_id, second.user_id, "current-alice", "processed"),
     }
-    async with companion_db.factory() as db:
-        assert (await db.get(UserRelation, ("current-alice", native_scope.channel_id))).trust == 34.0
+    assert await native_rows(companion_db, UserRelation) == []
     assert (
-        await evaluation_store.claim_evaluation("current-alice", native_scope.channel_id, batch_size=1, model="test")
+        await extraction_store.claim_memory_extraction("current-alice", native_scope.channel_id, batch_size=1, model="test")
         is None
     )
 
 
 @pytest.mark.asyncio
-async def test_normal_prepare_and_legacy_canonical_recovery_keep_the_original_single_owner(
+async def test_followup_prepare_and_canonical_recovery_keep_original_captured_author(
     companion_db, native_transport, monkeypatch
 ):
     native_scope = await scope(companion_db)
     session = native_transport.session(content="An ordinary addressed question")
     identity = ChatIdentity("legacy-alice", "Alice", "root-only-capability")
     prepared = await _prepare(session, identity, config())
-    assert prepared.conversation_mode == "normal"
+    assert prepared.scope_policy.participation == "followup"
     assert prepared.agent_access.user_id == identity.user_id
     assert prepared.agent_access.is_operator
     assert prepared.agent_access.raw_user_text == "An ordinary addressed question"
@@ -810,34 +720,23 @@ async def test_normal_prepare_and_legacy_canonical_recovery_keep_the_original_si
     assert "host_author" not in user_events[0].payload
     await _finish(prepared)
     turn_id = prepared.agent_access.turn_id
-    assert await evidence.enqueue_relationship_evidence(
-        turn_id=turn_id,
-        user_id=identity.user_id,
-        channel_id=native_scope.channel_id,
-        persona_prompt=prepared.persona.prompt,
-        model="test",
-    )
+    assert await evidence.enqueue_memory_evidence(turn_id=turn_id,
+    user_id=identity.user_id,
+    channel_id=native_scope.channel_id,
+    persona_prompt=prepared.persona.prompt,
+    model="test",)
     assert (
-        await evidence.enqueue_companion_relationship_evidence(
-            turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test"
-        )
+        await evidence.enqueue_participant_memory_evidence(turn_id=turn_id, persona_prompt=prepared.persona.prompt, model="test")
         == 0
     )
     monkeypatch.setattr(identity_state, "get_session", companion_db.factory)
     await identity_state.migrate_legacy_user_state(native_scope.channel_id, [identity.user_id], "current-alice")
-    async with companion_db.factory() as db, db.begin():
-        row = await db.get(RelationshipEvidence, (turn_id, identity.user_id))
-        # Legacy single-owner deployments could canonicalize user_id before
-        # migration introduced an immutable captured-author key.
-        row.subject_user_id = "current-alice"
-    assert not await evidence.enqueue_relationship_evidence(
-        turn_id=turn_id,
-        user_id="current-alice",
-        channel_id=native_scope.channel_id,
-        persona_prompt=prepared.persona.prompt,
-        model="test",
-    )
-    rows = await native_rows(companion_db, RelationshipEvidence)
+    assert not await evidence.enqueue_memory_evidence(turn_id=turn_id,
+    user_id="current-alice",
+    channel_id=native_scope.channel_id,
+    persona_prompt=prepared.persona.prompt,
+    model="test",)
+    rows = await native_rows(companion_db, MemoryEvidence)
     assert len(rows) == 1
     assert rows[0].user_id == "current-alice"
-    assert rows[0].subject_user_id == "current-alice"
+    assert rows[0].subject_user_id == identity.user_id

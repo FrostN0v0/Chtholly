@@ -1,4 +1,4 @@
-"""Exercise native WebUI configuration, reload ownership, and isolated chat transports."""
+"""Exercise native WebUI navigation, configuration, reload ownership, and isolated chat transports."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ Plugin.current().register_schema((".child", "properties", "child_value"), {"type
 
 NATIVE_RUNNER = r"""
 async def main():
-    from arclet.entari import AiohttpClientService
+    from arclet.entari import AiohttpClientService, Ready
     from arclet.entari.plugin.service import plugin_service
     from arclet.letoderea.scope import Scope, _scopes
 
@@ -48,8 +48,15 @@ async def main():
         # This invokes Entari.ensure_manager once, loading all configured
         # plugins and their real services in the native order.
         manager.add_component(app)
+        startup_ready = asyncio.Event()
+
+        async def after_native_ready():
+            startup_ready.set()
+
+        root_scope.register(after_native_ready, event=Ready, priority=2000)
         running = asyncio.create_task(manager.launch())
         await asyncio.wait_for(plugin_service.status.wait_for("blocking"), 15)
+        await asyncio.wait_for(startup_ready.wait(), 15)
         await scenario(app)
     finally:
         try:
@@ -275,23 +282,19 @@ async def scenario(app):
 """
 
 EXTENSION_SCENARIO = r"""import asyncio
+from importlib import import_module
 
 import httpx
 from creart import it
 from launart import Launart
 from arclet.entari import Entari
-from arclet.entari.plugin import load_plugin
+from arclet.entari.plugin import find_plugin
 from arclet.entari.plugin.loader import reload_plugin
 from arclet.letoderea.utils import set_event_loop
 
 async def scenario(app):
     from entari_plugin_server import get_asgi
     from entari_plugin_webui.core.extension import get_all_menus, get_all_pages, webui_extend
-    from entari_plugin_webui.api.deps import get_session_store
-    from entari_plugin_webui.core.security import set_local_mode
-
-    set_local_mode(False)
-    sid = get_session_store().create(ip="127.0.0.1")
 
     independent = webui_extend("independent-ownership-probe")
     independent.add_menu("independent", "mdi:puzzle", "/extension/independent")
@@ -301,11 +304,9 @@ async def scenario(app):
         "agent_webui": ("llm-chat-sessions", "/api/llm-chat/sessions/page"),
         "reminder_webui": ("llm-chat-reminders", "/api/llm-chat/reminders/page"),
     }
-    loaded = {}
-    for name in pages:
-        result = load_plugin(f"plugins.llm_chat.{name}", {})
-        assert result, result
-        loaded[name] = result.plugin
+    owner = find_plugin("llm_chat")
+    assert owner is not None
+    await import_module("llm_chat.agent_runtime").initialize_agent_store()
 
     def assert_entries():
         menus = [row["path"] for row in get_all_menus()]
@@ -318,23 +319,37 @@ async def scenario(app):
 
     transport = httpx.ASGITransport(app=get_asgi())
     async with httpx.AsyncClient(
-        transport=transport, base_url="http://localhost", headers={"Cookie": f"webui_sid={sid}"}
+        transport=transport, base_url="https://localhost", headers={"Origin": "https://localhost"},
     ) as client:
+        login = await client.post("/api/auth/login", json={"password": "synthetic-native-lifecycle-password"})
+        assert login.status_code == 200, (login.status_code, login.json())
+        assert login.json()["local_mode"] is False, login.json()
+        server = find_plugin("entari_plugin_server")
+        assert server is not None
+        adapters = server.config.get("adapters")
+        server.config["adapters"] = ["satori.adapters.onebot11"]
+        try:
+            response = await client.get("/api/auth/check", params={"include_setup": True})
+            assert response.status_code == 200
+            assert response.json()["setup"]["platform"] == {
+                "configured": True, "section": f"plugins:{server.id}",
+            }
+        finally:
+            server.config["adapters"] = adapters
         assert_entries()
         for _ in range(2):
-            for name in pages:
-                result = await reload_plugin(loaded[name].id)
-                assert result, result
-                loaded[name] = result.plugin
-                assert_entries()
-                for _, path in pages.values():
-                    response = await client.get(path)
-                    assert response.status_code == 200, (path, response.status_code)
-                    assert response.headers["Content-Type"].startswith("text/html")
-        for name, plug in loaded.items():
-            if tasks := plug.dispose():
-                await asyncio.gather(*tasks)
-            key, path = pages[name]
+            result = await reload_plugin(owner.id)
+            assert result, result
+            owner = result.plugin
+            await import_module("llm_chat.agent_runtime").initialize_agent_store()
+            assert_entries()
+            for _, path in pages.values():
+                response = await client.get(path)
+                assert response.status_code == 200, (path, response.status_code)
+                assert response.headers["Content-Type"].startswith("text/html")
+        if tasks := owner.dispose():
+            await asyncio.gather(*tasks)
+        for key, path in pages.values():
             assert f"/extension/{key}" not in {row["path"] for row in get_all_menus()}
             assert key not in {row["key"] for row in get_all_pages()}
             assert (await client.get(path)).status_code == 404
@@ -342,13 +357,77 @@ async def scenario(app):
         assert [row["key"] for row in get_all_pages()] == ["independent"]
 """
 
+NAVIGATION_SCENARIO = r"""import asyncio
+import os
+import re
+
+from arclet.entari import Entari
+from arclet.letoderea.utils import set_event_loop
+from creart import it
+from launart import Launart
+from playwright.async_api import async_playwright, expect
+
+
+async def scenario(app):
+    from entari_plugin_server import server
+
+    listener = server.asgi_service.server
+    async with asyncio.timeout(5):
+        while not listener.started:
+            await asyncio.sleep(0.01)
+    port = listener.servers[0].sockets[0].getsockname()[1]
+    base = f"http://127.0.0.1:{port}"
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(executable_path=os.environ["NATIVE_WEBUI_CHROMIUM"])
+        try:
+            page = await browser.new_page(viewport={"width": 1280, "height": 900}, service_workers="block")
+            await page.route(re.compile(rf"^https?://(?!127\.0\.0\.1:{port}/)"), lambda route: route.abort())
+            await page.goto(base)
+            sidebar = page.locator(".sidebar")
+            await expect(sidebar.get_by_role("menuitem")).to_have_text(
+                ["仪表盘", "配置", "插件管理", "插件市场", "实时日志", "聊天室"],
+            )
+            async with page.expect_websocket(lambda socket: socket.url == f"ws://127.0.0.1:{port}/ws/logs"):
+                await sidebar.get_by_role("menuitem", name="实时日志").click()
+            await expect(page).to_have_url(f"{base}/logs")
+            logs = page.locator(".logs-page")
+            await expect(logs.get_by_text("已连接", exact=True)).to_be_visible()
+            await expect(logs.get_by_role("button", name="清空")).to_be_visible()
+            await expect(logs.locator(".log-viewer")).to_be_visible()
+
+            await sidebar.get_by_role("menuitem", name="仪表盘").click()
+            await page.locator(".quick-actions").get_by_role("button", name="实时日志").click()
+            await expect(page).to_have_url(f"{base}/logs")
+            await expect(logs.get_by_role("button", name="清空")).to_be_visible()
+        finally:
+            await browser.close()
+"""
+
 
 @pytest.mark.parametrize(
-    "scenario",
-    [SCENARIO + NATIVE_RUNNER, SOCKET_SCENARIO + NATIVE_RUNNER, EXTENSION_SCENARIO + NATIVE_RUNNER],
-    ids=["native-config", "isolated-sockets", "extension-ownership"],
+    ("scenario", "with_chat"),
+    [
+        (SCENARIO + NATIVE_RUNNER, False),
+        (SOCKET_SCENARIO + NATIVE_RUNNER, False),
+        (EXTENSION_SCENARIO + NATIVE_RUNNER, True),
+        (NAVIGATION_SCENARIO + NATIVE_RUNNER, False),
+    ],
+    ids=["native-config", "isolated-sockets", "extension-ownership", "native-navigation"],
 )
-def test_native_webui_preserves_root_configuration_and_atomic_reload(tmp_path: Path, scenario: str) -> None:
+def test_native_webui_preserves_root_configuration_and_atomic_reload(
+    tmp_path: Path,
+    scenario: str,
+    with_chat: bool,
+) -> None:
+    chromium = None
+    if scenario.startswith(NAVIGATION_SCENARIO):
+        from playwright.sync_api import sync_playwright
+
+        with sync_playwright() as playwright:
+            chromium = Path(playwright.chromium.executable_path)
+        if not chromium.is_file():
+            pytest.skip("Playwright Chromium is not installed")
+
     config = {
         "basic": {
             "network": [],
@@ -366,6 +445,34 @@ def test_native_webui_preserves_root_configuration_and_atomic_reload(tmp_path: P
             "family": {"parent_value": 1, ".child": {"child_value": 2, "remove_me": 3}},
         },
     }
+    if with_chat:
+        config["basic"]["external_dirs"].append(str(Path(__file__).resolve().parents[1] / "plugins"))
+        config["plugins"]["$prefix"][0]["plugins"].extend(["channel_perception", "llm_chat"])
+        config["plugins"]["database"]["create_table_at"] = "preparing"
+        config["plugins"]["entari_plugin_webui"]["password"] = "synthetic-native-lifecycle-password"
+        config["plugins"]["server"]["host"] = "127.0.0.2"
+        config["plugins"].update(
+            {
+                ".scheduler": {},
+                "user": {},
+                "channel_perception": {},
+                # Page ownership does not require renderer startup or browser downloads.
+                "browser": {"$disable": True},
+                "htmlrender": {"$disable": True},
+                "llm": {
+                    "api_key": "synthetic-native-lifecycle-key",
+                    "base_url": "https://provider.invalid/v1",
+                    "models": [{"name": "offline-model", "provider": "openai-compatible"}],
+                },
+                "llm_chat": {
+                    "chat": {"model": "offline-model"},
+                    "memory": {"enabled": False},
+                    "proactive_contact": {"daily_limit": 0},
+                    "media": {"images": {"tagging": {"enabled": False}}},
+                    "web": {"enabled": False},
+                },
+            }
+        )
     (tmp_path / "entari.json").write_text(json.dumps(config), encoding="utf-8")
     (tmp_path / "probe.py").write_text(PROBE, encoding="utf-8")
     (tmp_path / "family").mkdir()
@@ -377,15 +484,24 @@ def test_native_webui_preserves_root_configuration_and_atomic_reload(tmp_path: P
         if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"}
     }
     environment.update({key: str(tmp_path) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")})
-    completed = subprocess.run(
-        [sys.executable, "-X", "utf8", "-c", scenario],
-        cwd=tmp_path,
-        env=environment,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        check=False,
-    )
+    if chromium is not None:
+        environment["NATIVE_WEBUI_CHROMIUM"] = str(chromium)
+    try:
+        completed = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c", scenario],
+            cwd=tmp_path,
+            env=environment,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as error:
+        captured = "\n".join(
+            value.decode("utf-8", errors="replace") if isinstance(value, bytes) else value
+            for value in (error.stdout or "", error.stderr or "")
+        )
+        pytest.fail(f"Native lifecycle timed out:\n{captured}", pytrace=False)
     assert completed.returncode == 0, completed.stdout + completed.stderr

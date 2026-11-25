@@ -12,6 +12,11 @@
     arguments: "\u53c2\u6570",
     args: "\u53c2\u6570",
     result: "\u7ed3\u679c",
+    results: "\u7ed3\u679c",
+    query: "\u67e5\u8be2",
+    limit: "\u6570\u91cf\u4e0a\u9650",
+    title: "\u6807\u9898",
+    summary: "\u6458\u8981",
     segments: "\u6bb5\u843d",
     status: "\u72b6\u6001",
     name: "\u540d\u79f0",
@@ -63,6 +68,7 @@
     user: "\u7528\u6237",
     tool: "\u5de5\u5177",
     system: "\u7cfb\u7edf",
+    developer: "开发者指令",
     participant: "\u53c2\u4e0e\u8005",
     unknown: "\u672a\u77e5",
     text: "\u6587\u672c",
@@ -213,6 +219,29 @@
     return details;
   }
 
+  function appendInlineText(parent, text, inlineState) {
+    const slots = inlineState?.imageSlots;
+    if (!slots) { parent.append(document.createTextNode(text)); return; }
+    const pattern = /(?<!\\)\[(Image|图片(?:\s*[1-9]\d*)?|引用(?:自当前 Bot 的|自其他成员的|自来源未知消息的)?图片)(?:([:：])([^\]\n]*))?\]/g;
+    let cursor = 0;
+    let match;
+    while ((match = pattern.exec(text))) {
+      if (inlineState.nodes >= MAX_INLINE_NODES) break;
+      inlineState.nodes += 1;
+      if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
+      const element = create("span", "content-image-marker", match[0]);
+      const numbered = match[1].match(/^图片\s*([1-9]\d*)$/);
+      slots.push({
+        element,
+        index: numbered ? Number(numbered[1]) : null,
+        placeholder: !match[2] || (!numbered && match[2] === ":" && [" pixels provided", " content unobserved", " unavailable; content unobserved"].includes(match[3])),
+      });
+      parent.append(element);
+      cursor = match.index + match[0].length;
+    }
+    if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+  }
+
   function appendInline(parent, source, inlineState) {
     const text = String(source ?? "");
     const pattern = /(\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)|https?:\/\/[^\s<>]+|`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|(?<![\w])\*[^*\n]+\*(?!\*)|(?<![\w])_[^_\n]+_(?!\w))/g;
@@ -224,7 +253,7 @@
         return;
       }
       if (inlineState) inlineState.nodes += 1;
-      if (match.index > cursor) parent.append(document.createTextNode(text.slice(cursor, match.index)));
+      if (match.index > cursor) appendInlineText(parent, text.slice(cursor, match.index), inlineState);
       const token = match[0];
       if (token.startsWith("[")) {
         const link = create("a", "content-link", match[2]);
@@ -251,7 +280,7 @@
       }
       cursor = match.index + token.length;
     }
-    if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+    if (cursor < text.length) appendInlineText(parent, text.slice(cursor), inlineState);
   }
 
   async function copyText(text) {
@@ -340,7 +369,7 @@
     return wrap;
   }
 
-  function markdown(text) {
+  function markdown(text, imageSlots = null, inlineReading = false) {
     const source = String(text ?? "");
     const root = create("div", "content-markdown");
     if (!source) {
@@ -358,7 +387,7 @@
       lines = source.slice(0, prefixEnd).split("\n");
       remainder = source.slice(prefixEnd).replace(/^\n/, "");
     }
-    const inlineState = { nodes: 0 };
+    const inlineState = { nodes: 0, imageSlots };
     let index = 0;
     const nativeHeading = /^\s*\u3010([^\u3011\n]{1,60})\u3011\s*$/;
     const isBlockStart = (line, next) => /^(?:\s{0,3}#{1,6}\s+|\s*```|\s*>|\s*[-*+]\s+|\s*\d+[.)]\s+)/.test(line) || nativeHeading.test(line) || (line.includes("|") && next && isTableSeparator(next));
@@ -427,7 +456,11 @@
       appendInline(paragraph, paragraphLines.join("\n"), inlineState);
       root.append(paragraph);
     }
-    if (remainder) root.append(createRemainder(remainder, "\u957f\u6587\u672c\u5269\u4f59\u5185\u5bb9", "\u9996\u5c4f\u4ec5\u5c55\u793a\u6709\u9650\u524d\u7f00"));
+    if (remainder && inlineReading) {
+      const text = create("p", "content-readable-remainder");
+      appendInlineText(text, remainder, inlineState);
+      root.append(text);
+    } else if (remainder) root.append(createRemainder(remainder, "\u957f\u6587\u672c\u5269\u4f59\u5185\u5bb9", "\u9996\u5c4f\u4ec5\u5c55\u793a\u6709\u9650\u524d\u7f00"));
     return root;
   }
 
@@ -568,108 +601,169 @@
     return root;
   }
 
-  function invocationCode(value) {
-    const source = typeof value === "string" ? value : exactSerialize(value);
-    const block = renderCodeBlock(source, typeof value === "string" ? "text" : "json");
-    if (typeof value === "string") return block;
-    const code = block.querySelector("code");
-    code.replaceChildren();
-    const tokens = /"(?:\\.|[^"\\])*"(?:\s*:)?|\b(?:true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g;
-    let cursor = 0;
-    let count = 0;
-    for (const token of source.matchAll(tokens)) {
-      if (++count > MAX_NODES) break;
-      code.append(document.createTextNode(source.slice(cursor, token.index)));
-      const kind = token[0].endsWith(":") ? "key" : token[0].startsWith('"') ? "string" : "literal";
-      code.append(create("span", `invocation-json-${kind}`, token[0]));
-      cursor = token.index + token[0].length;
-    }
-    code.append(document.createTextNode(source.slice(cursor)));
-    return block;
-  }
+  const INVOCATION_METADATA = new Set([
+    "request_id", "request_event_ref", "response_event_ref", "event_ref", "execution_ref",
+    "call_event_ref", "result_event_ref", "tool_call_id", "call_id", "attempt", "capture_status",
+    "arguments_capture_status", "result_capture_status", "usage", "usage_details", "token_usage",
+    "input_tokens", "output_tokens", "total_tokens", "prompt_tokens", "completion_tokens",
+    "metadata", "metadata_ref", "provider", "provider_data", "response_headers", "headers",
+    "b64_json", "base64", "image_base64", "audio_base64",
+  ]);
 
-  function invocationSource(value, title = "\u539f\u59cb\u6570\u636e") {
-    const details = create("details", "invocation-source");
-    details.dataset.detailKey = title;
-    details.append(create("summary", "", title));
-    defer(details, () => details.append(invocationCode(value)));
-    return details;
-  }
+  const PREVIEW_PRIVATE = new Set(["messages", "input_display", "system", "developer", "request", "prompt", "provider_request", "request_body", "image_url"]);
 
-  function invocationBody(value, structuredUser = false) {
-    const body = create("div", "invocation-body");
-    const prepared = parseCompleteJson(value);
-    if (structuredUser && isPlainObject(prepared) && typeof prepared.content === "string") {
-      body.append(message({
-        ...prepared,
-        speaker: typeof prepared.speaker === "string" ? prepared.speaker : null,
-        mentions: Array.isArray(prepared.mentioned_participants)
-          ? prepared.mentioned_participants.map((item) => ({ name: item?.display_name })) : [],
-      }), invocationSource(prepared, "\u6d88\u606f\u539f\u59cb\u6570\u636e"));
-    } else if (typeof prepared === "string") {
-      body.append(markdown(prepared));
-    } else if (Array.isArray(prepared)) {
-      for (const part of prepared.slice(0, MAX_ARRAY_ITEMS)) {
-        if (isPlainObject(part) && ["text", "input_text", "output_text"].includes(part.type) && typeof part.text === "string") {
-          body.append(markdown(part.text));
-          const extra = Object.keys(part).filter((key) => key !== "type" && key !== "text");
-          if (extra.length) body.append(invocationSource(part));
-        } else body.append(invocationCode(part));
+  function compactPreview(value) {
+    const trim = (text, limit = 220) => {
+      const compact = text.replace(/\s+/g, " ").trim();
+      return compact.length > limit ? `${compact.slice(0, limit).trimEnd()}…` : compact;
+    };
+    const compact = (part, depth) => {
+      if (part == null) return "";
+      if (typeof part === "string") return /^\s*data:/i.test(part) ? "[媒体]" : trim(part);
+      if (!isObject(part)) return String(part);
+      if (depth >= 3) return "…";
+      if (Array.isArray(part)) {
+        if (!part.length) return "[]";
+        const items = part.slice(0, 4).map((entry) => compact(entry, depth + 1)).filter(Boolean);
+        if (part.length > 4) items.push("…");
+        return trim(items.join(" · "));
       }
-      if (prepared.length > MAX_ARRAY_ITEMS) body.append(invocationSource(prepared.slice(MAX_ARRAY_ITEMS), "\u5269\u4f59\u5185\u5bb9"));
-    } else body.append(invocationCode(prepared));
-    return body;
+      if (["system", "developer"].includes(part.role)) return "";
+      if (["text", "output_text", "input_text"].includes(part.type) && typeof part.text === "string") return compact(part.text, depth + 1);
+      if (["image", "image_url", "input_image", "audio", "input_audio", "video"].includes(part.type)) return "[媒体]";
+      const keys = Object.keys(part);
+      if (!keys.length) return "{}";
+      const visible = keys.filter((key) => !PREVIEW_PRIVATE.has(key) && !INVOCATION_METADATA.has(key));
+      const fields = visible.slice(0, 5).map((key) => {
+        const text = compact(part[key], depth + 1);
+        return text ? `${trim(key, 32)}: ${text}` : "";
+      }).filter(Boolean);
+      if (visible.length > 5) fields.push("…");
+      return trim(fields.join(" · "));
+    };
+    return compact(parseCompleteJson(value), 0);
   }
 
-  function invocationMessages(messages) {
+  function callPreviewValue(display, fallback) {
+    return display?.kind === "value" ? display.value ?? fallback : display ?? fallback;
+  }
+
+  function modelPreview(call, deliveries) {
+    const display = call.output_display;
+    const value = parseCompleteJson(display?.kind === "messages" ? display.items : callPreviewValue(display, call.output_preview));
+    let matched = false;
+    const visible = (text) => {
+      if (text === "[END_OF_RESPONSE]") return null;
+      if (typeof text === "string" && call.output_kind !== "error" && !display?.truncated && deliveries.includes(text)) {
+        matched = true; return null;
+      }
+      return text;
+    };
+    const messages = Array.isArray(value) && value.length && value.every((item) => typeof item?.role === "string") ? value
+      : Array.isArray(value?.messages) ? value.messages : typeof value?.role === "string" ? [value] : null;
+    const output = messages ? messages.filter((message) => message?.role === "assistant").map((message) => visible(message.content)).filter((part) => part != null)
+      : visible(value && typeof value === "object" && Object.hasOwn(value, "content") ? value.content : value);
+    return { text: Array.isArray(output) && !output.length ? "" : compactPreview(output), matched };
+  }
+
+  function invocationNotice(text) {
+    return create("p", "invocation-note", text);
+  }
+
+  function invocationBody(value, budget, depth = 0, structuredUser = false) {
+    const prepared = parseCompleteJson(value);
+    if (!spend(budget) || depth > MAX_DEPTH) return invocationNotice("内容较多，已达到本次阅读上限。");
+    if (typeof prepared === "string") {
+      if (/^data:[^,]*;base64,/i.test(prepared)) return invocationNotice("媒体内容不以内联编码展示。");
+      return markdown(prepared);
+    }
+    if (!isObject(prepared)) return plainText(displayScalar(prepared));
+    if (Array.isArray(prepared)) {
+      const list = create("div", "invocation-values");
+      for (const [index, part] of prepared.slice(0, MAX_ARRAY_ITEMS).entries()) {
+        const item = create("div", "invocation-value");
+        item.dataset.recordKey = `value:${index}`;
+        item.append(invocationBody(part, budget, depth + 1)); list.append(item);
+        if (budget.nodes >= MAX_NODES) break;
+      }
+      if (prepared.length > MAX_ARRAY_ITEMS || budget.nodes >= MAX_NODES) list.append(invocationNotice("仅展示本次阅读范围内的内容。"));
+      return list;
+    }
+    if (["image", "image_url", "input_image", "audio", "input_audio", "video"].includes(prepared.type)) {
+      return invocationNotice(prepared.type.includes("image") ? "图片输入（原图不在请求内容中加载）" : "媒体输入（不加载原始协议内容）");
+    }
+    if (["text", "input_text", "output_text"].includes(prepared.type) && typeof prepared.text === "string") return markdown(prepared.text);
+    if (typeof prepared.role === "string") return invocationMessages([prepared], budget, depth + 1);
+    if (prepared.function && isPlainObject(prepared.function)) return invocationBody(prepared.function, budget, depth + 1);
+    if (typeof prepared.content === "string" && (structuredUser || prepared.speaker || prepared.mentioned_participants)) {
+      return message({
+        content: prepared.content,
+        speaker: typeof prepared.speaker === "string" ? prepared.speaker : null,
+        mentions: Array.isArray(prepared.mentioned_participants) ? prepared.mentioned_participants.map((item) => ({ name: item?.display_name })) : [],
+      });
+    }
+    const fields = create("dl", "invocation-fields");
+    const toolInvocation = (prepared.name || prepared.tool_name) && (Object.hasOwn(prepared, "arguments") || Object.hasOwn(prepared, "args"));
+    const keys = Object.keys(prepared).filter((key) => !INVOCATION_METADATA.has(key) && !(toolInvocation && ["id", "type"].includes(key)));
+    for (const key of keys.slice(0, MAX_OBJECT_FIELDS)) {
+      const field = create("div", "invocation-field");
+      field.append(create("dt", "invocation-field-label", fieldLabel(key)));
+      const body = create("dd", "invocation-field-value");
+      body.append(invocationBody(prepared[key], budget, depth + 1)); field.append(body); fields.append(field);
+      if (budget.nodes >= MAX_NODES) break;
+    }
+    if (keys.length > MAX_OBJECT_FIELDS || budget.nodes >= MAX_NODES) fields.append(invocationNotice("仅展示本次阅读范围内的字段。"));
+    if (!keys.length) fields.append(invocationNotice("没有可展示的正文内容。"));
+    return fields;
+  }
+
+  function invocationMessages(messages, budget, depth = 0) {
     const list = create("div", "invocation-messages");
     for (const [index, record] of messages.slice(0, MAX_ARRAY_ITEMS).entries()) {
+      if (!spend(budget)) { list.append(invocationNotice("仅展示本次阅读范围内的消息。")); break; }
       if (!isPlainObject(record) || typeof record.role !== "string") {
-        list.append(invocationCode(record));
-        continue;
+        list.append(invocationBody(record, budget, depth + 1)); continue;
       }
       const system = record.role === "system" || record.role === "developer";
       const item = create(system ? "details" : "article", "invocation-message");
       item.dataset.recordKey = `message:${index}`;
       if (system) item.dataset.detailKey = `system-message-${index}`;
-      const title = [roleLabel(record.role), record.name].filter(Boolean).join(" \u00b7 ");
+      const title = [roleLabel(record.role), record.name].filter(Boolean).join(" · ");
       item.append(create(system ? "summary" : "header", "invocation-message-role", title));
       const render = () => {
-        if (Object.hasOwn(record, "content") && record.content !== null) item.append(invocationBody(record.content, record.role === "user"));
-        if (record.tool_calls?.length) item.append(create("p", "invocation-note", "请求的工具调用"), invocationCode(record.tool_calls));
-        const extra = Object.keys(record).filter((key) => !["role", "name", "content", "tool_calls"].includes(key));
-        if (extra.length) item.append(invocationSource(Object.fromEntries(extra.map((key) => [key, record[key]])), "消息元数据"));
+        if (Object.hasOwn(record, "content") && record.content !== null) {
+          const body = create("div", "invocation-body");
+          body.append(invocationBody(record.content, budget, depth + 1, record.role === "user")); item.append(body);
+        }
+        if (record.tool_calls?.length) item.append(invocationNotice("工具调用"), invocationBody(record.tool_calls.map((call) => call.function || call), budget, depth + 1));
       };
       if (system) defer(item, render); else render();
       list.append(item);
     }
-    if (messages.length > MAX_ARRAY_ITEMS) list.append(invocationSource(messages.slice(MAX_ARRAY_ITEMS), "\u5269\u4f59\u6d88\u606f"));
+    if (messages.length > MAX_ARRAY_ITEMS) list.append(invocationNotice("仅展示前 80 条消息。"));
     return list;
   }
 
   function invocation(value, mode = "result") {
     const root = create("div", "content-value invocation-content");
     const prepared = parseCompleteJson(value);
-    if (mode === "arguments") {
-      root.append(invocationCode(prepared));
-      return root;
-    }
-    const messages = mode === "model" && (Array.isArray(prepared) ? prepared
-      : Array.isArray(prepared?.messages) ? prepared.messages
-      : isPlainObject(prepared) && typeof prepared.role === "string" ? [prepared] : null);
-    if (messages) {
-      root.append(invocationMessages(messages));
-      if (!Array.isArray(prepared) && prepared.messages) root.append(invocationSource(prepared, "\u8bf7\u6c42\u539f\u59cb\u6570\u636e"));
-    } else if (typeof prepared === "string") {
-      root.append(markdown(prepared));
-    } else if (isPlainObject(prepared)) {
-      const key = ["error", "content", "text", "description", "message"].find((name) => typeof prepared[name] === "string" && prepared[name].trim());
-      if (key) {
-        const body = invocationBody(prepared[key]);
-        if (key === "error") body.classList.add("invocation-error");
-        root.append(body, invocationSource(prepared, "\u8fd4\u56de\u539f\u59cb\u6570\u636e"));
-      } else root.append(invocationCode(prepared));
-    } else root.append(invocationCode(prepared));
+    const budget = createBudget();
+    if (mode === "model") {
+      const messages = Array.isArray(prepared) && prepared.every((item) => typeof item?.role === "string") ? prepared
+        : Array.isArray(prepared?.messages) ? prepared.messages
+          : typeof prepared?.role === "string" ? [prepared]
+            : Array.isArray(prepared?.choices) ? prepared.choices.map((choice) => choice.message || choice.delta).filter(Boolean) : null;
+      if (messages) root.append(invocationMessages(messages, budget));
+      else if (isPlainObject(prepared)) {
+        const keys = ["error", "refusal", "content", "text", "tool_calls"].filter((key) => prepared[key] != null);
+        if (keys.length) for (const key of keys) {
+          const body = invocationBody(prepared[key], budget);
+          if (key === "error") body.classList.add("invocation-error");
+          root.append(body);
+        }
+        else root.append(invocationNotice("没有可展示的模型正文。"));
+      } else root.append(invocationBody(prepared, budget));
+    } else root.append(invocationBody(prepared, budget));
     return root;
   }
 
@@ -699,7 +793,24 @@
     return item;
   }
 
+  function quote(record, options, depth = 0, legacy = false, preview = create("blockquote", "message-reply-preview message-inline-quote")) {
+    const speaker = speakerName(record?.speaker);
+    const heading = create("header", "message-reply-speaker", [legacy ? "引用" : "回复", speaker].filter(Boolean).join(" "));
+    preview.replaceChildren(heading);
+    if (record?.deleted) preview.append(create("p", "muted", "已删除"));
+    else if (depth < MAX_DEPTH && record?.content_available !== false) {
+      const body = message({ ...record, speaker: null, truncated: record?.truncated || record?.content_truncated }, options, depth + 1);
+      preview.append(body);
+    }
+    return preview;
+  }
+
   function replyPreview(record, legacy, options, depth) {
+    if (options.inlineReading) {
+      const preview = quote(record, options, depth, legacy);
+      preview.dataset.recordKey = "reply-target";
+      return preview;
+    }
     const preview = create("details", "message-reply-preview");
     preview.dataset.recordKey = "reply-target";
     preview.dataset.detailKey = "reply-target";
@@ -719,21 +830,24 @@
   }
 
   function forwardCard(records, options, depth) {
-    const card = create("details", "message-forward");
+    const inline = options.inlineReading;
+    const card = create(inline ? "section" : "details", inline ? "message-forward message-forward-inline" : "message-forward");
     card.dataset.detailKey = "forwarded-messages";
-    const summary = create("summary", "message-forward-summary");
+    const summary = create(inline ? "header" : "summary", "message-forward-summary");
     summary.append(create("strong", "message-forward-title", "\u804a\u5929\u8bb0\u5f55"), create("span", "message-forward-count", `${records.length} \u6761`));
-    const preview = create("span", "message-forward-preview");
-    for (const record of records.slice(0, 3)) {
-      const name = speakerName(record?.speaker);
-      const speaker = name ? `${name}\uff1a` : "";
-      const text = record?.content || (record?.image_count || record?.images?.length ? "[\u56fe\u7247]" : record?.forwarded_messages?.length ? "[\u804a\u5929\u8bb0\u5f55]" : "\u5185\u5bb9\u672a\u8bb0\u5f55");
-      preview.append(create("span", "", `${speaker}${shortText(text, 90)}`));
+    if (!inline) {
+      const preview = create("span", "message-forward-preview");
+      for (const record of records.slice(0, 3)) {
+        const name = speakerName(record?.speaker);
+        const speaker = name ? `${name}\uff1a` : "";
+        const text = record?.content || (record?.image_count || record?.images?.length ? "[\u56fe\u7247]" : record?.forwarded_messages?.length ? "[\u804a\u5929\u8bb0\u5f55]" : "\u5185\u5bb9\u672a\u8bb0\u5f55");
+        preview.append(create("span", "", `${speaker}${shortText(text, 90)}`));
+      }
+      summary.append(preview);
     }
-    summary.append(preview);
     const body = create("div", "message-forward-body");
-    defer(card, () => {
-      if (depth >= MAX_DEPTH) { body.append(create("p", "partial-notice", "嵌套聊天记录过深")); return; }
+    const show = () => {
+      if (depth >= MAX_DEPTH) return;
       let offset = 0;
       const controls = create("div", "actions forward-page-controls");
       const listing = create("div", "forward-page");
@@ -741,17 +855,19 @@
       const after = create("button", "", "下一页");
       before.type = "button"; after.type = "button";
       const position = create("span", "muted");
-      controls.append(before, position, after); body.append(controls, listing);
+      controls.append(before, position, after);
+      if (!inline || records.length > 30) body.append(controls);
+      body.append(listing);
       const draw = () => {
         listing.replaceChildren();
         for (const [index, record] of records.slice(offset, offset + 30).entries()) {
           const role = messageRole(record);
-          const speaker = speakerName(record?.speaker) || "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55";
+          const speaker = speakerName(record?.speaker);
           const row = create("article", `message-row forwarded-message ${messageClass(role)}`);
           row.dataset.recordKey = `forward:${offset + index}`;
           const column = create("div", "message-column");
           const header = create("header", "message-header");
-          header.append(create("strong", "message-speaker", speaker));
+          if (speaker) header.append(create("strong", "message-speaker", speaker));
           const bubble = create("div", "message-bubble");
           bubble.append(message({ ...record, speaker: null }, options, depth + 1));
           column.append(header, bubble); row.append(avatar(speaker, role), column); listing.append(row);
@@ -762,16 +878,51 @@
       before.addEventListener("click", () => { offset = Math.max(0, offset - 30); draw(); });
       after.addEventListener("click", () => { offset += 30; draw(); });
       draw();
-    });
+    };
+    if (inline) show();
+    else defer(card, show);
     card.append(summary, body);
     return card;
+  }
+
+  function inlineMessageImages(body, record, slots, rendered) {
+    // The callback returns only existing, authorized image/fallback elements.
+    if (!(rendered instanceof Map)) return;
+    const images = Array.isArray(record?.images) ? record.images : [];
+    const byIndex = new Map();
+    for (const image of images) {
+      const index = Number.isSafeInteger(image?.index) ? image.index + (typeof image.loadable === "boolean" ? 1 : 0) : 0;
+      if (index > 0) byIndex.set(index, byIndex.has(index) ? null : image);
+    }
+    const numberedCounts = new Map();
+    for (const slot of slots) if (slot.index !== null) numberedCounts.set(slot.index, (numberedCounts.get(slot.index) || 0) + 1);
+    const expected = Number.isSafeInteger(record?.image_count) && record.image_count > 0 ? record.image_count : images.length;
+    // A count mismatch can be literal bracket text or missing source metadata.
+    const sequential = !numberedCounts.size && slots.length === expected && images.length === expected;
+    const used = new Set();
+    for (const [position, slot] of slots.entries()) {
+      const image = slot.index !== null && numberedCounts.get(slot.index) === 1 ? byIndex.get(slot.index) : sequential ? images[position] : null;
+      const element = rendered.get(image);
+      if (!element || used.has(element) || !body.contains(element)) continue;
+      used.add(element);
+      const grid = element.parentElement;
+      const replacement = create("span", "content-inline-image images");
+      if (!slot.placeholder) replacement.append(document.createTextNode(slot.element.textContent));
+      replacement.append(element);
+      slot.element.replaceWith(replacement);
+      if (grid?.classList.contains("images") && !grid.childNodes.length) grid.remove();
+    }
   }
 
   function message(record, options = {}, depth = 0) {
     const root = create("article", "content-message");
     const header = create("header", "content-message-head");
     if (record && record.speaker !== null && record.speaker !== undefined && record.speaker !== "") header.append(create("span", "content-message-speaker", speakerName(record.speaker) || "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55"));
-    if (record?.truncated) header.append(create("span", "content-truncated-badge", "\u5185\u5bb9\u5df2\u622a\u65ad"));
+    if (options.inlineReading && (record?.deleted || record?.content_available === false)) {
+      if (header.childNodes.length) root.append(header);
+      return root;
+    }
+    if (!options.inlineReading && record?.truncated) header.append(create("span", "content-truncated-badge", "\u5185\u5bb9\u5df2\u622a\u65ad"));
     if (header.childNodes.length) root.append(header);
     if (isPlainObject(record?.reply_to)) root.append(replyPreview(record.reply_to, false, options, depth));
     if (!Object.hasOwn(record || {}, "reply_to") && !Object.hasOwn(record || {}, "forwarded_messages")) {
@@ -782,9 +933,11 @@
       }
     }
     const body = create("div", "content-message-body");
-    if (record?.content != null && String(record.content)) body.append(markdown(String(record.content)));
+    const imageSlots = [];
+    if (record?.content != null && String(record.content)) body.append(markdown(String(record.content), imageSlots, options.inlineReading));
     root.append(body);
-    options.renderImages?.(body, record);
+    const renderedImages = options.renderImages?.(body, record);
+    inlineMessageImages(body, record, imageSlots, renderedImages);
     if (record?.image_count && !record.images?.length) body.append(create("span", "message-image-count", `${record.image_count} \u5f20\u56fe\u7247`));
     const mentions = Array.isArray(record?.mentions) ? record.mentions : [];
     const names = mentions.map((item) => (isObject(item) ? item.name : item)).filter((name) => name !== null && name !== undefined && String(name) !== "");
@@ -799,5 +952,26 @@
     return root;
   }
 
-  global.SessionContent = Object.freeze({ message, messageRole, messageClass, avatar, value, markdown, invocation, copyText });
+  function reconcile(target, fresh) {
+    const key = (item, index) => item.dataset.recordKey || item.dataset.detailKey || `${item.tagName}:${index}`;
+    const previous = new Map([...target.children].map((item, index) => [key(item, index), item]));
+    let before = target.firstElementChild;
+    for (const [index, candidate] of [...fresh.children].entries()) {
+      const old = previous.get(key(candidate, index));
+      let current = candidate;
+      if (old?.tagName === candidate.tagName && old.className === candidate.className) {
+        if (candidate.dataset.readVersion && old.dataset.readVersion === candidate.dataset.readVersion) current = old;
+        else if (old.dataset.reconcile === "true" && candidate.dataset.reconcile === "true") {
+          reconcile(old, candidate); current = old;
+        }
+      }
+      if (current !== before) target.insertBefore(current, before);
+      if (old && current !== old) old.remove();
+      before = current.nextElementSibling;
+      previous.delete(key(candidate, index));
+    }
+    for (const item of previous.values()) item.remove();
+  }
+
+  global.SessionContent = Object.freeze({ message, quote, messageRole, messageClass, avatar, value, markdown, invocation, copyText, reconcile, modelPreview });
 })(window);

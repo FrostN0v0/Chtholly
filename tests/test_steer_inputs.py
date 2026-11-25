@@ -11,7 +11,7 @@ from datetime import datetime
 from dataclasses import replace
 
 import pytest
-from satori import ChannelType
+from satori import ChannelType, MessageObject
 from sqlalchemy import select
 from arclet.entari import At, Text, Image, Quote, Author, Session, MessageChain
 from arclet.entari.config import EntariConfig
@@ -77,7 +77,7 @@ def _session(text: str, message_id: str, *, image: bool = False, mention: bool =
                 account=account,
                 channel=channel,
                 user=user,
-                message=SimpleNamespace(id=message_id),
+                message=MessageObject(id=message_id, content=str(elements)),
                 content=elements,
                 timestamp=datetime.utcnow(),
             ),
@@ -313,10 +313,10 @@ async def test_added_input_budget_is_captured_and_refusal_is_durable_not_truncat
     warnings: list[str] = []
     root = _session("Keep this original instruction", "root")
     prepared = await _prepared(root, tmp_path, warnings)
-    config = LLMChatConfig(max_input_tokens=2048, output_reserve_tokens=1024)
+    config = LLMChatConfig(context={'max_input_tokens': 2048, 'output_reserve_tokens': 1024})
     state = SteeringState(root, Contexts())
     steer_inputs.bind_steer_inputs(state, prepared, config, root, model_name=None, warn=warnings.append)
-    config.max_input_tokens = 100_000
+    config.context.max_input_tokens = 100_000
     raw = "unbounded supplement " * 8000
     assert state.receive(_session(raw, "oversized"), Contexts())
     with pytest.raises(steer_inputs.SteerInputRejected, match="input_budget_exceeded"):

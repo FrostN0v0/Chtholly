@@ -1,4 +1,4 @@
-"""Consumer-visible validation repair through native external execution and receipts."""
+"""Consumer-visible validation repair through native Agent execution and receipts."""
 
 from __future__ import annotations
 
@@ -6,20 +6,19 @@ import json
 from pathlib import Path
 
 import pytest
-from agno.run.agent import RunOutput
-from arclet.letoderea import Contexts
-from companion_helpers import native_tools
+from satori import Quote
+from arclet.entari import MessageChain
 from arclet.entari.const import ITEM_SESSION
-from agno.models.response import ToolExecution
-from agno.run.requirement import RunRequirement
-import entari_plugin_llm.service as llm_service
+from arclet.letoderea import Contexts
+from companion_helpers import install_provider, native_tools, response, tool_call
 
 from scripts.probe_send_msg import run_probe
-from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
-from plugins.llm_chat.prepared_media import prepared_media_scope
+from plugins.llm_chat.core.delivery import DeliveryState
+from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
+from plugins.llm_chat.generation import generate_chat_response
+from plugins.llm_chat.group_delivery import group_delivery_scope
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
-from plugins.llm_chat.core.tool_trace import ToolTraceRecorder, llm_chat_tool_trace_scope
-from plugins.llm_chat.runtime_context import llm_chat_context_scope
+from plugins.llm_chat.web.policy import WebAccessLimits
 
 pytest_plugins = ["companion_helpers"]
 
@@ -40,6 +39,32 @@ def test_native_missing_tag_repair_resumes_without_regenerating_or_replaying(tmp
     }
 
 
+async def _rejected_call(native_transport, monkeypatch, segments):
+    session = native_transport.session()
+    state, trace = DeliveryState(), ToolTraceRecorder()
+    requests = install_provider(monkeypatch, [
+        response(calls=[tool_call("send_msg", {"segments": segments}, "invalid-native-send")]),
+        response("The invalid call was rejected before sending."),
+    ])
+
+    async def no_resolution(_session, _reference):
+        raise AssertionError("Invalid segments must be rejected before participant resolution")
+
+    async with native_tools() as dispatcher:
+        register_send_msg(dispatcher, SendMsgToolContext(no_resolution))
+        await generate_chat_response(
+            [{"role": "user", "content": "Validate this unsent message."}],
+            system="Do not send invalid input.", model="test-model", channel_id=session.channel.id,
+            ctx=Contexts({ITEM_SESSION: session}), web_limits=WebAccessLimits(0, 0, 0),
+            delivery_state=state, tool_trace=trace,
+        )
+    assert len(requests) == 2
+    result = next(item for item in requests[1]["messages"] if item["role"] == "tool")
+    assistant = next(item for item in requests[1]["messages"] if item.get("tool_calls"))
+    assert result["tool_call_id"] == assistant["tool_calls"][0]["id"]
+    return json.loads(result["content"]), state, trace
+
+
 @pytest.mark.parametrize(
     ("segments", "diagnostic"),
     [
@@ -52,32 +77,8 @@ def test_native_missing_tag_repair_resumes_without_regenerating_or_replaying(tmp
         ([{"text": _SECRET}] * 20, "segments[0].type: missing required type tag"),
     ],
 )
-async def test_native_validation_errors_expose_only_bounded_schema_paths(native_transport, segments, diagnostic):
-    session = native_transport.session()
-    state, trace = DeliveryState(), ToolTraceRecorder()
-    context = Contexts({ITEM_SESSION: session})
-
-    async def no_resolution(_session, _reference):
-        raise AssertionError("Invalid segments must be rejected before participant resolution")
-
-    requirement = RunRequirement(
-        ToolExecution(
-            tool_name="send_msg",
-            tool_args={"segments": segments},
-            tool_call_id="invalid-native-send",
-            external_execution_required=True,
-        )
-    )
-    async with native_tools() as dispatcher:
-        register_send_msg(dispatcher, SendMsgToolContext(no_resolution))
-        with (
-            llm_chat_delivery_scope(state),
-            llm_chat_tool_trace_scope(trace),
-            llm_chat_context_scope(context),
-        ):
-            async with prepared_media_scope():
-                await llm_service.run_llm_tools(RunOutput(requirements=[requirement]), session=session, ctx=context)
-    result = json.loads(requirement.external_execution_result)
+async def test_native_validation_errors_expose_only_bounded_schema_paths(native_transport, monkeypatch, segments, diagnostic):
+    result, state, trace = await _rejected_call(native_transport, monkeypatch, segments)
     assert result["ok"] is False
     assert diagnostic in result["error"]
     assert _SECRET not in result["error"]
@@ -88,35 +89,61 @@ async def test_native_validation_errors_expose_only_bounded_schema_paths(native_
     assert state.text_messages == state.media_messages == state.text_chars == state.delivery_attempts == 0
 
 
-async def test_native_explicit_tags_do_not_bypass_packed_prose_validation(native_transport):
-    session = native_transport.session()
-    state, trace = DeliveryState(), ToolTraceRecorder()
-    context = Contexts({ITEM_SESSION: session})
-
-    async def no_resolution(_session, _reference):
-        raise AssertionError("Packed prose must be rejected before participant resolution")
-
-    requirement = RunRequirement(
-        ToolExecution(
-            tool_name="send_msg",
-            tool_args={
-                "segments": [
-                    {"type": "text", "text": "A separate opening reaction."},
-                    {"type": "break"},
-                    {"type": "text", "text": "An unrelated follow-up paragraph."},
-                ]
-            },
-            tool_call_id="tagged-but-packed",
-            external_execution_required=True,
-        )
-    )
-    async with native_tools() as dispatcher:
-        register_send_msg(dispatcher, SendMsgToolContext(no_resolution))
-        with llm_chat_delivery_scope(state), llm_chat_tool_trace_scope(trace), llm_chat_context_scope(context):
-            async with prepared_media_scope():
-                await llm_service.run_llm_tools(RunOutput(requirements=[requirement]), session=session, ctx=context)
-    result = json.loads(requirement.external_execution_result)
+async def test_native_explicit_tags_do_not_bypass_packed_prose_validation(native_transport, monkeypatch):
+    result, state, _trace = await _rejected_call(native_transport, monkeypatch, [
+        {"type": "text", "text": "A separate opening reaction."},
+        {"type": "break"},
+        {"type": "text", "text": "An unrelated follow-up paragraph."},
+    ])
     assert result["ok"] is False
     assert "multiple ordinary prose paragraphs or lines" in result["error"]
     assert native_transport.network.wire == []
     assert state.delivery_attempts == state.text_messages == state.media_messages == 0
+
+
+@pytest.mark.parametrize("reference", ["message_" + "a" * 32, "raw-platform-id", "", None])
+async def test_ordinary_native_send_rejects_explicit_quote_then_accepts_new_call(
+    native_transport, monkeypatch, reference,
+):
+    session = native_transport.session()
+    state, trace = DeliveryState(), ToolTraceRecorder()
+    segments = [{"type": "text", "text": "One normal reply."}]
+
+    async def no_resolution(_session, _reference):
+        raise AssertionError("A text-only send must not resolve a mention")
+
+    def after_rejection(payload):
+        tool = next(item for item in payload["messages"] if item["role"] == "tool")
+        assistant = next(item for item in payload["messages"] if item.get("tool_calls"))
+        assert tool["tool_call_id"] == assistant["tool_calls"][0]["id"]
+        result = json.loads(tool["content"])
+        assert result["ok"] is False
+        assert "Nothing was sent" in result["error"]
+        if reference:
+            assert reference not in tool["content"]
+        assert not native_transport.network.wire
+        assert state.text_messages == state.media_messages == state.text_chars == state.delivery_attempts == 0
+        return response(calls=[tool_call("send_msg", {"segments": segments}, "default-attribution")])
+
+    requests = install_provider(monkeypatch, [
+        response(calls=[tool_call("send_msg", {"segments": segments, "reply_to_ref": reference}, "unavailable-quote")]),
+        after_rejection,
+        response("[END_OF_RESPONSE]"),
+    ])
+    async with native_tools() as dispatcher:
+        register_send_msg(dispatcher, SendMsgToolContext(no_resolution))
+        with group_delivery_scope(session):
+            await generate_chat_response(
+                [{"role": "user", "content": "Reply to this message."}],
+                system="Use normal delivery attribution.", model="test-model", channel_id=session.channel.id,
+                ctx=Contexts({ITEM_SESSION: session}), web_limits=WebAccessLimits(0, 0, 0),
+                delivery_state=state, tool_trace=trace,
+            )
+
+    assert len(requests) == 3
+    assert [(event.status, event.effect) for event in trace.events] == [("rejected", "none"), ("succeeded", "confirmed")]
+    assert len(native_transport.network.wire) == len(native_transport.network.receipts) == 1
+    assert state.delivery_attempts == state.confirmed_deliveries == state.text_messages == 1
+    chain = MessageChain.of(native_transport.network.wire[0]["content"])
+    assert [item.id for item in chain.get(Quote)] == [session.event.message.id]
+    assert chain.extract_plain_text() == "One normal reply."

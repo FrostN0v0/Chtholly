@@ -28,6 +28,7 @@ from ..core.tool_trace import record_tool_evidence
 from ..agent_attachments import store_agent_attachment
 from ..core.image_options import ImageSize, ImageQuality, ImageBackground, ImageComplexity, ImageEditOutputFormat
 from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current_media_requirements
+from ..core.image_origin import image_origin
 
 
 @dataclass(slots=True)
@@ -223,6 +224,7 @@ def register_edit_image(
             warn=runtime.warn,
             tool_name="edit_image",
             provenance=provenance,
+            origin=image_origin("edited", prompt=normalized_prompt),
             no_save=source.no_save or any(reference.no_save for reference in references),
             collection_allowed=source.collection_allowed
             and all(reference.collection_allowed for reference in references),

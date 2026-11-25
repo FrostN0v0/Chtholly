@@ -29,7 +29,7 @@ from plugins.llm_chat.activity_changes import (
 )
 from plugins.llm_chat.companion.models import CompanionReview, CompanionContact
 from plugins.llm_chat.core.agent_trace import AgentEventDraft
-from plugins.llm_chat.relationships.audit import update_evaluation_events
+from plugins.llm_chat.memory.audit import update_extraction_events
 from plugins.llm_chat.companion.persistence import transaction
 from plugins.llm_chat.companion_admin_projection import CompanionAdminError
 
@@ -122,14 +122,14 @@ async def test_in_place_background_completion_has_new_revision(change_db):
 
 
 @pytest.mark.asyncio
-async def test_relationship_update_change_uses_callers_transaction(change_db):
+async def test_memory_update_change_uses_callers_transaction(change_db):
     database = change_db
     async with database.factory() as db, db.begin():
         event = AgentEvent(
             turn_id=database.turn.id,
             sequence=1,
-            event_type="relationship_evaluation",
-            payload_json='{"before":null}',
+            event_type="memory_extraction",
+            payload_json='{"changes":{}}',
             status="running",
             model_visible=False,
         )
@@ -140,8 +140,8 @@ async def test_relationship_update_change_uses_callers_transaction(change_db):
 
     async def abort_evaluation():
         async with database.factory() as db, db.begin():
-            await update_evaluation_events(db, [event_id], status="succeeded", payload={"after": {"trust": 40}})
-            raise RuntimeError("relation commit failed")
+            await update_extraction_events(db, [event_id], status="succeeded", payload={"changes": {"profile_patches": 1}})
+            raise RuntimeError("memory commit failed")
 
     with pytest.raises(RuntimeError):
         await abort_evaluation()
@@ -149,7 +149,7 @@ async def test_relationship_update_change_uses_callers_transaction(change_db):
         "changes"
     ] == []
     async with database.factory() as db, db.begin():
-        await update_evaluation_events(db, [event_id], status="succeeded", payload={"after": {"trust": 40}})
+        await update_extraction_events(db, [event_id], status="succeeded", payload={"changes": {"profile_patches": 1}})
     page = await activity_changes(database.source, after=baseline["change_cursor"], session_factory=database.factory)
     assert page["changes"][0]["ref"] == database.turn.turn_ref
     assert page["changes"][0]["session_id"] == database.source.id
@@ -302,7 +302,7 @@ async def test_companion_autoflush_updates_and_binding_removal_emit_exact_refs(c
             attempt_ref="contact-exact",
             scope_id=database.scope.id,
             persona_key="alpha",
-            mode_revision=1,
+            policy_revision=1,
             context_revision=1,
             origin_review_token="review-exact",
             member_ref="member-alice",

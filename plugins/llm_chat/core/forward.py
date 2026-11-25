@@ -233,9 +233,8 @@ def render_forward_node(
     """Render one normalized node into bounded model context."""
     rendered = _compact(" ".join(_render_part(part, image_descriptions) for part in node.parts))
     content = rendered or "[Empty forwarded message]"
-    limit = max(32, max_chars)
-    if len(content) > limit:
-        content = f"{content[: limit - 1]}…"
+    if len(content) > max_chars:
+        content = f"{content[:max_chars - 1]}…" if max_chars else ""
     return {"speaker": node.speaker, "content": content, "source": source}
 
 

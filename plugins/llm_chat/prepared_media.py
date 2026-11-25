@@ -8,14 +8,15 @@ from hashlib import sha256
 import logging
 from secrets import token_hex
 import binascii
-from contextlib import asynccontextmanager
+from contextlib import contextmanager, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import field, dataclass
-from collections.abc import Mapping, Callable, Sequence, Awaitable, AsyncIterator
+from collections.abc import Mapping, Callable, Iterator, Sequence, Awaitable, AsyncIterator
 
-from satori import Element
+from satori import Image, Element
 from arclet.entari import Session
 
+from .core.image_origin import ImageOrigin
 from .core.types import JSONType
 from .core.delivery import DeliveryRejected, require_llm_chat_delivery
 from .core.tool_trace import record_tool_evidence, current_tool_execution_ref
@@ -44,6 +45,9 @@ class PreparedMedia:
     image_ref: str = ""
     resource_ref: str = ""
     content_digest: str = ""
+    origin: ImageOrigin | None = None
+    no_save: bool = False
+    image_source: str = ""
 
     @property
     def kind(self) -> str:
@@ -74,6 +78,43 @@ class _PreparedMediaState:
 
 
 _ACTIVE: ContextVar[_PreparedMediaState | None] = ContextVar("llm_chat_prepared_media", default=None)
+_DELIVERY_IMAGES: ContextVar[tuple[Session, list[PreparedMedia]] | None] = ContextVar(
+    "llm_chat_prepared_delivery_images", default=None,
+)
+
+
+@contextmanager
+def prepared_image_delivery_scope(session: Session, media: Sequence[PreparedMedia]) -> Iterator[None]:
+    images = [item for item in media if isinstance(item.element, Image)]
+    token = _DELIVERY_IMAGES.set((session, images))
+    try:
+        yield
+    finally:
+        images.clear()  # also invalidate context inherited by detached tasks
+        _DELIVERY_IMAGES.reset(token)
+
+
+def confirmed_prepared_images(session: Session) -> dict[int, tuple[ImageOrigin | None, bool, str]]:
+    """Use live element identity, not equal pixels or the surrounding tool call."""
+    current = _DELIVERY_IMAGES.get()
+    if current is None:
+        return {}
+    sender, items = current
+    if (
+        sender.event is not session.event or sender.account.platform != session.account.platform
+        or sender.account.self_id != session.account.self_id or sender.channel.id != session.channel.id
+    ):
+        return {}
+    result: dict[int, tuple[ImageOrigin | None, bool, str]] = {}
+    for item in items:
+        if not item.consumed:
+            continue
+        key = id(item.element)
+        if key in result:
+            result[key] = (None, item.no_save or result[key][1], "")
+        else:
+            result[key] = (item.origin, item.no_save, item.image_source)
+    return result
 
 
 def _state(session: Session | None = None) -> _PreparedMediaState:
@@ -115,6 +156,8 @@ def prepare_media(
     metadata: Mapping[str, object] | None = None,
     image_ref: str = "",
     resource_ref: str = "",
+    origin: ImageOrigin | None = None,
+    no_save: bool = False,
 ) -> dict[str, JSONType]:
     """Store validated bytes without sending, reserving delivery, or publishing history."""
     state = _state(session)
@@ -126,6 +169,14 @@ def prepare_media(
         raise DeliveryRejected("Prepared media is empty")
     ensure_media_capacity(1, byte_count=byte_count)
     ref = f"media_{token_hex(16)}"
+    if isinstance(element, Image):
+        from .agent_context import current_agent_access, current_agent_access_is_live
+        from .image_resources.restrictions import forbids_saving
+
+        access = current_agent_access()
+        no_save = no_save or bool(
+            access is not None and current_agent_access_is_live() and forbids_saving(access.raw_user_text)
+        )
     item = PreparedMedia(
         ref,
         element,
@@ -139,6 +190,9 @@ def prepare_media(
         image_ref=image_ref,
         resource_ref=resource_ref,
         content_digest=_content_identity(element, byte_count),
+        origin=origin if isinstance(element, Image) and not no_save else None,
+        no_save=no_save,
+        image_source=element.src if isinstance(element, Image) else "",
     )
     state.entries[ref] = item
     state.byte_count += byte_count

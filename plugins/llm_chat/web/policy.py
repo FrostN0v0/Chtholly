@@ -63,15 +63,12 @@ def normalize_web_access_limits(
     read_limit: int,
     total_limit: int,
 ) -> WebAccessLimits:
-    """Return non-negative per-tool limits with a reachable total cap."""
+    """Keep the administrator's per-tool and total budgets unchanged."""
 
-    normalized_search = max(0, int(search_limit))
-    normalized_read = max(0, int(read_limit))
-    normalized_total = max(0, int(total_limit))
     return WebAccessLimits(
-        search_limit=normalized_search,
-        read_limit=normalized_read,
-        total_limit=min(normalized_total, normalized_search + normalized_read),
+        search_limit=search_limit,
+        read_limit=read_limit,
+        total_limit=total_limit,
     )
 
 

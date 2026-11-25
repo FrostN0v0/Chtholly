@@ -59,6 +59,7 @@ class SteeringState:
         self.applied_revision = 1
         self.accepting = True
         self.closed = False
+        self.input_sealed = False
         self.processor: Callable[[SteerInput], Awaitable[ChatMessage | None]] | None = None
         self.on_request: Callable[[list[ChatMessage]], None] | None = None
         self.request_budget_snapshot: tuple[frozenset[int], list[ChatMessage]] | None = None
@@ -117,7 +118,7 @@ class SteeringState:
         message_id = _message_id(session)
         if self.owns(session) or (message_id is not None and message_id in self._message_ids):
             return True
-        if self.closed or not self.accepting or len(self._inputs) >= MAX_STEER_INPUTS:
+        if self.closed or self.input_sealed or not self.accepting or len(self._inputs) >= MAX_STEER_INPUTS:
             return False
         entry = SteerInput(self.revision + 1, session, ctx, received_at or datetime.now(UTC).replace(tzinfo=None))
         self._inputs.append(entry)
@@ -163,6 +164,14 @@ class SteeringState:
         if self.closed or self.pending:
             return False
         self.accepting = False
+        self.input_sealed = True
+        return True
+
+    def seal_input(self) -> bool:
+        """Stop new receipt admission while allowing the already validated final delivery."""
+        if self.closed or self.pending:
+            return False
+        self.input_sealed = True
         return True
 
     def _check_open(self) -> None:

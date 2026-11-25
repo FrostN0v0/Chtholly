@@ -22,7 +22,7 @@ from . import provider
 from .types import ReviewClaim, CompanionConflict, ReflectionSnapshot
 from ..config import LLMChatConfig
 from ..models import ChatScope
-from .context import mode_baseline
+from .context import policy_baseline
 from .persistence import session
 from ..personality import session_persona, persona_scope_lock, resolve_scope_persona, remember_session_persona
 from .observations import reflection_input
@@ -72,7 +72,15 @@ def _bounded_prompt(
                     continue
                 episodes = member.get("episodes")
                 if isinstance(episodes, list) and episodes:
-                    episodes.pop(0)
+                    removed = episodes.pop(0)
+                    attention_ids = {
+                        turn_id for item in member.get("attention", ()) for turn_id in item.get("evidence_turn_ids", ())
+                    }
+                    if isinstance(removed, Mapping) and removed.get("turn_id") not in attention_ids:
+                        member["time_evidence"] = [
+                            item for item in member.get("time_evidence", ())
+                            if item.get("turn_id") != removed.get("turn_id")
+                        ]
                     trimmed = True
                     break
         if not trimmed:
@@ -102,7 +110,7 @@ async def run_reflection(
     recorder = AgentTurnRecorder(warn=warn)
     system = ""
     prompt = ""
-    model_name = config.companion_model or config.model or "default"
+    model_name = config.proactive_contact.review.model or config.chat.model or "default"
     with main_model_scope():
         model_error: Exception | None = None
         try:
@@ -121,19 +129,20 @@ async def run_reflection(
                 if ordinary is not None and ordinary_persona is not None and ordinary_persona.get("key") == persona.key
                 else None
             )
-            baseline = mode_baseline(
+            baseline = policy_baseline(
                 build_baseline_fingerprint(
                     model_name=model_name,
                     persona=persona.baseline_text,
                     tool_schemas=(),
                 ),
-                "companion",
+                snapshot.policy.participation,
+                proactive_contact=snapshot.policy.proactive_contact,
             )
             context_session, reason = await ensure_active_session(
                 scope,
                 baseline,
-                idle_minutes=config.session_idle_minutes,
-                max_turns=config.session_max_turns,
+                idle_minutes=config.context.idle_minutes,
+                max_turns=config.context.max_turns,
                 now=now.replace(tzinfo=None),
                 purpose="companion_reflection",
             )
@@ -169,18 +178,18 @@ async def run_reflection(
             status="started",
             payload={
                 "lease_token": claim.lease_token,
-                "mode_revision": claim.mode_revision,
+                "policy_revision": claim.policy_revision,
                 "context_revision": claim.context_revision,
-                "life_version": claim.life_version,
                 "source_session_ref": source_session_ref,
             },
         )
         recorder.append(
-            "conversation_mode",
+            "scope_policy",
             model_visible=False,
             payload={
-                "mode": "companion",
-                "revision": claim.mode_revision,
+                "participation": snapshot.policy.participation,
+                "proactive_contact": snapshot.policy.proactive_contact,
+                "revision": claim.policy_revision,
                 "context_revision": claim.context_revision,
                 "persona_key": claim.persona_key,
             },

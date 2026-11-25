@@ -29,7 +29,8 @@ _INPUT_ATTACHMENT_ENDPOINT = "/api/llm-chat/sessions/events"
 EVENT_TITLES = {
     "user_input": "用户输入",
     "engagement_decision": "回应意向",
-    "relationship_evaluation": "\u5173\u7cfb\u4e0e\u60c5\u7eea\u8bc4\u4f30",
+    "relationship_evaluation": "历史关系与情绪评估（已下线）",
+    "memory_extraction": "事实记忆提取",
     "response_decision": "\u81ea\u4e3b\u56de\u5e94\u7ed3\u679c",
     "model_attempt": "生成尝试（汇总）",
     "model_request": "模型请求",
@@ -44,11 +45,11 @@ EVENT_TITLES = {
     "steer_applied": "\u8865\u5145\u8f93\u5165\u5df2\u5e94\u7528",
     "steer_checkpoint": "\u8865\u5145\u8f93\u5165\u68c0\u67e5\u70b9",
     "context_selection": "上下文选择",
-    "persona_state": "人格与记忆",
-    "conversation_mode": "\u5bf9\u8bdd\u6a21\u5f0f",
+    "persona_state": "角色与事实记忆",
+    "conversation_mode": "历史对话模式（已下线）",
     "companion_trigger": "\u4e3b\u52a8\u8054\u7cfb\u6765\u6e90",
-    "companion_reflection": "\u5185\u90e8\u81ea\u4e3b\u590d\u76d8",
-    "companion_state": "\u89d2\u8272\u6d3b\u52a8\u4e0e\u6301\u7eed\u5173\u6ce8",
+    "companion_reflection": "主动联系规划",
+    "companion_state": "主动联系上下文",
     "companion_contact_decision": "\u5bbf\u4e3b\u8054\u7cfb\u51b3\u7b56",
 }
 ENGAGEMENT_LEVEL_LABELS = {

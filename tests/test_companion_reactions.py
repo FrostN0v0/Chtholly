@@ -10,7 +10,7 @@ from arclet.entari import Session, MessageCreatedEvent
 from satori.client import Account, ApiInfo
 import pytest_asyncio
 from arclet.letoderea import Contexts
-from companion_helpers import NOW, Clock, scope, until, config, response, tool_call, native_tools, install_provider
+from companion_helpers import NOW, Clock, scope, until, config, response, tool_call, native_tools, install_provider, set_policy
 from arclet.entari.session import EntariProtocol
 from test_companion_budget_queue import generate, incoming, bind_budget, prepared_dialogue
 
@@ -163,7 +163,7 @@ async def test_oversized_root_never_reacts_without_a_model_request(companion_db,
 @pytest.mark.asyncio
 async def test_low_score_and_observer_input_never_create_feedback(companion_db, reaction_transport):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="alpha", now=NOW)
     clock = Clock()
     scored = []
 

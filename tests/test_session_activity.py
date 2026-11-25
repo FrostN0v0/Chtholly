@@ -28,6 +28,7 @@ from plugins.llm_chat.models import (
     AgentEvent,
     ReminderTask,
     ContextSession,
+    CanonicalIdentity,
     ReminderOccurrence,
     SessionPersonaSnapshot,
 )
@@ -39,6 +40,7 @@ from plugins.llm_chat.questions.models import PendingQuestion
 from plugins.llm_chat.conversation_journal import store as journal_store
 from plugins.llm_chat.conversation_journal.models import JournalMessage, JournalTurnSource, JournalMessageVersion
 from plugins.llm_chat.conversation_journal.projection import MessageProjection
+from plugins.llm_chat.product_migration import initialize_product_store
 
 AT = datetime(2026, 10, 20, 12)
 PREFIX = "/api/llm-chat/sessions"
@@ -56,6 +58,7 @@ async def activity_db(monkeypatch):
         await initialize_activity_changes(db)
         await db.commit()
     await journal_store.initialize_journal_store(session_factory=factory, now=AT)
+    await initialize_product_store("chtholly", session_factory=factory, now=AT)
     service = AgentAdminService(LLMChatConfig(), [])
     try:
         yield factory, service
@@ -188,7 +191,7 @@ async def _contact(db, scope, source, member, ref, *, review="none", at=AT):
         attempt_ref=ref,
         scope_id=scope.id,
         persona_key=member.persona_key,
-        mode_revision=1,
+        policy_revision=1,
         context_revision=1,
         origin_review_token=review,
         member_ref=member.member_ref,
@@ -746,6 +749,13 @@ async def test_activity_merges_message_question_coverage_and_in_place_changes(ac
     assert edited["message"]["content"] == "edited saved text"
     assert edited["revision"] > message_item["revision"]
     assert edited["message"]["source_revision"] == 2
+    current_body = (await service.message_detail(source.session_ref, native.message_ref, view="conversation"))["message"]
+    assert current_body["content"] == "edited saved text"
+    assert current_body["source_revision"] == 2
+    assert "versions" not in current_body
+    assert "saved text saved text" not in json.dumps(current_body)
+    audit = (await service.message_detail(source.session_ref, native.message_ref))["message"]
+    assert [row["source_revision"] for row in audit["versions"]] == [1, 2]
     revised_card = next(item["turn"] for item in delta["items"] if item["kind"] == "turn")
     assert revised_card["message_directions_in_timeline"]["incoming"] is False
     assert revised_card["message_event_refs"]["incoming"] == []
@@ -857,6 +867,9 @@ async def test_restored_activity_routes_preserve_auth_scope_and_private_headers(
             response = await client.get(path)
             assert response.status_code == 401
             assert response.headers["cache-control"] == "private, no-store"
+        settings_path = f"{PREFIX}/scopes/{scope.scope_ref}/settings"
+        assert (await client.get(settings_path)).status_code == 401
+        assert (await client.put(settings_path, json={}, headers={"Origin": "http://test"})).status_code == 401
         client.headers["x-admin"] = "yes"
         assert (await client.get(paths[0])).status_code == 200
         for path in paths[1:]:
@@ -890,8 +903,7 @@ async def test_restored_activity_routes_preserve_auth_scope_and_private_headers(
 
 @pytest.mark.asyncio
 async def test_native_batched_evidence_keeps_host_authorship_aliases_and_legacy_fallback(activity_db):
-    from plugins.llm_chat.models import RelationshipIdentity
-    from plugins.llm_chat.companion.evidence import has_member_inputs
+    from plugins.llm_chat.participant_evidence import has_member_inputs
 
     factory, _service = activity_db
     async with factory() as db:
@@ -934,7 +946,7 @@ async def test_native_batched_evidence_keeps_host_authorship_aliases_and_legacy_
             },
             visible=True,
         )
-        db.add(RelationshipIdentity(source_user_id="qq-alice", target_user_id="alice", channel_id=scope.channel_id))
+        db.add(CanonicalIdentity(source_user_id="qq-alice", target_user_id="alice", channel_id=scope.channel_id))
         await db.commit()
     async with factory() as db:
         values = await has_member_inputs(
@@ -1310,7 +1322,411 @@ async def test_session_activity_uses_receive_or_exact_link_membership_not_whole_
     detail = await service.message_detail(source.session_ref, native.message_ref)
     assert detail["session_ref"] == original.session_ref
     assert detail["message"]["content"] == "reused native message"
+    found = await service.list_sessions(scope.scope_ref, text="reused native", member="alice")
+    assert {item["session_ref"] for item in found["items"]} == {source.session_ref, original.session_ref}
+    assert all(item["match"]["message_ref"] == native.message_ref for item in found["items"])
     for session, message in ((unrelated, native), (source, sessionless), (original, sessionless)):
         with pytest.raises(AgentAdminError) as denied:
             await service.message_detail(session.session_ref, message.message_ref)
         assert denied.value.status == 404
+
+
+@pytest.mark.asyncio
+async def test_session_search_binds_filters_to_one_real_message_before_pagination(activity_db):
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db, "searchable-channel")
+        first = await _session(db, scope)
+        turn = await _turn(db, first, user="alice", at=AT)
+        event = await _event(db, turn, "user_input", {"input_format": "structured_user_turn", "content": json.dumps({
+            "speaker": "Alice", "speaker_id": "platform-alice", "content": "animation 100%_ literal",
+            "reply_to": {"speaker": "Bob", "speaker_id": "platform-bob", "content": "quote-only-secret"},
+        })})
+        event.created_at = AT
+        second = await _turn(db, first, user="bob", at=AT + timedelta(days=1))
+        other = await _event(db, second, "user_input", {"content": "unrelated text"})
+        other.created_at = AT + timedelta(days=1)
+        for _ in range(5):
+            await _session(db, scope)
+        foreign_scope = await _scope(db, "other-channel")
+        foreign = await _session(db, foreign_scope)
+        await db.commit()
+    matches = await service.list_sessions(scope.scope_ref, 1, purpose="chat", text="animation", member="platform-alice", start="2026-10-20", end="2026-10-20")
+    assert [item["session_ref"] for item in matches["items"]] == [first.session_ref]
+    assert matches["items"][0]["title"] == "animation 100%_ literal"
+    assert matches["items"][0]["match"]["turn_ref"] == turn.turn_ref
+    assert matches["items"][0]["match"]["event_ref"] == event.event_ref
+    assert not (await service.list_sessions(scope.scope_ref, text="animation", member="bob"))["items"]
+    assert not (await service.list_sessions(scope.scope_ref, text="quote-only-secret"))["items"]
+    assert not (await service.list_sessions(scope.scope_ref, member="platform-bob"))["items"]
+    assert not (await service.list_sessions(scope.scope_ref, text="animation", start="2026-10-21"))["items"]
+    assert not (await service.list_sessions(foreign_scope.scope_ref, text="animation"))["items"]
+    assert (await service.list_sessions(scope.scope_ref, text="100%_"))["items"]
+    page = await service.list_sessions(scope.scope_ref, 1, purpose="chat")
+    with pytest.raises(AgentAdminError, match="cursor"):
+        await service.list_sessions(scope.scope_ref, purpose="chat", text="animation", cursor=page["next_cursor"])
+    with pytest.raises(AgentAdminError, match="日期"):
+        await service.list_sessions(scope.scope_ref, start="2026-10-21", end="2026-10-20")
+    scopes = await service.list_scopes(1, search="searchable")
+    assert [item["scope_ref"] for item in scopes["items"]] == [scope.scope_ref]
+    assert foreign.session_ref != first.session_ref
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("depth", "structured", "expected"),
+    [(4, False, "needle"), (5, False, '{"content": "needle"}'), (2, True, '{"content": "needle"}')],
+)
+async def test_session_search_preserves_legacy_depth_and_structured_literal_content(
+    activity_db, depth, structured, expected,
+):
+    factory, service = activity_db
+    content = "needle"
+    for _ in range(depth):
+        content = json.dumps({"content": content})
+    payload = {"content": content}
+    if structured:
+        payload["input_format"] = "structured_user_turn"
+    async with factory() as db:
+        scope = await _scope(db)
+        session = await _session(db, scope)
+        turn = await _turn(db, session)
+        await _event(db, turn, "user_input", payload)
+        await db.commit()
+    found = await service.list_sessions(scope.scope_ref, text="needle")
+    assert [item["session_ref"] for item in found["items"]] == [session.session_ref]
+    assert found["items"][0]["title"] == expected
+    assert found["items"][0]["match"]["content"] == expected
+
+
+@pytest.mark.asyncio
+async def test_scope_settings_are_read_only_on_get_and_require_origin_and_cas(activity_db):
+    from plugins.llm_chat.models import ReminderPreference, MigrationState, ScopePersonaSelection
+    from plugins.llm_chat.scope_policy_models import ScopePolicy
+    from plugins.llm_chat.scope_policy_migration import MIGRATION_KEY
+
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        await db.commit()
+    app = FastAPI()
+    app.include_router(create_agent_sessions_router(service, asset_dir=Path("plugins/llm_chat/webui_sessions")))
+    path = f"{PREFIX}/scopes/{scope.scope_ref}/settings"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.get(path)
+        assert response.status_code == 200
+        item = response.json()["item"]
+        assert item["participation"] == "followup"
+        assert item["proactive_contact"] is False
+        assert response.headers["etag"] == item["etag"]
+        async with factory() as db:
+            assert await db.get(ScopePolicy, scope.id) is None
+            assert await db.get(ScopePersonaSelection, scope.id) is None
+        payload = {"participation": "directed", "proactive_contact": True}
+        assert (await client.put(path, json=payload, headers={"Origin": "http://test"})).status_code == 428
+        assert (await client.put(path, json=payload, headers={"Origin": "http://evil", "If-Match": item["etag"]})).status_code == 403
+        headers = {"Origin": "http://test", "If-Match": item["etag"]}
+        invalid = await client.put(path, json={**payload, "consent": True}, headers=headers)
+        assert invalid.status_code == 400
+        saved = await client.put(path, json=payload, headers=headers)
+        assert saved.status_code == 200
+        updated = saved.json()["item"]
+        assert updated["participation"] == "directed" and updated["proactive_contact"] is True
+        assert updated["revision"] == item["revision"] + 1
+        assert updated["persona_inherited"] is True
+        assert (await client.put(path, json=payload, headers=headers)).status_code == 409
+        async with factory() as db:
+            assert await db.get(ScopePersonaSelection, scope.id) is None
+            assert await db.scalar(select(func.count()).select_from(ReminderPreference)) == 0
+            # An old range with missing migrated policy must not inherit new permissions.
+            row = await db.get(ScopePolicy, scope.id)
+            await db.delete(row)
+            marker = await db.get(MigrationState, MIGRATION_KEY)
+            marker.details_json = json.dumps({"last_legacy_scope_id": scope.id})
+            await db.commit()
+        assert (await client.get(path)).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_life_free_reviews_use_stable_session_keys_and_committed_reference_changes(activity_db):
+    from plugins.llm_chat.companion.models import ContactReview
+
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        source = await _session(db, scope)
+        native_session = await _session(db, scope, purpose="companion_reflection")
+        native = await _turn(db, native_session, trigger="reflection", at=AT)
+        review = ContactReview(
+            lease_token="current-lease", scope_id=scope.id, persona_key="alpha", policy_revision=2,
+            context_revision=3, lease_deadline=AT + timedelta(minutes=5), budget_day="2026-10-20", started_at=AT,
+        )
+        db.add(review)
+        await _event(db, native, "companion_reflection", {
+            "lease_token": review.lease_token, "source_session_ref": source.session_ref,
+        }, status="started")
+        await record_activity_change(db, scope_id=scope.id, session_id=None, kind="review", ref=review.lease_token)
+        await db.commit()
+    initial = await service.list_activity(source.session_ref)
+    assert [item["key"] for item in initial["items"]] == ["review:current-lease"]
+    old_revision = initial["items"][0]["revision"]
+    async with factory() as db:
+        row = await db.get(ContactReview, "current-lease")
+        row.status = "completed"
+        row.committed_ref = "committed-current"
+        row.finished_at = AT + timedelta(seconds=1)
+        row.proposal_json = json.dumps({"attention": [], "contact": None, "review_after_minutes": 15, "decision_summary": "No contact needed."})
+        await record_activity_change(db, scope_id=scope.id, session_id=None, kind="review", ref=row.committed_ref)
+        await db.commit()
+    changed = await service.list_activity(source.session_ref, after=initial["change_cursor"])
+    assert [item["key"] for item in changed["items"]] == ["review:current-lease"]
+    assert changed["items"][0]["revision"] > old_revision
+    assert changed["items"][0]["review"]["committed"] is True
+    page = await service.companion_reviews(scope.scope_ref)
+    assert page["items"][0]["activity_session_refs"] == [source.session_ref]
+    assert page["items"][0]["contact_proposed"] is False
+    detail = await service.companion_review_detail(scope.scope_ref, "committed-current")
+    assert detail["review_ref"] == "current-lease"
+    assert detail["transaction_committed"] is True
+    assert detail["proposal"]["decision_summary"] == "No contact needed."
+    assert detail["legacy_simulation"] is None
+    assert "life_version" not in detail and "life_before" not in detail["changes"]
+
+
+@pytest.mark.asyncio
+async def test_reading_bundle_preserves_answer_failure_and_receipt_without_diagnostic_bodies(activity_db):
+    factory, service = activity_db
+    response_text = "The answer is available. " * 600
+    async with factory() as db:
+        scope = await _scope(db)
+        session = await _session(db, scope)
+        previous = await _turn(db, session)
+        await _event(db, previous, "user_input", {"content": "PREVIOUS TURN INPUT"})
+        turn = await _turn(db, session)
+        await _event(db, turn, "user_input", {
+            "input_format": "structured_user_turn",
+            "content": json.dumps({
+                "speaker": "Alice", "speaker_id": "private-speaker-id", "content": "The real question.",
+                "reply_to": {"speaker": "Bob", "content": "The quoted question."},
+                "forwarded_messages": [{"speaker": "Carol", "content": "Forwarded user context."}],
+                "runtime_prompt": "RUNTIME PREPARATION",
+            }),
+        })
+        request = await _event(db, turn, "model_request", {
+            "request_id": "request-one", "model": "example-model", "capture_status": "complete",
+            "messages": [
+                {"role": "system", "content": "DIAGNOSTIC CONTEXT " * 5000},
+                {"role": "developer", "content": "DEVELOPER PREPARATION"},
+                {"role": "user", "content": "PREVIOUS TURN INPUT"},
+                {"role": "user", "content": "PROVIDER RUNTIME PREPARATION"},
+            ],
+            "tools": [{"name": "DIAGNOSTIC TOOL SCHEMA"}],
+        })
+        await _event(db, turn, "model_response", {
+            "request_id": "request-one", "content": response_text, "capture_status": "complete",
+        }, status="succeeded")
+        call = await _event(db, turn, "assistant_tool_call", {
+            "audit_arguments": {"data": {"query": "LARGE TOOL ARGUMENT " * 5000}, "capture_status": "complete"},
+        })
+        call.tool_name = "read_web_page"
+        call.execution_ref = "execution-one"
+        result = await _event(db, turn, "tool_result", {
+            "audit_result": {
+                "data": {"error": "Page unavailable", "body": "LARGE TOOL RESULT " * 5000},
+                "capture_status": "complete",
+            },
+        }, status="failed")
+        result.tool_name = "read_web_page"
+        result.execution_ref = "execution-one"
+        delivered = await _event(db, turn, "message_delivery", {
+            "content": "Delivered text.", "capture_status": "complete",
+        }, status="confirmed")
+        delivered.effect = "confirmed"
+        await _event(db, turn, "assistant_output", {"content": "Unconfirmed draft."})
+        await db.commit()
+    reading = await service.turn_bundle(turn.turn_ref, view="reading")
+    inspection = reading["inspection"]
+    model = inspection["model_calls"][0]
+    assert model["output_display"] == {"kind": "value", "value": response_text, "truncated": False}
+    assert model["request_event_ref"] == request.event_ref
+    assert model["input_deferred"] is False
+    input_text = "Alice：The real question.\n[引用 Bob] The quoted question.\n[引用 Carol] Forwarded user context."
+    assert model["input_display"] == {
+        "kind": "messages", "items": [{"role": "user", "content": input_text}], "truncated": False,
+    }
+    assert model["input_preview"] == input_text
+    tool = inspection["tool_calls"][0]
+    assert (tool["status"], tool["result_preview"]) == ("failed", "Page unavailable")
+    assert (tool["arguments_path"], tool["result_path"]) == ("audit_arguments.data", "audit_result.data")
+    assert tool["arguments_deferred"] is True and tool["result_deferred"] is True
+    assert tool["result_event_ref"] == result.event_ref
+    assert [output["content"] for output in inspection["outputs"]] == ["Delivered text."]
+    text = json.dumps(reading)
+    assert all(marker not in text for marker in (
+        "DIAGNOSTIC CONTEXT", "DEVELOPER PREPARATION", "PREVIOUS TURN INPUT", "RUNTIME PREPARATION",
+        "private-speaker-id", "LARGE TOOL ARGUMENT", "LARGE TOOL RESULT",
+    ))
+    diagnostic = await service.turn_bundle(turn.turn_ref)
+    assert "DIAGNOSTIC CONTEXT" in diagnostic["inspection"]["model_calls"][0]["input_preview"]
+    assert diagnostic["view"] == "diagnostic"
+    assert reading["revision"] != diagnostic["revision"]
+    with pytest.raises(AgentAdminError) as unknown:
+        await service.turn_bundle(turn.turn_ref, view="unknown")
+    assert unknown.value.code == "invalid_view"
+
+
+@pytest.mark.asyncio
+async def test_reading_model_inputs_follow_recorded_input_order_at_each_call(activity_db):
+    factory, service = activity_db
+    literal = json.dumps({"content": "Literal JSON supplied by the user", "system": "A genuine literal field"})
+    async with factory() as db:
+        scope = await _scope(db)
+        session = await _session(db, scope)
+        turn = await _turn(db, session)
+        await _event(db, turn, "user_input", {
+            "input_format": "structured_user_turn",
+            "content": json.dumps({
+                "speaker": "Alice", "content": literal,
+                "system": "HOST SYSTEM PREPARATION", "runtime_context": "HOST RUNTIME CONTEXT",
+                "previous_turn": {"content": "HOST PREVIOUS TURN"},
+            }),
+        })
+        await _event(db, turn, "steer_received", {"content": "UNAPPLIED SUPPLEMENT"})
+        await _event(db, turn, "model_request", {
+            "request_id": "first", "capture_status": "complete",
+            "messages": [{"role": "user", "content": "PROVIDER-ONLY CONTEXT"}],
+        })
+        await _event(db, turn, "model_response", {"request_id": "first", "content": "First answer"})
+        await _event(db, turn, "user_input", {
+            "content": "Applied supplementary instruction", "steer_sequence": 2,
+            "speaker": "Bob", "host_author": {"version": 1, "display_name": "Host-bound Bob"},
+        }, status="applied")
+        await _event(db, turn, "model_request", {"request_id": "second", "capture_status": "complete"})
+        await _event(db, turn, "user_input", {"content": "Input received after the second request"})
+        await _event(db, turn, "model_response", {"request_id": "second", "content": "Second answer"})
+        await _event(db, turn, "model_response", {"request_id": "orphan", "content": "Response without a request"})
+        await db.commit()
+    reading = await service.turn_bundle(turn.turn_ref, view="reading")
+    first, second, orphan = reading["inspection"]["model_calls"]
+    root = {"role": "user", "content": f"Alice：{literal}"}
+    supplement = {"role": "user", "content": "Applied supplementary instruction", "name": "Host-bound Bob"}
+    assert first["input_display"] == {"kind": "messages", "items": [root], "truncated": False}
+    assert second["input_display"] == {"kind": "messages", "items": [root, supplement], "truncated": False}
+    assert orphan["request_event_ref"] is None
+    assert orphan["input_display"]["items"] == [
+        root, supplement, {"role": "user", "content": "Input received after the second request"},
+    ]
+    assert all(call["input_deferred"] is False for call in (first, second, orphan))
+    displayed = json.dumps([call["input_display"] for call in (first, second, orphan)])
+    assert all(marker not in displayed for marker in (
+        "HOST SYSTEM PREPARATION", "HOST RUNTIME CONTEXT", "HOST PREVIOUS TURN",
+        "UNAPPLIED SUPPLEMENT", "PROVIDER-ONLY CONTEXT",
+    ))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("payload", "expected_items", "truncated"),
+    [
+        (None, None, False),
+        ({}, None, False),
+        ({"content": None}, None, False),
+        ({"content": {"omitted": "size_limit", "size": 3000}, "capture_status": "overflow"}, None, True),
+        ({"content": ""}, [{"role": "user", "content": ""}], False),
+        ({"content": "Saved prefix", "capture_status": "partial"}, [{"role": "user", "content": "Saved prefix"}], True),
+        ({"content": "Truncated receipt", "text_truncated": True}, [{"role": "user", "content": "Truncated receipt"}], True),
+        (
+            {"content": '{"content":"Literal preview"}', "input_format": "plain_preview"},
+            [{"role": "user", "content": '{"content":"Literal preview"}'}], False,
+        ),
+        ({"content": "{not valid JSON"}, [{"role": "user", "content": "{not valid JSON"}], False),
+        (
+            {"content": {"speaker": "Alice", "content": "Mapped user input", "reply_to": {"speaker": "Bob", "content": "Quoted input"}}},
+            [{"role": "user", "content": "Alice：Mapped user input\n[引用 Bob] Quoted input"}], False,
+        ),
+        ({"content": "Legacy input", "capture_status": {"unknown": True}}, [{"role": "user", "content": "Legacy input"}], False),
+        (
+            {"content": "long user input " * 300},
+            [{"role": "user", "content": ("long user input " * 300)[:2399] + "…"}], True,
+        ),
+    ],
+    ids=["absent", "missing-content", "null-content", "omitted", "empty", "partial", "receipt-truncated", "plain-preview", "literal-text", "mapped-input", "unknown-capture-status", "bounded-input"],
+)
+async def test_reading_model_input_keeps_missing_empty_and_partial_truth(activity_db, payload, expected_items, truncated):
+    factory, service = activity_db
+    async with factory() as db:
+        scope = await _scope(db)
+        session = await _session(db, scope)
+        turn = await _turn(db, session)
+        if payload is not None:
+            await _event(db, turn, "user_input", payload)
+        await _event(db, turn, "model_request", {
+            "request_id": "request", "capture_status": "complete",
+            "messages": [
+                {"role": "system", "content": "SYSTEM INPUT MUST NOT BE A FALLBACK"},
+                {"role": "user", "content": "HISTORY INPUT MUST NOT BE A FALLBACK"},
+            ],
+        })
+        await db.commit()
+    reading = await service.turn_bundle(turn.turn_ref, view="reading")
+    call = reading["inspection"]["model_calls"][0]
+    assert call["input_deferred"] is False
+    assert call["input_display"] == (
+        {"kind": "messages", "items": expected_items, "truncated": truncated}
+        if expected_items is not None else {"kind": "value", "value": None, "truncated": truncated}
+    )
+    expected_preview = expected_items[0]["content"] if expected_items is not None else ""
+    if len(expected_preview) > 400:
+        expected_preview = expected_preview[:399] + "…"
+    assert call["input_preview"] == expected_preview
+    assert call["status"] == "not_recorded"
+    assert call["output_kind"] == "empty" and call["output_display"] is None
+    assert "MUST NOT BE A FALLBACK" not in json.dumps(reading)
+
+
+@pytest.mark.asyncio
+async def test_reading_model_outputs_keep_full_captured_values_and_capture_omissions(activity_db):
+    factory, service = activity_db
+    long_text = "A captured response paragraph.\n" * 500
+    long_error = {"type": "ProviderError", "message": "A genuine provider failure. " * 500}
+    content_blocks = [{"type": "text", "text": long_text}]
+    omission = {"omitted": "size_limit", "size": 2_000_001}
+    cases = [
+        ({"content": long_text, "capture_status": "complete"}, "content", long_text, False),
+        ({"content": content_blocks, "capture_status": "complete"}, "content", content_blocks, False),
+        ({"error": long_error, "capture_status": "complete"}, "error", long_error, False),
+        ({"refusal": long_text, "capture_status": "complete"}, "refusal", long_text, False),
+        ({"content": omission, "capture_status": "overflow"}, "content", omission, True),
+        ({"content": "Captured prefix", "capture_status": "partial"}, "content", "Captured prefix", True),
+        ({"error": "Captured error prefix", "capture_status": "overflow"}, "error", "Captured error prefix", True),
+        ({
+            "content": "Captured public answer", "capture_status": "redacted",
+            "redactions": [{"path": "$.thinking", "type": "private_content"}],
+        }, "content", "Captured public answer", False),
+        ({"content": "Legacy captured answer"}, "content", "Legacy captured answer", False),
+        ({"content": "Unknown capture status", "capture_status": {"unknown": True}}, "content", "Unknown capture status", False),
+    ]
+    async with factory() as db:
+        scope = await _scope(db)
+        session = await _session(db, scope)
+        turn = await _turn(db, session)
+        for index, (payload, _path, _value, _truncated) in enumerate(cases):
+            request_id = f"request-{index}"
+            await _event(db, turn, "model_request", {"request_id": request_id, "capture_status": "complete"})
+            await _event(db, turn, "model_response", {**payload, "request_id": request_id}, status="failed" if "error" in payload else "succeeded")
+        await _event(db, turn, "model_request", {"request_id": "tool-only", "capture_status": "complete"})
+        await _event(db, turn, "model_response", {
+            "request_id": "tool-only", "content": None,
+            "tool_calls": [{"function": {"name": "lookup", "arguments": "{}"}}],
+        }, status="succeeded")
+        await db.commit()
+    calls = (await service.turn_bundle(turn.turn_ref, view="reading"))["inspection"]["model_calls"]
+    assert len(calls) == len(cases) + 1
+    for call, (payload, path, value, truncated) in zip(calls[:-1], cases, strict=True):
+        assert call["output_kind"] == ("error" if path in {"error", "refusal"} else "content")
+        assert call["output_path"] == path
+        assert call["output_display"] == {"kind": "value", "value": value, "truncated": truncated}
+        assert len(call["output_preview"]) <= 400
+        assert call["status"] == ("failed" if "error" in payload else "succeeded")
+    assert calls[-1]["output_kind"] == "tool_calls"
+    assert calls[-1]["output_display"] is None and calls[-1]["output_preview"] == ""

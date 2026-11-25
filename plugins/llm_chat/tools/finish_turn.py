@@ -10,7 +10,7 @@ from arclet.entari.plugin.model import PluginDispatcher
 
 from utils.turn_resolution_core import current_turn_resolution
 
-from ..steering import check_steer_boundary
+from ..steering import check_steer_boundary, current_steering, SteerPending
 from ..core.types import JSONType
 from ._registration import register_tool
 from ..core.delivery import (
@@ -70,6 +70,8 @@ async def finish_turn(
     outcome: Literal["silent", "declined", "delivered"],
     reason: str = "",
     reply: str = "",
+    continuation: Literal["listen", "end"] | None = None,
+    engaged_speakers: list[str] | None = None,
 ) -> dict[str, JSONType]:
     """End this turn deliberately rather than returning an ambiguous empty result.
 
@@ -80,6 +82,9 @@ async def finish_turn(
         outcome: silent sends nothing; declined sends the supplied refusal; delivered ends after confirmed output.
         reason: A short state or factual cause for private administration, never inner reasoning.
         reply: A short truthful refusal, required only for declined; leave empty for silent or delivered.
+        continuation: listen passively accepts this member's later input; end closes the exchange. Neither schedules a wakeup.
+        engaged_speakers: Only for current ambient inputs and only with delivered. Use exact live speaker IDs
+            whose own input received this confirmed reply, never quoted authors, bystanders or the whole batch.
     """
     check_steer_boundary()
     resolution = current_turn_resolution()
@@ -113,6 +118,27 @@ async def finish_turn(
         requirements = current_media_requirements()
         if requirements is not None and requirements.intent.requires_provenance and not requirements.confirmed:
             raise DeliveryRejected("Delivered finish requires a confirmed image satisfying the requested provenance")
+    from ..companion.dialogue_control import current_dialogue_control
+
+    control = current_dialogue_control()
+    if outcome != "delivered" and (continuation == "listen" or engaged_speakers):
+        raise DeliveryRejected("Only confirmed delivered output can grant continuation or engagement")
+    if continuation not in {None, "listen", "end"}:
+        raise DeliveryRejected("continuation must be listen or end")
+    if control is None and (continuation is not None or engaged_speakers is not None):
+        raise DeliveryRejected("Continuation requires a live dialogue control")
+    staged = None
+    if control is not None:
+        try:
+            staged = control.validate(continuation if outcome == "delivered" else "end", engaged_speakers)
+        except ValueError as exc:
+            raise DeliveryRejected(str(exc)) from exc
+    steering = current_steering()
+    if steering is not None and not steering.seal_input():
+        raise SteerPending("New input arrived before terminal continuation commit")
+    # No await: failed field/source/delivery validation cannot leak engagement.
+    if staged is not None:
+        control.commit(*staged)
     resolution.set(outcome, reason=reason, reply=reply, source="model")
     return {"outcome": outcome}
 

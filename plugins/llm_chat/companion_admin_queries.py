@@ -15,9 +15,9 @@ from entari_plugin_database import get_session
 
 from .models import AgentTurn, ChatScope, AgentEvent, ContextSession
 from .companion.types import CompanionCorruptState
-from .companion.models import CompanionMember, CompanionReview, CompanionContact, CompanionChatEvidence
+from .companion.models import CompanionMember, CompanionContact, CompanionChatEvidence
 from .core.personality import validate_persona_key
-from .companion.evidence import has_member_inputs
+from .participant_evidence import has_member_inputs
 from .session_inspection import summarize_usage, project_model_calls
 from .companion.persistence import receipts
 from .companion_admin_projection import (
@@ -29,6 +29,7 @@ from .companion_admin_projection import (
     bounded_value,
     reflection_records,
 )
+from .session_review_records import ReviewRecord, review_records, review_record
 
 _MAX_EVENTS = 64
 _MAX_CONTACTS = 20
@@ -46,7 +47,7 @@ async def scoped_scope(db: Any, scope_ref: str) -> ChatScope:
     return scope
 
 
-def _cursor(row: CompanionReview, scope_ref: str, persona_key: str, status: str) -> str:
+def _cursor(row: ReviewRecord, scope_ref: str, persona_key: str, status: str) -> str:
     payload = {
         "scope": scope_ref,
         "persona": persona_key,
@@ -82,7 +83,7 @@ def _cursor_values(cursor: str, scope_ref: str, persona_key: str, status: str) -
 
 
 async def _native_turns(
-    db: Any, scope_id: int, reviews: Sequence[CompanionReview]
+    db: Any, scope_id: int, reviews: Sequence[ReviewRecord]
 ) -> dict[str, tuple[AgentTurn, ContextSession]]:
     if not reviews:
         return {}
@@ -250,11 +251,12 @@ def _model_projection(events: Sequence[AgentEvent], status: str) -> tuple[str | 
 
 
 async def _contacts(
-    db: Any, scope_id: int, reviews: Sequence[CompanionReview]
+    db: Any, scope_id: int, reviews: Sequence[ReviewRecord]
 ) -> tuple[dict[str, list[CompanionContact]], set[str]]:
     grouped = {row.lease_token: [] for row in reviews}
     if not reviews:
         return grouped, set()
+    origins = {row.committed_ref or row.lease_token: row.lease_token for row in reviews}
     ranked = (
         select(
             CompanionContact.attempt_ref,
@@ -265,7 +267,7 @@ async def _contacts(
             )
             .label("rank"),
         )
-        .where(CompanionContact.scope_id == scope_id, CompanionContact.origin_review_token.in_(grouped))
+        .where(CompanionContact.scope_id == scope_id, CompanionContact.origin_review_token.in_(origins))
         .subquery()
     )
     rows = (
@@ -279,12 +281,13 @@ async def _contacts(
     personas = {row.lease_token: row.persona_key for row in reviews}
     truncated = set()
     for contact, rank in rows:
-        if contact.persona_key != personas[contact.origin_review_token]:
+        review_ref = origins[contact.origin_review_token]
+        if contact.persona_key != personas[review_ref]:
             continue
         if rank > _MAX_CONTACTS:
-            truncated.add(contact.origin_review_token)
+            truncated.add(review_ref)
         else:
-            grouped[contact.origin_review_token].append(contact)
+            grouped[review_ref].append(contact)
     return grouped, truncated
 
 
@@ -340,7 +343,7 @@ def _contact_item(row: CompanionContact, links: Mapping[str, object], *, detail:
                 "transport_started_at": utc(row.transport_started_at),
                 "transport_inflight": row.transport_inflight,
                 "previous_contact_at": utc(row.previous_contact_at),
-                "mode_revision": row.mode_revision,
+                "mode_revision": row.policy_revision,
                 "context_revision": row.context_revision,
                 "member_version": row.member_version,
                 "receipt_capture": "recorded" if count is not None else "invalid",
@@ -350,16 +353,16 @@ def _contact_item(row: CompanionContact, links: Mapping[str, object], *, detail:
 
 
 def _summary(
-    row: CompanionReview,
+    row: ReviewRecord,
     native: tuple[AgentTurn, ContextSession] | None,
     events: Sequence[AgentEvent],
     contacts: list[dict[str, object]],
 ) -> dict[str, object]:
-    records = reflection_records(events, review_ref=row.lease_token)
-    proposal = records["proposal"]
+    records = reflection_records(events, review_ref=row.committed_ref or row.lease_token)
+    proposal = records["proposal"] or json_object(row.proposal_json)
     state = records["state"]
     model, calls = _model_projection(events, native[0].status if native else row.status)
-    committed = row.status == "completed" and row.committed_life_version is not None
+    committed = bool(row.committed)
     return {
         "review_ref": row.lease_token,
         "persona_key": row.persona_key,
@@ -367,10 +370,12 @@ def _summary(
         "reason": row.reason[:1000],
         "started_at": utc(row.started_at),
         "finished_at": utc(row.finished_at),
-        "mode_revision": row.mode_revision,
+        "policy_revision": row.policy_revision,
         "context_revision": row.context_revision,
-        "life_version": row.life_version,
-        "committed_life_version": row.committed_life_version,
+        "legacy_simulation": {"life_version": row.life_version, "committed_life_version": row.committed_life_version} if row.legacy else None,
+        **({"mode_revision": row.policy_revision, "life_version": row.life_version,
+            "committed_life_version": row.committed_life_version} if row.legacy else {}),
+        "decision_summary": proposal.get("decision_summary") if isinstance(proposal, dict) else None,
         "contact_proposed": proposal.get("contact") is not None
         if isinstance(proposal, dict) and "contact" in proposal
         else None,
@@ -417,33 +422,28 @@ async def companion_reviews(
             raise CompanionAdminError("Invalid persona_key") from None
     async with (session_factory or get_session)() as db:
         scope = await scoped_scope(db, scope_ref)
-        query = select(CompanionReview).where(CompanionReview.scope_id == scope.id)
+        records = review_records()
+        query = select(records).where(records.c.scope_id == scope.id)
         if persona_key:
-            query = query.where(CompanionReview.persona_key == persona_key)
+            query = query.where(records.c.persona_key == persona_key)
         if status:
-            query = query.where(CompanionReview.status == status)
+            query = query.where(records.c.status == status)
         if cursor:
             moment, ref = _cursor_values(cursor, scope.scope_ref, persona_key, status)
-            cursor_row = await db.scalar(
-                query.where(CompanionReview.lease_token == ref, CompanionReview.started_at == moment)
-            )
+            cursor_row = (await db.execute(
+                query.where(records.c.lease_token == ref, records.c.started_at == moment)
+            )).first()
             if cursor_row is None:
                 raise CompanionAdminError("Invalid review cursor", code="invalid_cursor")
             query = query.where(
                 or_(
-                    CompanionReview.started_at < moment,
-                    and_(CompanionReview.started_at == moment, CompanionReview.lease_token < ref),
+                    records.c.started_at < moment,
+                    and_(records.c.started_at == moment, records.c.lease_token < ref),
                 )
             )
-        rows = list(
-            (
-                await db.scalars(
-                    query.order_by(CompanionReview.started_at.desc(), CompanionReview.lease_token.desc()).limit(
-                        limit + 1
-                    )
-                )
-            ).all()
-        )
+        rows = [review_record(row) for row in (await db.execute(
+            query.order_by(records.c.started_at.desc(), records.c.lease_token.desc()).limit(limit + 1)
+        )).all()]
         more, rows = len(rows) > limit, rows[:limit]
         native = await _native_turns(db, scope.id, rows)
         audit, audit_truncated = await _audits(db, [turn.id for turn, _ in native.values()])
@@ -499,7 +499,7 @@ def _evidence_pairs(state: object, proposal: object, contacts: Sequence[Companio
 
 async def _evidence_links(
     db: Any,
-    review: CompanionReview,
+    review: ReviewRecord,
     pairs: set[tuple[str, int]],
     *,
     source_session_id: int | None = None,
@@ -585,11 +585,11 @@ async def companion_review_detail(
         raise CompanionAdminError("Unknown review_ref", code="review_not_found", status=404)
     async with (session_factory or get_session)() as db:
         scope = await scoped_scope(db, scope_ref)
-        row = await db.scalar(
-            select(CompanionReview).where(
-                CompanionReview.scope_id == scope.id, CompanionReview.lease_token == review_ref
-            )
-        )
+        candidates = review_records()
+        row = review_record((await db.execute(select(candidates).where(
+            candidates.c.scope_id == scope.id,
+            (candidates.c.lease_token == review_ref) | (candidates.c.committed_ref == review_ref),
+        ))).first())
         if row is None:
             raise CompanionAdminError("Unknown review_ref", code="review_not_found", status=404)
         native = (await _native_turns(db, scope.id, [row])).get(row.lease_token)
@@ -606,8 +606,8 @@ async def companion_review_detail(
         contacts = grouped_contacts[row.lease_token]
         links = await _contact_links(db, contacts)
         item = _summary(row, native, events, [_contact_item(contact, links, detail=True) for contact in contacts])
-        records = reflection_records(events, review_ref=row.lease_token)
-        state, proposal = records["state"], records["proposal"]
+        records = reflection_records(events, review_ref=row.committed_ref or row.lease_token)
+        state, proposal = records["state"], records["proposal"] or json_object(row.proposal_json)
         state_view, state_truncated = bounded_value(state)
         proposal_view, proposal_truncated = bounded_value(proposal)
         attention_before = None
@@ -630,8 +630,8 @@ async def companion_review_detail(
                     events_by_turn={native[0].id: events} if native else None,
                 ),
                 "changes": {
-                    "life_before": state_view.get("life") if isinstance(state_view, Mapping) else None,
-                    "life_proposed": proposal_view.get("life") if isinstance(proposal_view, Mapping) else None,
+                    **({"life_before": state_view.get("life") if isinstance(state_view, Mapping) else None,
+                        "life_proposed": proposal_view.get("life") if isinstance(proposal_view, Mapping) else None} if row.legacy else {}),
                     "attention_before": attention_before,
                     "attention_proposed": proposal_view.get("attention")
                     if isinstance(proposal_view, Mapping)

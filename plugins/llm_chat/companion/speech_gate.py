@@ -11,8 +11,6 @@ from satori import ChannelType
 from arclet.entari.config import EntariConfig
 
 from utils.companion_core.speech import (
-    DEFAULT_DECISION_TIMEOUT,
-    DEFAULT_SPEAKING_THRESHOLD,
     SpeechScore,
     SpeechPersona,
     SpeechGateResult,
@@ -26,7 +24,7 @@ from .decisions_client import DecisionsClient
 from ..core.personality import resolve_persona
 
 if TYPE_CHECKING:
-    from .types import ModeSnapshot
+    from .types import ScopePolicySnapshot
     from ..models import ChatScope
     from .dialogue_manager import DialogueInput
 
@@ -46,7 +44,7 @@ def _same_group_scope(scope: ChatScope, session: Any) -> bool:
 def _speech_persona(config: Any, key: str, session: Any) -> SpeechPersona:
     if not isinstance(key, str):
         raise ValueError("Invalid selected companion speech persona")
-    selected = resolve_persona(config, key)
+    selected = resolve_persona(config.persona, key)
     basic = getattr(getattr(EntariConfig, "instance", None), "basic", None)
     user = getattr(getattr(session.account, "self_info", None), "user", None)
     identifiers = {session.account.self_id, getattr(user, "id", None)}
@@ -85,8 +83,8 @@ class CompanionSpeechGate:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self._threshold, self._timeout = validate_speech_settings(
-            getattr(config, "companion_speaking_threshold", DEFAULT_SPEAKING_THRESHOLD),
-            getattr(config, "companion_decision_timeout", DEFAULT_DECISION_TIMEOUT),
+            config.participation.speaking_threshold,
+            config.participation.decision_timeout,
         )
         self._config = config
         self._client = client if client is not None else DecisionsClient()
@@ -96,10 +94,10 @@ class CompanionSpeechGate:
         self._closed = False
 
     async def __call__(
-        self, scope: ChatScope, mode: ModeSnapshot, inputs: tuple[DialogueInput, ...]
+        self, scope: ChatScope, mode: ScopePolicySnapshot, inputs: tuple[DialogueInput, ...]
     ) -> SpeechGateResult:
         ineligible = SpeechGateResult("ineligible", None, self._threshold)
-        if self._closed or not inputs or mode.mode != "companion" or mode.scope_id != scope.id:
+        if self._closed or not inputs or mode.participation != "ambient" or mode.scope_id != scope.id:
             return ineligible
         try:
             if any(item.directed or not _same_group_scope(scope, item.session) for item in inputs):
@@ -108,7 +106,7 @@ class CompanionSpeechGate:
             return ineligible
         unavailable = SpeechGateResult("unavailable", None, self._threshold)
         try:
-            api_key = getattr(self._config, "companion_decision_api_key", None)
+            api_key = self._config.participation.decision_api_key
             if not isinstance(api_key, str) or not api_key.strip():
                 return unavailable
             persona = _speech_persona(self._config, mode.persona_key, inputs[0].session)

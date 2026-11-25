@@ -14,6 +14,7 @@ from ..models import UserMemory, UserProfileFact
 from .embedding import embed_text
 from .config_types import LLMChatConfigLike
 from ..core.profile import decode_embedding, cosine_similarity
+from ..memory.provenance import prompt_memory, read_provenance, unknown_provenance
 from ..core.memory_policy import (
     MemoryCandidate,
     ProfileFactData,
@@ -37,7 +38,9 @@ class MemoryContext:
     retrieval: dict[str, object] = field(default_factory=dict)
 
 
-def _profile_candidates(rows: Sequence[UserProfileFact]) -> list[ProfileFactCandidate]:
+def _profile_candidates(
+    rows: Sequence[UserProfileFact], provenance: dict[tuple[str, int], dict[str, object]] | None = None,
+) -> list[ProfileFactCandidate]:
     return [
         ProfileFactCandidate(
             id=row.id,
@@ -48,6 +51,7 @@ def _profile_candidates(rows: Sequence[UserProfileFact]) -> list[ProfileFactCand
             evidence_count=row.evidence_count,
             updated_at=row.updated_at,
             embedding=decode_embedding(row.embedding_json),
+            provenance=(provenance or {}).get(("profile", row.id), unknown_provenance()),
         )
         for row in rows
     ]
@@ -61,7 +65,7 @@ def _evaluator_facts(
         grouped_facts,
         key=lambda fact: (fact.confidence, fact.evidence_count, fact.updated_at or datetime.min, -fact.id),
         reverse=True,
-    )[: max(0, config.memory_eval_profile_fact_limit)]
+    )[:config.memory.extraction.profile_fact_limit]
     selected.sort(key=lambda fact: (fact.category, fact.key))
     return [
         ProfileFactData(
@@ -70,6 +74,7 @@ def _evaluator_facts(
             value=fact.value,
             confidence=fact.confidence,
             aliases=list(fact.alias_keys),
+            provenance=fact.provenance,
         )
         for fact in selected
     ]
@@ -97,7 +102,7 @@ async def load_evaluator_profile_facts(
     channel_id: str,
 ) -> list[ProfileFactData]:
     """Read canonical evaluator facts without a second embedding request."""
-    if not config.memory_enabled:
+    if not config.memory.enabled:
         return []
     async with get_session() as session:
         rows = list(
@@ -110,7 +115,8 @@ async def load_evaluator_profile_facts(
                 )
             ).scalars()
         )
-    grouped = group_profile_facts(_profile_candidates(rows), min_similarity=config.profile_alias_similarity)
+        provenance = await read_provenance(session, [("profile", row.id) for row in rows])
+    grouped = group_profile_facts(_profile_candidates(rows, provenance), min_similarity=config.memory.profile_alias_similarity)
     return _evaluator_facts(config, grouped)
 
 
@@ -121,7 +127,7 @@ async def load_memory_context(
     query: str,
 ) -> MemoryContext:
     """Load separate chat and evaluator views without mutating stored rows."""
-    if not config.memory_enabled:
+    if not config.memory.enabled:
         return MemoryContext(
             chat_profile={},
             evaluator_profile_facts=[],
@@ -154,25 +160,28 @@ async def load_memory_context(
             .scalars()
             .all()
         )
+        provenance = await read_provenance(
+            session, [("profile", row.id) for row in profile_rows] + [("memory", row.id) for row in memory_rows],
+        )
 
     query_embedding = await _load_query_embedding(config, query) if profile_rows or memory_rows else None
 
-    profile_candidates = _profile_candidates(profile_rows)
+    profile_candidates = _profile_candidates(profile_rows, provenance)
     grouped_facts = group_profile_facts(
         profile_candidates,
-        min_similarity=config.profile_alias_similarity,
+        min_similarity=config.memory.profile_alias_similarity,
     )
 
     evaluator_profile_facts = _evaluator_facts(config, grouped_facts)
 
     chat_candidates = select_chat_profile_facts(
-        [fact for fact in grouped_facts if fact.confidence >= config.profile_fact_min_confidence],
+        [fact for fact in grouped_facts if fact.confidence >= config.memory.profile_fact_min_confidence],
         query_embedding,
-        limit=config.memory_top_profile_facts,
+        limit=config.memory.top_profile_facts,
     )
     chat_profile: dict[str, list[str]] = {}
     for fact in chat_candidates:
-        chat_profile.setdefault(fact.category, []).append(normalize_prompt_text(fact.value))
+        chat_profile.setdefault(fact.category, []).append(prompt_memory(normalize_prompt_text(fact.value), fact.provenance))
 
     memory_candidates = [
         MemoryCandidate(
@@ -181,22 +190,23 @@ async def load_memory_context(
             importance=row.importance,
             created_at=row.created_at,
             embedding=decode_embedding(row.embedding_json),
+            provenance=provenance.get(("memory", row.id), unknown_provenance()),
         )
         for row in memory_rows
     ]
     selected_memories = select_relevant_memories(
         query_embedding,
         memory_candidates,
-        min_importance=config.memory_min_importance,
-        min_similarity=config.memory_min_similarity,
-        dedup_similarity=config.memory_prompt_dedup_similarity,
-        limit=config.memory_top_memories,
+        min_importance=config.memory.min_importance,
+        min_similarity=config.memory.min_similarity,
+        dedup_similarity=config.memory.prompt_dedup_similarity,
+        limit=config.memory.top_memories,
     )
 
     return MemoryContext(
         chat_profile=chat_profile,
         evaluator_profile_facts=evaluator_profile_facts,
-        relevant_memories=[normalize_prompt_text(memory.text) for memory in selected_memories],
+        relevant_memories=[prompt_memory(normalize_prompt_text(memory.text), memory.provenance) for memory in selected_memories],
         retrieval={
             "enabled": True,
             "query_embedded": query_embedding is not None,
@@ -210,6 +220,7 @@ async def load_memory_context(
                     "confidence": round(fact.confidence, 4),
                     "evidence_count": fact.evidence_count,
                     "similarity": _similarity_score(query_embedding, fact.embedding),
+                    "provenance": fact.provenance,
                 }
                 for fact in chat_candidates
             ],
@@ -218,16 +229,17 @@ async def load_memory_context(
                     "text": normalize_prompt_text(memory.text),
                     "importance": round(memory.importance, 4),
                     "similarity": _similarity_score(query_embedding, memory.embedding),
+                    "provenance": memory.provenance,
                 }
                 for memory in selected_memories
             ],
             "thresholds": {
-                "min_similarity": config.memory_min_similarity,
-                "min_importance": config.memory_min_importance,
-                "dedup_similarity": config.memory_prompt_dedup_similarity,
-                "profile_fact_min_confidence": config.profile_fact_min_confidence,
-                "top_profile_facts": config.memory_top_profile_facts,
-                "top_memories": config.memory_top_memories,
+                "min_similarity": config.memory.min_similarity,
+                "min_importance": config.memory.min_importance,
+                "dedup_similarity": config.memory.prompt_dedup_similarity,
+                "profile_fact_min_confidence": config.memory.profile_fact_min_confidence,
+                "top_profile_facts": config.memory.top_profile_facts,
+                "top_memories": config.memory.top_memories,
             },
         },
     )

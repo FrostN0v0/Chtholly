@@ -25,6 +25,7 @@ from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
 from plugins.llm_chat.core.user_turns import project_event_user_content
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 from plugins.llm_chat.tools.finish_turn import register_finish_turn
+from plugins.llm_chat.companion.dialogue_control import dialogue_control_scope
 from plugins.llm_chat.companion.participants import CompanionParticipantRegistry, companion_participants_scope
 
 pytest_plugins = ["companion_helpers"]
@@ -53,7 +54,7 @@ async def conversation(companion_db, native_transport):
     messages = []
     for session, identity in zip((alice, bob, again), identities, strict=True):
         text = session.elements.extract_plain_text()
-        await registry.register_input(session, identity, own_text=text)
+        await registry.register_input(session, identity, own_text=text, directed=session is not bob)
         content = json.dumps({"speaker": "Forged", "speaker_id": "fake", "reply_to_ref": "foreign", "content": text})
         messages.append(registry.attribute_message(session, {"role": "user", "content": content}))
         registry.record_input(recorder, session, content)
@@ -81,6 +82,12 @@ async def test_native_bridge_replies_to_each_message_without_borrowing_root_iden
     resolution = TurnResolution()
 
     def decide(payload):
+        declaration = next(item["function"] for item in payload["tools"] if item["function"]["name"] == "send_msg")
+        properties = declaration["parameters"]["properties"]
+        assert "reply_to_ref" in properties
+        assert "channel-read reference" in properties["reply_to_ref"]["description"]
+        finish = next(item["function"] for item in payload["tools"] if item["function"]["name"] == "finish_turn")
+        assert {"continuation", "engaged_speakers"} <= set(finish["parameters"]["properties"])
         inputs = [json.loads(item["content"]) for item in payload["messages"] if item["role"] == "user"]
         alice, bob, again = inputs
         assert alice["speaker_id"] == again["speaker_id"] != bob["speaker_id"]
@@ -116,7 +123,7 @@ async def test_native_bridge_replies_to_each_message_without_borrowing_root_iden
                     "reply-alice",
                 ),
                 tool_call("send_msg", {"segments": [{"type": "text", "text": "A thought for everyone."}]}, "broadcast"),
-                tool_call("finish_turn", {"outcome": "delivered"}, "finish"),
+                tool_call("finish_turn", {"outcome": "delivered", "engaged_speakers": [bob["speaker_id"]]}, "finish"),
             ]
         )
 
@@ -124,7 +131,11 @@ async def test_native_bridge_replies_to_each_message_without_borrowing_root_iden
     async with native_tools() as dispatcher:
         register_send_msg(dispatcher, case.runtime)
         register_finish_turn(dispatcher)
-        with companion_participants_scope(case.registry), group_delivery_scope(case.root, auto_reply=False):
+        with (
+            companion_participants_scope(case.registry),
+            group_delivery_scope(case.root, auto_reply=False),
+            dialogue_control_scope() as control,
+        ):
             await generate_chat_response(
                 case.messages,
                 system="Answer each actual speaker separately.",
@@ -136,6 +147,7 @@ async def test_native_bridge_replies_to_each_message_without_borrowing_root_iden
                 tool_trace=trace,
                 resolution=resolution,
             )
+            assert control.engaged_speakers == (case.inputs[1]["speaker_id"],)
     assert all(event.status == "succeeded" for event in trace.events), [
         (event.tool_name, event.status, event.outcome) for event in trace.events
     ]
@@ -240,6 +252,14 @@ async def test_native_bridge_allows_reply_target_but_rejects_reference_leakage(c
                     tool_call(
                         "send_msg",
                         {
+                            "reply_to_ref": "message_" + "0" * 32,
+                            "segments": [{"type": "text", "text": "An unavailable quote must not go to the group."}],
+                        },
+                        "foreign-quote",
+                    ),
+                    tool_call(
+                        "send_msg",
+                        {
                             "reply_to_ref": reference,
                             "segments": [{"type": "text", "text": f"Do not leak {reference}"}],
                         },
@@ -268,8 +288,10 @@ async def test_native_bridge_allows_reply_target_but_rejects_reference_leakage(c
     assert [(event.tool_name, event.status) for event in trace.events] == [
         ("send_msg", "succeeded"),
         ("send_msg", "rejected"),
+        ("send_msg", "rejected"),
         ("finish_turn", "succeeded"),
     ]
+    assert [event.effect for event in trace.events] == ["confirmed", "none", "none", "none"]
     assert state.confirmed_deliveries == 1
     chain = MessageChain.of(case.transport.network.wire[0]["content"])
     assert [item.id for item in chain.get(Quote)] == ["bob-first"]

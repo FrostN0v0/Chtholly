@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+
+from sqlalchemy.exc import StatementError
 
 _MAX_CHAIN_DEPTH = 6
 _MAX_MESSAGE_LENGTH = 400
@@ -53,17 +56,28 @@ def _sanitize_message(message: str) -> str:
 def summarize_exception(exc: BaseException) -> str:
     """Render a bounded, redacted exception chain for operational logs."""
 
-    parts: list[str] = []
+    chain: list[BaseException] = []
     current: BaseException | None = exc
     seen: set[int] = set()
-    while current is not None and id(current) not in seen and len(parts) < _MAX_CHAIN_DEPTH:
+    while current is not None and id(current) not in seen and len(chain) < _MAX_CHAIN_DEPTH:
         seen.add(id(current))
-        message = _sanitize_message(str(current))
-        parts.append(f"{type(current).__name__}: {message}" if message else type(current).__name__)
+        if isinstance(current, StatementError) or isinstance(current, sqlite3.Error):
+            # SQLAlchemy formats SQL and bind values into the exception, and
+            # even the driver message can quote private values. Keep metadata only.
+            driver_error = current.orig if isinstance(current, StatementError) else current
+            code = getattr(driver_error, "sqlite_errorname", None) if isinstance(driver_error, sqlite3.Error) else None
+            label = f"{type(current).__name__} ({code})" if code else type(current).__name__
+            # A wrapper's message may itself embed str(db_error).
+            return " <- ".join([*(type(item).__name__ for item in chain), label])
+        chain.append(current)
         if current.__cause__ is not None:
             current = current.__cause__
         elif not current.__suppress_context__:
             current = current.__context__
         else:
             current = None
+    parts = []
+    for item in chain:
+        message = _sanitize_message(str(item))
+        parts.append(f"{type(item).__name__}: {message}" if message else type(item).__name__)
     return " <- ".join(parts)

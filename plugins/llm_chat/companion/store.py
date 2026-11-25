@@ -1,8 +1,4 @@
-"""Mode, verified-member feedback, initialization and ordinary-context persistence.
-
-Every write uses an explicit rollback transaction. Normal-mode reads never create
-rows, and these functions never call a model or transport.
-"""
+"""Verified-member feedback and contact persistence; reads never create policies."""
 
 from __future__ import annotations
 
@@ -14,19 +10,18 @@ from entari_plugin_database import Base, get_session
 
 from utils.companion_core.policy import USER_QUIET_GRACE_MINUTES
 
-from .types import ModeSnapshot, MemberSnapshot, CompanionConflict
+from .types import ScopePolicySnapshot, MemberSnapshot, CompanionConflict
 from .models import (
     OWNED_TABLES,
-    CompanionLife,
-    CompanionMode,
+    ContactReview,
     CompanionMember,
-    CompanionReview,
     CompanionContact,
     CompanionAttention,
     CompanionChatEvidence,
 )
 from ..models import AgentTurn, ContextSession, ScopePersonaSelection
-from .evidence import has_member_input
+from ..scope_policy_models import ScopePolicy
+from ..participant_evidence import has_member_input
 from .persistence import (
     UTC,
     ACTIVE,
@@ -38,16 +33,16 @@ from .persistence import (
     receipts,
     permitted,
     invalidate,
-    life_state,
     transaction,
-    enabled_mode,
+    contact_policy,
     native_scope,
-    mode_snapshot,
+    policy_snapshot,
     attention_state,
     member_snapshot,
     contact_snapshot,
 )
 from .evidence_schema import migrate_companion_evidence
+from .temporal_schema import migrate_contact_temporal_columns
 
 __all__ = [
     "bind_contact_turn",
@@ -58,21 +53,20 @@ __all__ = [
     "fail_review",
     "finish_contact",
     "finish_review",
-    "get_mode",
+    "get_scope_policy",
     "get_session",
     "initialize_store",
     "load_reflection",
     "read_companion_context",
     "read_contact_history",
     "read_members",
-    "rebind_persona",
     "record_chat",
     "record_receipts",
     "record_transport_started",
+    "reject_unstarted_transport",
     "recover_stale",
     "register_member",
     "renew_contact",
-    "set_mode",
 ]
 
 
@@ -84,77 +78,21 @@ async def initialize_store(*, now: datetime | None = None) -> None:
         connection = await db.connection()
         await connection.run_sync(
             lambda conn: Base.metadata.create_all(
-                conn, tables=[*OWNED_TABLES, CompanionScopeKind.__table__], checkfirst=True
+                conn, tables=[*OWNED_TABLES, ScopePolicy.__table__, CompanionScopeKind.__table__], checkfirst=True
             )
         )
         await connection.run_sync(migrate_companion_evidence)
+        await connection.run_sync(migrate_contact_temporal_columns)
     await recover_stale(now=now or datetime.now(UTC))
 
 
-async def get_mode(scope_id: int, *, session_factory: Any = None) -> ModeSnapshot:
+async def get_scope_policy(scope_id: int, *, session_factory: Any = None) -> ScopePolicySnapshot:
     async with session(session_factory) as db:
-        row = await db.get(CompanionMode, scope_id)
+        row = await db.get(ScopePolicy, scope_id)
         selection = await db.get(ScopePersonaSelection, scope_id)
-        return mode_snapshot(row, scope_id, selection.persona_key if selection else "")
+        return policy_snapshot(row, scope_id, selection.persona_key if selection else "")
 
 
-async def set_mode(
-    scope_id: int,
-    mode: str,
-    *,
-    persona_key: str,
-    now: datetime,
-    expected_revision: int | None = None,
-) -> ModeSnapshot:
-    if mode not in {"normal", "companion"}:
-        raise ValueError("Invalid conversation mode")
-    bounded(persona_key, "persona_key")
-    current_time = naive(now)
-    async with transaction() as db:
-        await native_scope(db, scope_id, persona_key)
-        row = await db.get(CompanionMode, scope_id)
-        revision = row.revision if row else 0
-        if expected_revision is not None and (isinstance(expected_revision, bool) or expected_revision != revision):
-            raise CompanionConflict("Conversation mode revision changed")
-        if row is None:
-            if mode == "normal":
-                return mode_snapshot(None, scope_id, persona_key)
-            row = CompanionMode(
-                scope_id=scope_id,
-                mode=mode,
-                revision=1,
-                persona_key=persona_key,
-                context_revision=0,
-                next_review_at=current_time,
-                updated_at=current_time,
-            )
-            db.add(row)
-        elif row.mode != mode or row.persona_key != persona_key:
-            await invalidate(db, row, current_time, "mode_changed" if row.mode != mode else "persona_changed")
-            row.mode, row.persona_key = mode, persona_key
-            row.revision += 1
-            row.context_revision += 1
-            row.next_review_at = current_time if mode == "companion" else None
-            row.updated_at = current_time
-        return mode_snapshot(row, scope_id)
-
-
-async def rebind_persona(scope_id: int, persona_key: str, *, now: datetime) -> ModeSnapshot:
-    bounded(persona_key, "persona_key")
-    current_time = naive(now)
-    async with transaction() as db:
-        await native_scope(db, scope_id, persona_key)
-        row = await db.get(CompanionMode, scope_id)
-        if row is None:
-            return mode_snapshot(None, scope_id, persona_key)
-        if row.persona_key != persona_key:
-            await invalidate(db, row, current_time, "persona_changed")
-            row.persona_key = persona_key
-            row.revision += 1
-            row.context_revision += 1
-            row.next_review_at = current_time if row.mode == "companion" else None
-            row.updated_at = current_time
-        return mode_snapshot(row, scope_id)
 
 
 async def _member(
@@ -224,7 +162,7 @@ async def register_member(
     _identity(user_id, platform_user_id, display_name)
     current_time = naive(now)
     async with transaction() as db:
-        mode = await enabled_mode(db, scope_id, persona_key)
+        mode = await contact_policy(db, scope_id, persona_key)
         if mode is None:
             return None
         member, created = await _member(
@@ -260,7 +198,7 @@ async def record_chat(
     positive(turn_id, "turn_id", maximum=2**63 - 1)
     current_time = naive(now)
     async with transaction() as db:
-        mode = await enabled_mode(db, scope_id, persona_key)
+        mode = await contact_policy(db, scope_id, persona_key)
         if mode is None:
             return None
         if expected_revision is not None:
@@ -288,10 +226,10 @@ async def record_chat(
             or turn.finished_at is None
         ):
             raise CompanionConflict("Turn is not an attributable completed ordinary chat")
-        from ..relationships.identity import resolve_relationship_owner
+        from ..canonical_identity import resolve_canonical_owner
 
         scope = await native_scope(db, scope_id, persona_key)
-        user_id = await resolve_relationship_owner(db, user_id, scope.channel_id)
+        user_id = await resolve_canonical_owner(db, user_id, scope.channel_id)
         if not await has_member_input(
             db,
             turn,
@@ -308,7 +246,7 @@ async def record_chat(
             )
         )
         if registered is not None and registered.user_id != user_id:
-            if await resolve_relationship_owner(db, registered.user_id, scope.channel_id) != user_id:
+            if await resolve_canonical_owner(db, registered.user_id, scope.channel_id) != user_id:
                 raise CompanionConflict("Platform target is already bound to another verified member")
             registered.user_id = user_id
             registered.version += 1
@@ -357,10 +295,11 @@ async def read_members(
     now: datetime,
     member_idle_days: int = 14,
 ) -> tuple[MemberSnapshot, ...]:
-    positive(member_idle_days, "member_idle_days", maximum=90)
+    if type(member_idle_days) is not int:
+        raise ValueError("Invalid member_idle_days")
     current_time = naive(now)
     async with session() as db:
-        if await enabled_mode(db, scope_id, persona_key) is None:
+        if await contact_policy(db, scope_id, persona_key) is None:
             return ()
         return await active_members(db, scope_id, persona_key, current_time, member_idle_days)
 
@@ -396,10 +335,9 @@ async def read_companion_context(
     session_factory: Any = None,
 ) -> dict | None:
     async with session(session_factory) as db:
-        mode = await enabled_mode(db, scope_id, persona_key)
+        mode = await contact_policy(db, scope_id, persona_key)
         if mode is None:
             return None
-        life = await db.get(CompanionLife, (scope_id, persona_key))
         member = await db.scalar(
             select(CompanionMember).where(
                 CompanionMember.scope_id == scope_id,
@@ -428,7 +366,7 @@ async def read_companion_context(
 
                     raise CompanionCorruptState("Persisted attention does not match its owner")
                 own_attention.append(item.model_dump(mode="json"))
-        return {"mode": "companion", "life": life_state(life).model_dump(mode="json"), "attention": own_attention}
+        return {"proactive_contact": mode.proactive_contact, "attention": own_attention}
 
 
 async def read_contact_history(
@@ -461,37 +399,47 @@ async def recover_stale(*, now: datetime) -> int:
     async with transaction() as db:
         modes = (
             await db.scalars(
-                select(CompanionMode).where(
-                    CompanionMode.review_token.is_not(None),
-                    CompanionMode.review_deadline <= current_time,
+                select(ScopePolicy).where(
+                    ScopePolicy.review_token.is_not(None),
+                    ScopePolicy.review_deadline <= current_time,
                 )
             )
         ).all()
         for mode in modes:
-            review = await db.get(CompanionReview, mode.review_token)
+            review = await db.get(ContactReview, mode.review_token)
             if review is not None and review.status == ACTIVE:
                 review.status, review.reason, review.finished_at = "expired", "lease_expired", current_time
             mode.review_token = mode.review_deadline = None
-            mode.next_review_at = current_time if mode.mode == "companion" else None
             recovered += 1
         attempts = (
             await db.scalars(
                 select(CompanionContact).where(
                     CompanionContact.status == ACTIVE,
-                    CompanionContact.lease_deadline <= current_time,
                 )
             )
         ).all()
         for row in attempts:
-            row.status = "unknown" if row.transport_inflight else ("delivered" if receipts(row) else "cancelled")
-            row.reason, row.finished_at = "lease_expired", current_time
+            from .validity import expire_action
+
+            if await expire_action(db, row, current_time):
+                recovered += 1
+                continue
+            if row.lease_deadline > current_time and row.origin_proposal_digest is not None:
+                continue
+            confirmed = receipts(row)
+            row.status = "unknown" if row.transport_inflight else (
+                "delivered" if confirmed else ("unknown" if row.transport_started_at is not None else "cancelled")
+            )
+            row.reason, row.finished_at = (
+                "temporal_contract_cutover" if row.origin_proposal_digest is None else "lease_expired"
+            ), current_time
             if row.transport_started_at is not None:
                 member = await db.get(CompanionMember, (row.scope_id, row.persona_key, row.member_ref))
                 if member is not None:
                     member.last_contact_at = max(
                         member.last_contact_at or row.transport_started_at, row.transport_started_at
                     )
-            if receipts(row):
+            if confirmed:
                 from .claim_store import _waiting_reply
 
                 await _waiting_reply(db, row, current_time)
@@ -507,5 +455,6 @@ from .claim_store import (
     record_receipts,
     bind_contact_turn,
     record_transport_started,
+    reject_unstarted_transport,
 )
 from .state_store import due_scopes, fail_review, claim_review, finish_review, load_reflection

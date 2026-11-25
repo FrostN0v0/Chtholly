@@ -1,8 +1,8 @@
-"""Long-term memory write boundary after relationship evaluation."""
+"""Long-term fact-memory preparation and transactional writes."""
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Protocol, cast
 from datetime import datetime
 from dataclasses import field, dataclass
 
@@ -12,10 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import UserMemory, UserProfileFact
 from .embedding import embed_text
-from ..core.eval import EvalResult
 from .config_types import LLMChatConfigLike
 from ..core.profile import (
     MEMORY_ITEM_LIMIT,
+    MemoryItem,
     ProfilePatch,
     ProfileFactSnapshot,
     decode_embedding,
@@ -26,6 +26,15 @@ from ..core.profile import (
 )
 from ..core.memory_policy import select_admitted_memory_indexes
 
+from ..memory.provenance import item_sources, read_provenance, write_provenance
+
+class MemoryUpdatesSource(Protocol):
+    @property
+    def profile_patches(self) -> list[ProfilePatch]: ...
+
+    @property
+    def memory_items(self) -> list[MemoryItem]: ...
+
 
 @dataclass(slots=True, frozen=True)
 class ExistingMemory:
@@ -33,6 +42,7 @@ class ExistingMemory:
     text: str
     importance: float
     embedding: list[float] | None
+    temporal_kind: str = "unknown"
 
 
 @dataclass(slots=True)
@@ -41,6 +51,8 @@ class PendingMemory:
     importance: float
     embedding_json: str
     embedding: list[float] | None
+    temporal_kind: str = "unknown"
+    source_refs: tuple[str, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -60,6 +72,8 @@ class PreparedMemoryUpdates:
     memories: tuple[PendingMemory, ...] = ()
     profile_value_similarity: float = 0.9
     memory_max_records: int = 200
+    source_evidence: tuple[dict[str, object], ...] = ()
+    reinforcement_items: dict[int, MemoryItem] = field(default_factory=dict)
 
 
 def resolve_fact_embedding_update(
@@ -103,16 +117,16 @@ async def prepare_memory_updates(
     config: LLMChatConfigLike,
     user_id: str,
     channel_id: str,
-    result: EvalResult,
+    result: MemoryUpdatesSource,
 ) -> PreparedMemoryUpdates:
     """Perform memory reads and embedding calls before opening a write transaction."""
-    if not config.memory_enabled:
+    if not config.memory.enabled:
         return PreparedMemoryUpdates(user_id, channel_id)
 
     patches: dict[tuple[str, str], ProfilePatch] = {}
     for patch in result.profile_patches:
         patches.setdefault((patch.category, patch.key), patch)
-    eligible_memory_items = [item for item in result.memory_items if item.importance >= config.memory_min_importance][
+    eligible_memory_items = [item for item in result.memory_items if item.importance >= config.memory.min_importance][
         :MEMORY_ITEM_LIMIT
     ]
     if not patches and not eligible_memory_items:
@@ -148,10 +162,12 @@ async def prepare_memory_updates(
                 .scalars()
                 .all()
             )
+            provenance = await read_provenance(session, [("memory", row.id) for row in rows])
             existing_memories = [
-                ExistingMemory(row.id, row.text, row.importance, decode_embedding(row.embedding_json)) for row in rows
+                ExistingMemory(row.id, row.text, row.importance, decode_embedding(row.embedding_json),
+                               str(provenance.get(("memory", row.id), {}).get("temporal_kind", "unknown")))
+                for row in rows
             ]
-
     merged_facts: list[MergedFact] = []
     for key, patch in patches.items():
         patch_vector = await embed_text(config, f"{patch.category}:{patch.key}:{patch.value}")
@@ -159,7 +175,7 @@ async def prepare_memory_updates(
         values_match: bool | None = None
         if patch_vector is not None and existing_vector is not None:
             score = cosine_similarity(patch_vector, existing_vector)
-            values_match = score >= config.profile_value_similarity
+            values_match = score >= config.memory.profile_value_similarity
         merged = merge_profile_snapshot(snapshots[key], patch, values_match=values_match)
         backfill_vector: list[float] | None = None
         if merged.value != patch.value and existing_vector is None:
@@ -186,38 +202,43 @@ async def prepare_memory_updates(
     existing_importance = {memory.id: memory.importance for memory in existing_memories}
     importance_bumps: dict[int, float] = {}
     pending: list[PendingMemory] = []
+    existing_kinds = {memory.id: memory.temporal_kind for memory in existing_memories}
+    reinforcement_items: dict[int, MemoryItem] = {}
     for item in eligible_memory_items:
         vector = await embed_text(config, item.text)
         duplicate_id = match_duplicate_memory(
             vector,
             item.text,
-            existing_candidates,
-            min_similarity=config.memory_dedup_similarity,
+            [candidate for candidate in existing_candidates if existing_kinds[candidate[0]] == item.temporal_kind],
+            min_similarity=config.memory.dedup_similarity,
         )
         if duplicate_id is not None:
             current = importance_bumps.get(duplicate_id, existing_importance[duplicate_id])
             importance_bumps[duplicate_id] = max(current, item.importance)
+            reinforcement_items[duplicate_id] = item
             continue
         pending_candidates: list[tuple[int, str, list[float] | None]] = [
             (index, row.text, row.embedding) for index, row in enumerate(pending)
+            if row.temporal_kind == item.temporal_kind
         ]
         pending_index = match_duplicate_memory(
             vector,
             item.text,
             pending_candidates,
-            min_similarity=config.memory_dedup_similarity,
+            min_similarity=config.memory.dedup_similarity,
         )
         if pending_index is not None:
             pending[pending_index].importance = max(pending[pending_index].importance, item.importance)
             continue
         pending.append(
-            PendingMemory(item.text, item.importance, encode_embedding(vector) if vector is not None else "", vector)
+            PendingMemory(item.text, item.importance, encode_embedding(vector) if vector is not None else "", vector,
+                          item.temporal_kind, item.source_refs)
         )
 
     admitted_indexes = select_admitted_memory_indexes(
         [item.importance for item in pending],
         existing_count=len(existing_memories),
-        limit=config.memory_max_records_per_user,
+        limit=config.memory.max_records_per_user,
     )
     admitted_pending = [pending[index] for index in admitted_indexes]
 
@@ -227,15 +248,17 @@ async def prepare_memory_updates(
         tuple(merged_facts),
         importance_bumps,
         tuple(admitted_pending),
-        config.profile_value_similarity,
-        config.memory_max_records_per_user,
+        config.memory.profile_value_similarity,
+        config.memory.max_records_per_user,
+        reinforcement_items=reinforcement_items,
     )
 
 
-async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUpdates) -> None:
+async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUpdates) -> dict[str, int]:
     """Apply prepared memory writes in the caller's transaction without network IO or commit."""
     now = datetime.utcnow()
     user_id, channel_id = prepared.user_id, prepared.channel_id
+    changes = {"profile_facts": 0, "new_memories": 0, "reinforced_memories": 0}
     for fact in prepared.facts:
         patch = fact.patch
         current = await _find_profile_fact(session, user_id, channel_id, patch.category, patch.key)
@@ -260,20 +283,25 @@ async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUp
             backfill,
         )
         if current is None:
-            session.add(
-                UserProfileFact(
-                    user_id=user_id,
-                    channel_id=channel_id,
-                    category=patch.category,
-                    key=patch.key,
-                    value=merged.value,
-                    confidence=merged.confidence,
-                    evidence_count=merged.evidence_count,
-                    last_evidence=patch.evidence,
-                    embedding_json=embedding_json,
-                    created_at=now,
-                    updated_at=now,
-                )
+            current = UserProfileFact(
+                user_id=user_id,
+                channel_id=channel_id,
+                category=patch.category,
+                key=patch.key,
+                value=merged.value,
+                confidence=merged.confidence,
+                evidence_count=merged.evidence_count,
+                last_evidence=patch.evidence,
+                embedding_json=embedding_json,
+                created_at=now,
+                updated_at=now,
+            )
+            session.add(current)
+            await session.flush()
+            await write_provenance(
+                session, "profile", current.id, temporal_kind=patch.temporal_kind,
+                sources=item_sources(patch.source_refs, prepared.source_evidence),
+                replace_origin=False, new_record=True,
             )
         else:
             current.value = merged.value
@@ -283,15 +311,29 @@ async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUp
             current.updated_at = now
             if embedding_should_update:
                 current.embedding_json = embedding_json
+            accepted = merged.value == patch.value or values_match is True
+            await write_provenance(
+                session, "profile", current.id, temporal_kind=patch.temporal_kind,
+                sources=item_sources(patch.source_refs, prepared.source_evidence) if accepted else [],
+                replace_origin=current_snapshot is not None and merged.value != current_snapshot.value,
+            )
+        changes["profile_facts"] += 1
     for memory_id, importance in prepared.importance_bumps.items():
-        await session.execute(
+        updated = await session.execute(
             update(UserMemory)
             .where(UserMemory.id == memory_id, UserMemory.user_id == user_id, UserMemory.channel_id == channel_id)
             .values(
                 importance=case((UserMemory.importance < importance, importance), else_=UserMemory.importance),
-                created_at=now,
             )
         )
+        changes["reinforced_memories"] += max(0, getattr(updated, "rowcount", 0))
+        if getattr(updated, "rowcount", 0):
+            item = prepared.reinforcement_items.get(memory_id)
+            await write_provenance(
+                session, "memory", memory_id, temporal_kind=item.temporal_kind if item else "unknown",
+                sources=item_sources(item.source_refs, prepared.source_evidence) if item else [],
+                replace_origin=False,
+            )
     if prepared.memories:
         count = (
             await session.scalar(
@@ -305,13 +347,20 @@ async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUp
             or 0
         )
         for item in prepared.memories[: max(0, prepared.memory_max_records - count)]:
-            session.add(
-                UserMemory(
-                    user_id=user_id,
-                    channel_id=channel_id,
-                    text=item.text,
-                    importance=item.importance,
-                    embedding_json=item.embedding_json,
-                    source="conversation",
-                )
+            row = UserMemory(
+                user_id=user_id,
+                channel_id=channel_id,
+                text=item.text,
+                importance=item.importance,
+                embedding_json=item.embedding_json,
+                source="conversation",
             )
+            session.add(row)
+            await session.flush()
+            await write_provenance(
+                session, "memory", row.id, temporal_kind=item.temporal_kind,
+                sources=item_sources(item.source_refs, prepared.source_evidence),
+                replace_origin=False, new_record=True,
+            )
+            changes["new_memories"] += 1
+    return changes

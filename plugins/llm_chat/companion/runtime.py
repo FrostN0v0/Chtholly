@@ -38,6 +38,6 @@ def interrupt_companion_for_input(session: Session) -> None:
 
 async def record_companion_chat(session: Session, prepared: PreparedAgentTurn) -> None:
     runtime = _RUNTIME
-    if runtime is None or getattr(prepared, "conversation_mode", "normal") != "companion":
+    if runtime is None or not (prepared.scope_policy.participation == "ambient" or prepared.scope_policy.proactive_contact):
         return
     await runtime.record_chat(session, prepared)

@@ -9,10 +9,6 @@ import pytest
 from pydantic import ValidationError
 
 from utils.companion_core import (
-    MAX_LIFE_STATE_CHARS,
-    LifePlan,
-    LifeEvent,
-    LifeState,
     AttentionUpdate,
     CompanionLimits,
     ContactProposal,
@@ -24,6 +20,7 @@ from utils.companion_core import (
     normalize_limits,
     parse_reflection,
     build_reflection_prompt,
+    build_reflection_system,
 )
 from utils.companion_core.policy import contact_block_reason
 
@@ -38,7 +35,7 @@ def _utc(value: str) -> datetime:
 
 
 def _payload() -> dict:
-    return ReflectionProposal(life=LifeState()).model_dump(mode="json")
+    return ReflectionProposal().model_dump(mode="json")
 
 
 def _attention(member_ref: str = "member:1", evidence: list[int] | None = None) -> dict:
@@ -151,7 +148,7 @@ def test_contact_policy_exposes_the_actual_first_gate(moment: str, facts: dict, 
 def test_empty_complete_reflection_is_a_deliberate_no_contact_decision() -> None:
     proposal = _parse(_payload())
 
-    assert proposal.life == LifeState()
+    assert set(proposal.model_dump()) == {"attention", "contact", "review_after_minutes", "decision_summary"}
     assert proposal.attention == []
     assert proposal.contact is None
     assert proposal.review_after_minutes == 60
@@ -160,7 +157,7 @@ def test_empty_complete_reflection_is_a_deliberate_no_contact_decision() -> None
 
 def test_reflection_conclusion_is_grounded_bounded_and_explicitly_missing() -> None:
     payload = _payload()
-    payload["decision_summary"] = "No new evidence warrants contact; continue fictional reading and review later."
+    payload["decision_summary"] = "No contact is appropriate now; review real topics later."
     assert _parse(payload).decision_summary == payload["decision_summary"]
     del payload["decision_summary"]
     with pytest.raises(ReflectionValidationError, match="every declared JSON field"):
@@ -179,14 +176,6 @@ def test_reflection_conclusion_rejects_unbounded_or_private_material(summary: st
 
 def test_fenced_reflection_round_trips_grounded_state() -> None:
     payload = _payload()
-    payload["life"] = LifeState(
-        focus="An imagined reading afternoon",
-        interests=["stories"],
-        plans=[
-            LifePlan(key="read-story", title="Read an imagined story", status="active", progress="At the first chapter")
-        ],
-        recent_events=[LifeEvent(key="story-start", summary="In the fictional afternoon, I began a story.")],
-    ).model_dump(mode="json")
     payload["attention"] = [_attention()]
     payload["contact"] = _contact("check_in", [101])
     payload["review_after_minutes"] = 15
@@ -199,7 +188,6 @@ def test_fenced_reflection_round_trips_grounded_state() -> None:
     )
 
     assert result.model_dump(mode="json") == payload
-    assert result.life.recent_events[0].source == "fictional"
     assert result.attention[0].evidence_turn_ids == [101]
 
 
@@ -211,7 +199,6 @@ def test_natural_contact_needs_no_pending_task_or_evidence(purpose: str) -> None
     result = _parse(payload)
 
     assert result.attention == []
-    assert result.life.plans == []
     assert result.contact is not None
     assert result.contact.evidence_turn_ids == []
     assert result.contact.purpose == purpose
@@ -330,7 +317,7 @@ def test_malformed_or_incomplete_output_never_becomes_a_fallback(text: str) -> N
         parse_reflection(text, member_refs=MEMBERS, turn_ids=(101,))
 
 
-@pytest.mark.parametrize("missing", ["life", "attention", "contact", "review_after_minutes"])
+@pytest.mark.parametrize("missing", ["decision_summary", "attention", "contact", "review_after_minutes"])
 def test_all_top_level_provider_fields_are_required(missing: str) -> None:
     payload = _payload()
     del payload[missing]
@@ -339,23 +326,14 @@ def test_all_top_level_provider_fields_are_required(missing: str) -> None:
         _parse(payload)
 
 
-@pytest.mark.parametrize("missing", ["focus", "interests", "plans", "recent_events"])
-def test_partial_life_output_does_not_silently_erase_state(missing: str) -> None:
+def test_retired_life_output_cannot_become_new_planning_state() -> None:
     payload = _payload()
-    del payload["life"][missing]
-
-    with pytest.raises(ReflectionValidationError, match="every declared JSON field"):
+    payload["life"] = {"focus": "A made-up day"}
+    with pytest.raises(ReflectionValidationError):
         _parse(payload)
 
 
-def test_missing_defaulted_event_source_and_attention_evidence_are_incomplete() -> None:
-    payload = _payload()
-    event = LifeEvent(key="quiet-afternoon", summary="An imagined quiet afternoon.").model_dump(mode="json")
-    del event["source"]
-    payload["life"]["recent_events"] = [event]
-    with pytest.raises(ReflectionValidationError, match="every declared JSON field"):
-        _parse(payload)
-
+def test_missing_attention_evidence_is_incomplete() -> None:
     payload = _payload()
     entry = _attention()
     del entry["evidence_turn_ids"]
@@ -384,25 +362,18 @@ def test_evidence_ids_are_positive_strict_database_integers(value: object) -> No
         _parse(payload)
 
 
-def test_model_output_cannot_choose_real_event_source_or_arbitrary_targets() -> None:
-    payload = _payload()
-    payload["life"]["recent_events"] = [{"key": "real-purchase", "summary": "I bought a gift.", "source": "real"}]
-    with pytest.raises(ReflectionValidationError):
-        _parse(payload)
-
+def test_model_output_cannot_choose_arbitrary_targets() -> None:
     payload = _payload()
     payload["contact"] = {**_contact(), "user_id": 12345, "channel_id": 54321}
     with pytest.raises(ReflectionValidationError):
         _parse(payload)
 
 
-@pytest.mark.parametrize("target", ["root", "life", "contact", "attention"])
+@pytest.mark.parametrize("target", ["root", "contact", "attention"])
 def test_extra_fields_are_rejected_at_every_level(target: str) -> None:
     payload = _payload()
     if target == "root":
         payload["unexpected"] = True
-    elif target == "life":
-        payload["life"]["unexpected"] = True
     elif target == "contact":
         payload["contact"] = {**_contact(), "unexpected": True}
     else:
@@ -413,15 +384,6 @@ def test_extra_fields_are_rejected_at_every_level(target: str) -> None:
 
 
 def test_duplicate_stable_keys_and_duplicate_evidence_are_rejected() -> None:
-    plan = LifePlan(key="story", title="Imagined story", status="active", progress="Opening chapter")
-    with pytest.raises(ValidationError, match="duplicate keys"):
-        LifeState(plans=[plan, plan])
-    event = LifeEvent(key="story-start", summary="An imagined story began.")
-    with pytest.raises(ValidationError, match="duplicate keys"):
-        LifeState(recent_events=[event, event])
-    with pytest.raises(ValidationError, match="duplicates"):
-        LifeState(interests=["stories", "stories"])
-
     payload = _payload()
     payload["attention"] = [_attention(), _attention()]
     with pytest.raises(ReflectionValidationError, match="duplicate member/key pairs"):
@@ -478,7 +440,7 @@ def test_same_attention_key_is_local_to_its_member() -> None:
 )
 def test_generated_durable_state_rejects_capabilities_private_media_and_binary(text: str) -> None:
     with pytest.raises(ValidationError):
-        LifeEvent(key="unsafe-state", summary=text)
+        ReflectionProposal(decision_summary=text)
     with pytest.raises(ValidationError):
         ContactProposal(
             member_ref="member:1", key="unsafe-contact", purpose="free_chat", topic="A conversation", reason=text
@@ -486,42 +448,38 @@ def test_generated_durable_state_rejects_capabilities_private_media_and_binary(t
 
 
 def test_plain_discussion_and_stable_public_document_urls_remain_plain_text() -> None:
-    event = LifeEvent(
-        key="reading", summary="In my fictional reading, I learned about base64 and https://example.org/wiki/Stories."
+    proposal = ReflectionProposal(
+        decision_summary="We discussed base64 and https://example.org/wiki/Stories."
     )
-
-    assert json.loads(event.model_dump_json())["source"] == "fictional"
-    assert event.summary.endswith("Stories.")
+    assert proposal.decision_summary.endswith("Stories.")
 
 
 def test_models_and_nested_collections_are_frozen_and_reload_is_strict() -> None:
-    life = LifeState(interests=["stories"])
+    state = ReflectionProposal(attention=[AttentionUpdate.model_validate(_attention())])
     with pytest.raises(ValidationError):
-        life.focus = "Replacement"
+        state.decision_summary = "Replacement"
     with pytest.raises(TypeError, match="immutable"):
-        life.interests.append("local://attachment/private")
+        state.attention.append(state.attention[0])
     with pytest.raises(TypeError, match="immutable"):
-        life.interests[0] = "Replacement"
-    assert life.model_dump(mode="json")["interests"] == ["stories"]
-    assert LifeState.model_validate(life) == life
-    assert life.model_copy(deep=True) == life
-    payload = life.model_dump(mode="json")
-    payload["interests"].append("local://attachment/private")
+        state.attention[0].evidence_turn_ids[0] = 103
+    assert state.model_dump(mode="json")["attention"][0]["evidence_turn_ids"] == [101]
+    assert ReflectionProposal.model_validate(state) == state
+    assert state.model_copy(deep=True) == state
+    payload = state.model_dump(mode="json")
+    payload["attention"][0]["summary"] = "local://attachment/private"
     with pytest.raises(ValidationError):
-        LifeState.model_validate(payload)
+        ReflectionProposal.model_validate(payload)
 
 
 def test_text_array_and_identifier_bounds_are_real_validation_limits() -> None:
-    LifePlan(key="k" * 64, title="t" * 160, status="planned", progress="p" * 600)
-    LifeState(focus="f" * 500, interests=[f"interest-{index}" for index in range(12)])
+    AttentionUpdate(member_ref="member:1", key="k" * 64, kind="topic", status="open", summary="s" * 800)
+    ReflectionProposal(decision_summary="s" * 600)
     with pytest.raises(ValidationError):
-        LifePlan(key="k" * 65, title="Title", status="planned", progress="")
+        AttentionUpdate(member_ref="member:1", key="k" * 65, kind="topic", status="open", summary="S")
     with pytest.raises(ValidationError):
-        LifePlan(key="invalid key", title="Title", status="planned", progress="")
+        AttentionUpdate(member_ref="member:1", key="invalid key", kind="topic", status="open", summary="S")
     with pytest.raises(ValidationError):
-        LifeState(focus="f" * 501)
-    with pytest.raises(ValidationError):
-        LifeState(interests=[f"interest-{index}" for index in range(13)])
+        ReflectionProposal(decision_summary="s" * 601)
     with pytest.raises(ValidationError):
         AttentionUpdate(member_ref="member:1", key="concern", kind="concern", summary="s" * 801, status="open")
     with pytest.raises(ValidationError):
@@ -549,30 +507,56 @@ def test_limits_have_safe_defaults_exact_names_and_immutable_values() -> None:
         normalize_limits({"daily_contatcs": 3})
 
 
+def test_administrator_limits_reach_scheduling_contact_policy_and_prompts() -> None:
+    limits = normalize_limits(
+        {
+            "request_timeout": 600,
+            "reflection_interval_minutes": 2880,
+            "daily_reflections": 100,
+            "daily_contacts": 100,
+            "contact_interval_minutes": 1,
+            "member_idle_days": 365,
+            "input_chars": 200000,
+            "output_tokens": 32768,
+        }
+    )
+    now = _utc("2026-10-10T04:00:00Z")
+    assert next_review_at(now, limits.reflection_interval_minutes, limits=limits) == now + timedelta(days=2)
+    facts = {
+        "limits": limits,
+        "last_user_at": now - timedelta(days=365),
+        "last_contact": now - timedelta(minutes=1),
+    }
+    assert _ready(now, contacts_today=99, **facts)
+    assert not _ready(now, contacts_today=100, **facts)
+    assert not _ready(now, contacts_today=99, **{**facts, "last_contact": now - timedelta(seconds=59)})
+    persona = "p" * 70000
+    snapshot = {"text": "x" * 100000}
+    system = build_reflection_system(persona)
+    prompt = build_reflection_prompt(snapshot, now=now)
+    assert len(system) + len(prompt) <= limits.input_chars
+    assert system.endswith(json.dumps(persona))
+    assert json.loads(prompt.splitlines()[-1]) == snapshot
+
+
 @pytest.mark.parametrize(
     "config",
     [
         {"request_timeout": True},
         {"request_timeout": float("nan")},
         {"request_timeout": float("inf")},
-        {"request_timeout": 4.99},
-        {"request_timeout": 180.01},
+        {"request_timeout": float("-inf")},
+        {"request_timeout": "60"},
+        {"request_timeout": None},
         {"daily_contacts": True},
         {"daily_contacts": 3.0},
         {"daily_contacts": "3"},
-        {"daily_contacts": -1},
-        {"daily_reflections": 0},
-        {"daily_reflections": 49},
-        {"reflection_interval_minutes": 9},
-        {"reflection_interval_minutes": 1441},
-        {"contact_interval_minutes": 4},
-        {"contact_interval_minutes": 10081},
-        {"member_idle_days": 0},
-        {"member_idle_days": 91},
-        {"input_chars": 999},
-        {"input_chars": 64001},
-        {"output_tokens": 255},
-        {"output_tokens": 8193},
+        {"daily_reflections": 12.0},
+        {"reflection_interval_minutes": "60"},
+        {"contact_interval_minutes": float("nan")},
+        {"member_idle_days": False},
+        {"input_chars": 32000.0},
+        {"output_tokens": "4096"},
     ],
 )
 def test_invalid_limits_are_rejected_without_coercion(config: dict) -> None:
@@ -580,15 +564,13 @@ def test_invalid_limits_are_rejected_without_coercion(config: dict) -> None:
         normalize_limits(config)
 
 
-@pytest.mark.parametrize(
-    ("minutes", "expected"), [(-1000, 10), (0, 10), (9, 10), (10, 10), (60, 60), (1440, 1440), (999999, 1440)]
-)
-def test_review_time_is_aware_utc_and_host_clamped(minutes: int, expected: int) -> None:
+@pytest.mark.parametrize("minutes", [-1000, 0, 9, 10, 60, 1440, 2880, 999999])
+def test_review_time_preserves_host_minutes_as_aware_utc(minutes: int) -> None:
     now = datetime(2026, 10, 10, 12, tzinfo=SHANGHAI)
 
     result = next_review_at(now, minutes, limits=CompanionLimits())
 
-    assert result == _utc("2026-10-10T04:00:00Z") + timedelta(minutes=expected)
+    assert result == _utc("2026-10-10T04:00:00Z") + timedelta(minutes=minutes)
     assert result.tzinfo is UTC
 
 
@@ -709,7 +691,7 @@ def test_snapshot_prompt_encodes_policy_facts_models_and_untrusted_quotes_as_dat
         {"turn_id": 103, "created_at": None, "created_at_local": None, "age_minutes": None, "user": "Old exchange"},
     )
     snapshot = {
-        "life": LifeState(interests=["stories"]),
+        "attention": (AttentionUpdate.model_validate(_attention()),),
         "members": (_PromptMember("member:1", 6, episodes),),
         "member_turn_ids": MappingProxyType({"member:1": (101, 103)}),
     }
@@ -717,7 +699,7 @@ def test_snapshot_prompt_encodes_policy_facts_models_and_untrusted_quotes_as_dat
     prompt = build_reflection_prompt(snapshot, now=now)
     payload = json.loads(prompt.splitlines()[-1])
 
-    assert payload["life"] == LifeState(interests=["stories"]).model_dump(mode="json")
+    assert payload["attention"] == [_attention()]
     assert payload["members"][0]["last_user_age_minutes"] == 6
     assert payload["member_turn_ids"] == {"member:1": [101, 103]}
     assert payload["members"][0]["episodes"] == list(episodes)
@@ -730,53 +712,14 @@ def test_snapshot_prompt_encodes_policy_facts_models_and_untrusted_quotes_as_dat
         {1: "invalid mapping key"},
         {"nan": float("nan")},
         {"timestamp": datetime(2026, 10, 10)},
-        {"text": "x" * 64001},
     ],
 )
-def test_snapshot_prompt_rejects_nonjson_naive_and_overlong_input(snapshot: dict) -> None:
+def test_snapshot_prompt_rejects_nonjson_and_naive_input(snapshot: dict) -> None:
     with pytest.raises((ReflectionValidationError, CompanionPolicyError)):
         build_reflection_prompt(snapshot, now=_utc("2026-10-10T04:00:00Z"))
 
 
-def test_complete_life_has_an_exact_aggregate_bound_without_silent_truncation() -> None:
-    payload = LifeState(recent_events=[LifeEvent(key=f"event-{index}", summary="s") for index in range(10)]).model_dump(
-        mode="json"
-    )
-    initial = len(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-    remaining = MAX_LIFE_STATE_CHARS - initial
-    for event in payload["recent_events"]:
-        added = min(599, remaining)
-        event["summary"] += "s" * added
-        remaining -= added
-    assert remaining == 0
-
-    state = LifeState.model_validate(payload)
-
-    assert (
-        len(json.dumps(state.model_dump(mode="json"), ensure_ascii=False, separators=(",", ":")))
-        == MAX_LIFE_STATE_CHARS
-    )
-    assert len(state.recent_events) == 10
-    available = next(event for event in payload["recent_events"] if len(event["summary"]) < 600)
-    available["summary"] += "s"
-    with pytest.raises(ValidationError, match="serialized life state"):
-        LifeState.model_validate(payload)
-    reflection = _payload()
-    reflection["life"] = payload
-    with pytest.raises(ReflectionValidationError, match="serialized life state"):
-        _parse(reflection)
-
-
-def test_life_attention_and_plan_arrays_have_real_cardinality_bounds() -> None:
-    plans = [
-        LifePlan(key=f"plan-{index}", title="A short imagined project", status="planned", progress="")
-        for index in range(13)
-    ]
-    with pytest.raises(ValidationError):
-        LifeState(plans=plans)
-    events = [LifeEvent(key=f"event-{index}", summary="An imagined moment.") for index in range(17)]
-    with pytest.raises(ValidationError):
-        LifeState(recent_events=events)
+def test_complete_attention_batch_has_real_cardinality_bounds() -> None:
     payload = _payload()
     entries = []
     for index in range(25):
@@ -810,7 +753,9 @@ def test_untrusted_quote_cannot_escape_snapshot_json_or_create_a_host_member() -
 
 
 def test_complete_nested_json_fields_cannot_be_duplicated() -> None:
-    text = json.dumps(_payload()).replace('"focus": ""', '"focus": "", "focus": "Other"')
+    payload = _payload()
+    payload["attention"] = [_attention()]
+    text = json.dumps(payload).replace('"status": "open"', '"status": "open", "status": "resolved"')
     with pytest.raises(ReflectionValidationError, match="duplicate object field"):
         parse_reflection(text, member_refs=MEMBERS, turn_ids=())
 
@@ -844,7 +789,7 @@ def test_rejected_private_field_names_do_not_escape_into_error_summaries() -> No
 def test_bearer_preview_capabilities_cannot_become_durable_state(prefix: str) -> None:
     url = f"https://preview.example.com/{prefix}/AbCdEf0123456789_-XYz1234"
     with pytest.raises(ValidationError):
-        LifeState(focus=url)
+        ReflectionProposal(decision_summary=url)
     payload = _payload()
     payload["contact"] = {**_contact(), "topic": url}
     with pytest.raises(ReflectionValidationError):

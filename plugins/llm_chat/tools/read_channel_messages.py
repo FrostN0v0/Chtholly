@@ -19,7 +19,6 @@ from ..channel_message_refs import ChannelMessageReferences, current_channel_mes
 from ..image_resources.restrictions import forbids_saving
 
 MAX_HISTORY_OUTPUT_CHARS = 12_000
-MAX_CHANNEL_MESSAGE_IMAGES = 32
 _PUBLIC_FIELDS = frozenset(
     {
         "participant_ref",
@@ -107,7 +106,7 @@ def _attach_images(
     inputs = current_image_inputs()
     if inputs is None:
         raise RuntimeError("Image input scope is unavailable")
-    remaining = min(MAX_CHANNEL_MESSAGE_IMAGES, max(0, int(config.channel_message_max_images)))
+    remaining = config.context.channel.message_max_images
     for message in reversed(messages):
         message.pop("images", None)
         message.pop("images_unavailable", None)
@@ -180,7 +179,8 @@ def register_read_channel_messages(
 
         Results are chronological. message_ref and reply_to_ref identify messages
         only in this generation. A reply with outside_page status can be read by
-        passing its reply_to_ref as message_ref. Exact mode cannot be combined
+        passing its reply_to_ref as message_ref. Both references are for reading
+        only; never use them as delivery quote targets. Exact mode cannot be combined
         with pagination, a participant filter, or a nondefault limit. A reply
         marked unavailable cannot be recovered. mentions=null means legacy
         mention identities are unknown, not that there were no mentions.

@@ -19,6 +19,7 @@ if not hasattr(EntariConfig, "instance"):
     )
 
 from entari_plugin_database import Base
+from sqlalchemy import event as sqlalchemy_event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from plugins.llm_chat import (
@@ -31,11 +32,15 @@ from plugins.llm_chat import (
     session_inspection,
 )
 from plugins.llm_chat.config import LLMChatConfig
-from plugins.llm_chat.models import AgentTurn, ChatScope, AgentEvent, ContextSession, RelationshipEvidence
+from plugins.llm_chat.models import (
+    AgentTurn, ChatScope, AgentEvent, CanonicalIdentity, ContextSession, RelationshipEvidence,
+)
 from plugins.llm_chat.agent_admin import AgentAdminService
+from plugins.llm_chat.canonical_identity import resolve_canonical_owners
 from plugins.llm_chat.agent_webui_api import create_agent_sessions_router
 from plugins.llm_chat.session_manager import ScopeIdentity, BaselineFingerprint
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
+from plugins.llm_chat.product_migration import initialize_product_store
 
 
 @pytest.mark.parametrize(
@@ -77,6 +82,37 @@ def test_session_proxy_allowlist_matches_restored_exact_routes(path: str, allowe
 
 
 @pytest.mark.asyncio
+async def test_browsing_session_pages_does_not_require_readable_message_archives(monkeypatch):
+    from plugins.llm_chat.models import SessionPersonaSnapshot
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        # Supply only the navigation catalog. Even historical sessions must be listable
+        # without opening a message, journal version, tool trace, or model request.
+        async with engine.begin() as connection:
+            for table in (ChatScope.__table__, ContextSession.__table__, SessionPersonaSnapshot.__table__):
+                await connection.run_sync(table.create)
+        monkeypatch.setattr(agent_admin, "get_session", factory)
+        monkeypatch.setattr(session_manager, "get_session", factory)
+        async with factory() as db:
+            scope = ChatScope(platform="test", account_id="bot", channel_id="room")
+            db.add(scope)
+            await db.flush()
+            for sequence in range(1, 5):
+                db.add(ContextSession(scope_id=scope.id, sequence=sequence, purpose="reminder" if sequence == 3 else "chat"))
+            await db.commit()
+        service = AgentAdminService(LLMChatConfig(), [])
+        first = await service.list_sessions(scope.scope_ref, 2, purpose="chat")
+        second = await service.list_sessions(scope.scope_ref, 2, purpose="chat", cursor=first["next_cursor"])
+        assert [row["sequence"] for row in first["items"]] == [4, 2]
+        assert [row["sequence"] for row in second["items"]] == [1]
+        assert second["next_cursor"] is None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_reset(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -88,6 +124,7 @@ async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_rese
     for module in (agent_admin, agent_events, session_manager, session_inspection, personality):
         monkeypatch.setattr(module, "get_session", session_factory)
     monkeypatch.setattr(agent_admin, "get_model_config", lambda *_args: SimpleNamespace(name="test-model"))
+    await initialize_product_store("chtholly", session_factory=session_factory)
 
     baseline = BaselineFingerprint("test-model", "persona", "system", "tools", "policy")
     scope = await session_manager.get_or_create_scope(ScopeIdentity("test", "bot", "guild", "channel", "Test Channel"))
@@ -235,7 +272,7 @@ async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_rese
             assert inspector["baseline"]["tool_schema_hash"] == "tools"
             assert inspector["captured"] is False
             assert inspector["budgets"] == {}
-            assert inspector["current_limits"]["max_input_tokens"] == service.config.max_input_tokens
+            assert inspector["current_limits"]["max_input_tokens"] == service.config.context.max_input_tokens
             inspection = (await client.get(f"/api/llm-chat/sessions/turns/{turn.turn_ref}/inspection")).json()["item"]
             assert inspection["model_calls"] == []
             assert inspection["persona"] is None
@@ -315,7 +352,7 @@ async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_rese
             continued_ref = rollover.json()["item"]["session_ref"]
             assert continued_ref != context_session.session_ref
             continued = (await client.get(f"/api/llm-chat/sessions/sessions/{continued_ref}")).json()["item"]
-            assert continued["persona"]["key"] == service.config.default_persona
+            assert continued["persona"]["key"] == service.config.persona.default_persona
 
             rejected_reset = await client.post(
                 f"/api/llm-chat/sessions/scopes/{scope.scope_ref}/hard-reset",
@@ -1023,6 +1060,24 @@ async def test_relationship_evidence_navigation_survives_identity_migration_with
             )
             await db.commit()
 
+    async def historical_rows():
+        async with session_factory() as db:
+            evidence = (
+                await db.execute(
+                    select(RelationshipEvidence.__table__)
+                    .where(RelationshipEvidence.turn_id.in_([turn.id for turn in turns]))
+                    .order_by(RelationshipEvidence.turn_id, RelationshipEvidence.subject_user_id)
+                )
+            ).mappings()
+            audits = (
+                await db.execute(
+                    select(AgentEvent.__table__)
+                    .where(AgentEvent.turn_id.in_([turn.id for turn in turns]))
+                    .order_by(AgentEvent.id)
+                )
+            ).mappings()
+            return [dict(row) for row in evidence], [dict(row) for row in audits]
+
     def authenticate(request: Request) -> None:
         if request.headers.get("authorization") != "Bearer test-admin":
             raise HTTPException(status_code=401)
@@ -1048,7 +1103,9 @@ async def test_relationship_evidence_navigation_survives_identity_migration_with
             current_before = (await client.get(current_path)).json()["item"]
             assert {item["turn_id"] for item in current_before["evidence_turns"]} == {current.id}
 
+            historical_before = await historical_rows()
             await identity.migrate_legacy_user_state(scope.channel_id, ["alice-old"], "alice-current")
+            assert await historical_rows() == historical_before
 
             async with session_factory() as db:
                 historical_turn = await db.get(AgentTurn, legacy.id)
@@ -1057,7 +1114,8 @@ async def test_relationship_evidence_navigation_survives_identity_migration_with
                 assert historical_turn is not None
                 assert historical_turn.user_id == "alice-old"
                 assert historical_evidence is not None
-                assert historical_evidence.user_id == "alice-current"
+                assert historical_evidence.user_id == "alice-old"
+                assert historical_evidence.subject_user_id == "alice-old"
                 assert unrelated_evidence is not None
                 assert unrelated_evidence.user_id == "bob"
             expected_links = {
@@ -1082,7 +1140,191 @@ async def test_relationship_evidence_navigation_survives_identity_migration_with
                     client.headers.pop("authorization")
                     assert (await client.get(linked_path)).status_code == 401
                     client.headers["authorization"] = "Bearer test-admin"
+            assert await historical_rows() == historical_before
     finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_historical_evidence_links_require_each_real_author_in_the_exact_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    for module in (agent_admin, agent_events, session_manager, session_inspection, personality, identity):
+        monkeypatch.setattr(module, "get_session", session_factory)
+    scope = await session_manager.get_or_create_scope(ScopeIdentity("test", "bot", "guild", "authors", "Authors"))
+    foreign_scope = await session_manager.get_or_create_scope(
+        ScopeIdentity("test", "other-bot", "guild", "authors", "Other account")
+    )
+    baseline = BaselineFingerprint("test", "persona", "system", "tools", "policy")
+    session = await session_manager.create_session(scope.id, baseline, start_reason="initial")
+    foreign_session = await session_manager.create_session(foreign_scope.id, baseline, start_reason="initial")
+    turns = []
+    for context_session, message_id, user_id in (
+        (session, "shared", "alice-old"),
+        (session, "quoted-alice", "bob"),
+        (session, "wrong-subject", "bob"),
+        (session, "wrong-channel", "alice-old"),
+        (foreign_session, "wrong-scope", "alice-old"),
+    ):
+        turn = await session_manager.start_turn(
+            context_session,
+            trigger_message_id=message_id,
+            user_id=user_id,
+            user_name=user_id,
+            conversation_user_id=None,
+            fresh_context=False,
+        )
+        await session_manager.finish_turn(turn.id, status="silent", final_text="")
+        turns.append(turn)
+    shared, quoted, wrong_subject, wrong_channel, foreign = turns
+    references = [turn.id for turn in turns]
+    for turn in turns:
+        recorder = AgentTurnRecorder()
+        authors = ["alice-old", "bob"] if turn.id == shared.id else [turn.user_id]
+        for author in authors:
+            recorder.append(
+                "user_input",
+                role="user",
+                payload={
+                    "content": json.dumps({
+                        "content": f"Own words from {author}",
+                        "quoted_message": {"user_id": "quoted-only", "content": "Quoted words"},
+                        "mentioned_users": ["alice-old", "quoted-only"],
+                    }),
+                    "own_text": f"Own words from {author}",
+                    "host_author": {
+                        "version": 1,
+                        "user_id": author,
+                        "speaker_id": f"speaker-{author}",
+                        "source_message_id": f"{turn.trigger_message_id}-{author}",
+                        "directed": True,
+                        "evidence_eligible": True,
+                    },
+                },
+            )
+        evidence_authors = ["alice-old", "bob", "quoted-only"] if turn.id == shared.id else ["alice-old"]
+        for author in evidence_authors:
+            recorder.append(
+                "relationship_evaluation",
+                status="processed",
+                model_visible=False,
+                payload={
+                    "evaluation_ref": f"historical-{turn.id}-{author}",
+                    "owner_user_id": author,
+                    "subject_user_id": author,
+                    "evidence_turn_ids": references,
+                },
+            )
+        await agent_events.persist_agent_events(turn.id, recorder.events)
+        events = [
+            item for item in await agent_events.load_turn_events(turn.id)
+            if item.event_type == "relationship_evaluation"
+        ]
+        async with session_factory() as db:
+            for author, audit in zip(evidence_authors, events, strict=True):
+                db.add(RelationshipEvidence(
+                    turn_id=turn.id,
+                    subject_user_id="bob" if turn.id == wrong_subject.id else author,
+                    user_id=author,
+                    channel_id="another-channel" if turn.id == wrong_channel.id else scope.channel_id,
+                    persona_prompt="Historical persona",
+                    payload_json=json.dumps({"user": f"Captured evidence for {author}"}),
+                    event_id=audit.id,
+                    evaluation_ref=f"historical-{turn.id}-{author}",
+                    status="processed",
+                ))
+            await db.commit()
+
+    def authenticate(request: Request) -> None:
+        if request.headers.get("authorization") != "Bearer test-admin":
+            raise HTTPException(status_code=401)
+
+    app = FastAPI()
+    app.include_router(create_agent_sessions_router(
+        AgentAdminService(LLMChatConfig(), []),
+        asset_dir=Path(__file__).resolve().parents[1] / "plugins" / "llm_chat" / "webui_sessions",
+        auth_dependency=authenticate,
+    ))
+    path = f"/api/llm-chat/sessions/turns/{shared.turn_ref}/inspection"
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+            client.headers["authorization"] = "Bearer test-admin"
+            before = (await client.get(path)).json()["item"]
+            assert {
+                (link["turn_id"], link["owner_user_id"], link["subject_user_id"])
+                for link in before["evidence_turns"]
+            } == {(shared.id, "alice-old", "alice-old"), (shared.id, "bob", "bob")}
+
+            await identity.migrate_legacy_user_state(scope.channel_id, ["alice-old"], "alice-current")
+
+            response = await client.get(path)
+            assert response.status_code == 200
+            inspection = response.json()["item"]
+            assert inspection["relationship_evaluations"] == before["relationship_evaluations"]
+            assert {
+                (link["turn_id"], link["owner_user_id"], link["subject_user_id"])
+                for link in inspection["evidence_turns"]
+            } == {(shared.id, "alice-current", "alice-old"), (shared.id, "bob", "bob")}
+            assert all(
+                link["session_ref"] == session.session_ref and link["turn_ref"] == shared.turn_ref
+                for link in inspection["evidence_turns"]
+            )
+            async with session_factory() as db:
+                historical = await db.get(RelationshipEvidence, (shared.id, "alice-old"))
+                assert historical is not None
+                assert historical.user_id == historical.subject_user_id == "alice-old"
+                audit = await db.get(AgentEvent, historical.event_id)
+                assert audit is not None
+                assert json.loads(audit.payload_json)["owner_user_id"] == "alice-old"
+                assert audit.status == "processed"
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_canonical_history_reads_batch_only_requested_channel_bindings() -> None:
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as connection:
+        await connection.run_sync(Base.metadata.create_all)
+    identifiers = [f"old-member-{index}" for index in range(205)]
+    async with session_factory() as db:
+        for index, identifier in enumerate(identifiers):
+            db.add(CanonicalIdentity(
+                source_user_id=identifier, channel_id="wanted", target_user_id=f"middle-member-{index}",
+            ))
+            db.add(CanonicalIdentity(
+                source_user_id=f"middle-member-{index}", channel_id="wanted", target_user_id="current-member",
+            ))
+            db.add(CanonicalIdentity(
+                source_user_id=identifier, channel_id="other", target_user_id="wrong-owner",
+            ))
+        db.add(CanonicalIdentity(
+            source_user_id="unrelated-a", channel_id="wanted", target_user_id="unrelated-b",
+        ))
+        db.add(CanonicalIdentity(
+            source_user_id="unrelated-b", channel_id="wanted", target_user_id="unrelated-a",
+        ))
+        await db.commit()
+    reads = []
+
+    def record_read(_connection, _cursor, statement, parameters, context, _executemany):
+        if context.compiled is not None and context.compiled.statement.is_select:
+            reads.append((statement, parameters))
+
+    sqlalchemy_event.listen(engine.sync_engine, "before_cursor_execute", record_read)
+    try:
+        async with session_factory() as db:
+            resolved = await resolve_canonical_owners(db, [*identifiers, "unmapped"], "wanted")
+        assert resolved == {**dict.fromkeys(identifiers, "current-member"), "unmapped": "unmapped"}
+        assert 0 < len(reads) <= 16
+        assert all(2 <= len(parameters) <= 101 and "wanted" in parameters for _, parameters in reads)
+    finally:
+        sqlalchemy_event.remove(engine.sync_engine, "before_cursor_execute", record_read)
         await engine.dispose()
 
 

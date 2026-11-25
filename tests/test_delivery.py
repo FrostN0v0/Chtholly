@@ -281,39 +281,49 @@ def _limits(**overrides: float) -> DeliveryLimits:
     return DeliveryLimits(**values)  # type: ignore[arg-type]
 
 
-def test_normalize_delivery_limits_orders_intervals_and_enforces_hard_ceilings() -> None:
-    ordered = normalize_delivery_limits(4.0, 2.0, 3.0, 5, 1000, 20, 2000, 12000, 2)
-    assert (
-        ordered.min_interval_seconds,
-        ordered.default_interval_seconds,
-        ordered.max_interval_seconds,
-    ) == (4.0, 4.0, 4.0)
+@pytest.mark.parametrize(
+    "values",
+    [
+        (0.0, 9.0, 99.0, 8, 2000, 40, 4000, 16000, 12),
+        (4.0, 2.0, 3.0, -1, 900, 4, 800, 500, -2),
+    ],
+)
+def test_delivery_limits_preserve_administrator_settings(values) -> None:
+    assert normalize_delivery_limits(*values) == DeliveryLimits(*values)
 
-    clamped = normalize_delivery_limits(
-        math.nan,
-        math.inf,
-        -math.inf,
-        99,
-        99999,
-        99,
-        99999,
-        999999,
-        99,
-    )
-    assert clamped == DEFAULT_DELIVERY_LIMITS
 
-    tightened = normalize_delivery_limits(0.0, 9.0, 99.0, -1, 900, 4, 800, 500, -2)
-    assert (
-        tightened.min_interval_seconds,
-        tightened.default_interval_seconds,
-        tightened.max_interval_seconds,
-    ) == (1.1, 5.0, 5.0)
-    assert tightened.max_text_messages == 0
-    assert tightened.max_text_chars_per_message == 500
-    assert tightened.max_forward_nodes == 4
-    assert tightened.max_forward_chars_per_node == 500
-    assert tightened.max_total_text_chars == 500
-    assert tightened.max_media_messages == 0
+def test_high_administrator_budgets_allow_delivery_and_still_reject_excess() -> None:
+    limits = normalize_delivery_limits(0.0, 9.0, 99.0, 8, 2000, 40, 4000, 16000, 12)
+    state = DeliveryState(limits=limits)
+    with llm_chat_delivery_scope(state):
+        for _ in range(8):
+            reserve_message("x" * 2000)
+        reserve_media_messages(12)
+        assert state.text_messages == 8
+        assert state.text_chars == 16000
+        assert state.media_messages == 12
+        before = _state_snapshot(state)
+        with pytest.raises(DeliveryError, match="message budget exhausted"):
+            reserve_message("one more")
+        with pytest.raises(DeliveryError, match="Media delivery budget exhausted"):
+            reserve_media_message()
+        assert _state_snapshot(state) == before
+
+
+@pytest.mark.asyncio
+async def test_delivery_pacing_honors_zero_minimum_and_long_administrator_intervals() -> None:
+    clock = FakeClock()
+    limits = normalize_delivery_limits(0.0, 9.0, 15.0, 8, 2000, 40, 4000, 16000, 12)
+    state = DeliveryState(limits=limits, sleep=clock.sleep, clock=clock.monotonic)
+    mark_delivery_attempt(state)
+
+    await wait_for_delivery(state, 0.0)
+    assert clock.sleeps == []
+    await wait_for_delivery(state)
+    assert clock.sleeps == [9.0]
+    mark_delivery_attempt(state)
+    await wait_for_delivery(state, 100.0)
+    assert clock.sleeps == [9.0, 15.0]
 
 
 def test_delivery_scope_current_require_and_exception_reset() -> None:

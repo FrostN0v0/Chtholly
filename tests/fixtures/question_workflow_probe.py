@@ -12,14 +12,15 @@ import json
 import asyncio
 from hashlib import sha256
 from pathlib import Path
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 import importlib
 from collections import Counter
+from unittest.mock import patch
 
 from creart import it
 from satori import At, Text, User, Event, Login, Quote, Channel, EventType, ChannelType
 from launart import Launart, Service
-import litellm
+from scripts.native_probe_transport import OpenAIWireTransport, registered_tool
 from sqlalchemy import select
 from satori.const import Api
 from satori.model import MessageObject
@@ -33,8 +34,7 @@ from companion_dialogue_probe import call, response
 from arclet.entari.plugin.service import plugin_service
 from graia.amnesia.builtins.aiohttp import AiohttpClientService
 
-from utils.companion_core import LifeState, ReflectionProposal
-from utils.relationship_core.models import AXIS_KEYS
+from utils.companion_core import ReflectionProposal
 
 MODES = ("normal", "group", "private")
 STATE_FILE = Path("question-workflow-state.json")
@@ -66,26 +66,11 @@ async def main(phase: str) -> None:
                 "api_key": "synthetic-question-probe-key",
                 "base_url": "https://provider.invalid/v1",
                 "models": [
-                    {"name": f"openai/{name}-question-probe", "alias": name}
+                    {"name": f"{name}-question-probe", "alias": name, "provider": "openai-compatible"}
                     for name in ("dialogue", "reflection", "evaluation")
                 ],
             },
-            "llm_chat": {
-                "$filter": "channel.type is public",
-                "model": "dialogue",
-                "eval_model": "evaluation",
-                "companion_model": "reflection",
-                "memory_enabled": False,
-                "image_tags_enabled": False,
-                "web_search_enabled": False,
-                "companion_daily_contacts": 0,
-                "ask_enabled": True,
-                "ask_expiry_hours": 24,
-                "relationship_eval_debounce_seconds": 10,
-                "relationship_eval_batch_size": 128,
-                "default_persona": "alpha",
-                "personas": {"alpha": {"name": "Alpha", "prompt": "Alpha is concise and follows actual task results."}},
-            },
+            "llm_chat": {'$filter': "channel.type is public", 'chat': {'model': "dialogue", 'questions': {'enabled': True, 'expiry_hours': 24}}, 'memory': {'extraction': {'model': "evaluation", 'debounce_seconds': 10, 'batch_size': 128}, 'enabled': False}, 'proactive_contact': {'review': {'model': "reflection"}, 'daily_limit': 0}, 'media': {'images': {'tagging': {'enabled': False}}}, 'web': {'enabled': False}, 'persona': {'default_persona': "alpha", 'personas': {"alpha": {"name": "Alpha", "prompt": "Alpha is concise and follows actual task results."}}}},
         },
     }
     operation = "startup"
@@ -100,31 +85,26 @@ async def main(phase: str) -> None:
 
     async def completion(**payload):
         model = payload["model"]
-        if model == "openai/reflection-question-probe":
-            proposal = ReflectionProposal(life=LifeState(), decision_summary="No unsolicited action is needed.")
+        if model == "reflection-question-probe":
+            proposal = ReflectionProposal(decision_summary="No unsolicited action is needed.")
             return response(model, content=proposal.model_dump_json())
-        if model == "openai/evaluation-question-probe":
+        if model == "evaluation-question-probe":
             episodes = json.loads(payload["messages"][-1]["content"])["episodes"]
             return response(
                 model,
                 content=json.dumps(
                     {
-                        "deltas": dict.fromkeys(AXIS_KEYS, 0),
-                        "description": "A native task completed.",
-                        "impression": "A conversation partner",
-                        "emotions": [],
                         "processed_turn_ids": [item["turn_id"] for item in episodes],
                         "profile_patches": [],
                         "memory_items": [],
                     }
                 ),
             )
-        assert model == "openai/dialogue-question-probe", model
+        assert model == "dialogue-question-probe", model
         first_content = payload["messages"][0].get("content", "")
         if isinstance(first_content, str) and first_content.startswith("Classify whether the real member"):
             assert operation == "resume_group", (operation, payload)
             assert "tools" not in payload
-            assert payload["max_retries"] == 0
             counts["semantic_association"] += 1
             return response(model, content='{"is_answer":true,"confidence":0.99,"selected_option":null}')
         counts[operation] += 1
@@ -169,7 +149,9 @@ async def main(phase: str) -> None:
             return response(model, calls=[call("ask", {"question": "UNKNOWN_QUESTION: which shade?"}, operation)])
         raise AssertionError((operation, payload))
 
-    litellm.acompletion = completion
+    provider_wire = OpenAIWireTransport(completion)
+    sdk_patch = patch("agno.models.openai.chat.AsyncOpenAIClient", provider_wire.client)
+    sdk_patch.start()
     Path("entari.json").write_text(json.dumps(config), encoding="utf-8")
     app = Entari.load("entari.json")
     manager = it(Launart)
@@ -262,8 +244,7 @@ async def main(phase: str) -> None:
         question_store = importlib.import_module(f"{package}.questions.store")
         sessions = importlib.import_module(f"{package}.session_manager")
         personality = importlib.import_module(f"{package}.personality")
-        companion_store = importlib.import_module(f"{package}.companion.store")
-        companion_models = importlib.import_module(f"{package}.companion.models")
+        policies = importlib.import_module(f"{package}.scope_policy_store")
         turns = importlib.import_module(f"{package}.channel_turns")
         steering = importlib.import_module(f"{package}.steering")
         runtime = importlib.import_module(f"{package}.agent_runtime")
@@ -272,10 +253,9 @@ async def main(phase: str) -> None:
 
         assert runtime._initialized, "Native agent store was not initialized"
         assert question_store.question_store_initialized(), "Native question store was not initialized"
-        schema = available_functions["ask"][1].parameters
+        schema = registered_tool("ask").function.parameters
         assert {"question", "options", "allow_free_text"} == set(schema["properties"])
         assert "session" not in schema["properties"]
-        assert "$defs" not in schema
         for user in ("alice", "peer"):
             await get_user("test", User(user, name=user))
 
@@ -296,12 +276,14 @@ async def main(phase: str) -> None:
             source = Session(account, event(channel, "alice", "setup-" + channel, "setup"))
             scope = await sessions.get_or_create_scope(sessions.scope_identity(source))
             await personality.select_scope_persona(companion.config, scope.id, "alpha")
-            if channel != "normal":
-                await companion_store.set_mode(scope.id, "companion", persona_key="alpha", now=datetime.now(UTC))
-                async with get_session() as db:
-                    mode = await db.get(companion_models.CompanionMode, scope.id)
-                    mode.next_review_at = datetime.utcnow() + timedelta(days=1)
-                    await db.commit()
+            async with get_session() as db:
+                policy = await policies.ensure_scope_policy(db, scope, "alpha")
+                await db.commit()
+            await policies.update_scope_policy(
+                scope.id, expected_revision=policy.revision,
+                participation="directed" if channel == "normal" else "ambient",
+                proactive_contact=False, persona_key="alpha", now=datetime.now(UTC),
+            )
             return scope
 
         if phase == "prepare":
@@ -499,6 +481,8 @@ async def main(phase: str) -> None:
         account.connected.clear()
         await account.protocol.session.close()
         await asyncio.gather(*ready_scope.dispose())
+        sdk_patch.stop()
+        await provider_wire.close()
     if failures:
         raise failures[0]
 

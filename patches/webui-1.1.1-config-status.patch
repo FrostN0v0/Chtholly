@@ -1,0 +1,197 @@
+--- a/frontend/src/views/Settings.vue
++++ b/frontend/src/views/Settings.vue
+@@ -43,6 +43,12 @@
+           class="mb-4"
+         />
++
++        <ConfigApplyStatus
++          v-if="managedApply"
++          ref="applyStatus"
++          :disabled="store.loading || store.isDirty || store.savePending || !editorValid"
++        />
+ 
+         <div class="actions">
+           <el-button
+             type="primary"
+@@ -123,6 +129,7 @@
+ import SettingsSidebar from "@/components/settings/SettingsSidebar.vue";
+ import PluginHeader from "@/components/settings/PluginHeader.vue";
+ import MetaSettings from "@/components/settings/MetaSettings.vue";
++import ConfigApplyStatus from "@/components/settings/ConfigApplyStatus.vue";
+ import DualConfigEditor from "@/components/config/DualConfigEditor.vue";
+ import PluginDetailModal from "@/components/plugins/PluginDetailModal.vue";
+ import AppIcon from "@/components/AppIcon.vue";
+@@ -150,6 +157,9 @@
+ const configOpen = ref(true);
+ const editorValid = ref(true);
++const applyStatus = ref<{ refresh: () => Promise<void> } | null>(null);
++const managedApply = computed(() => store.pluginList.some((plugin) =>
++  (plugin.config_key || plugin.id).split(".").at(-1) === "webui_config_apply"));
+ 
+ function onEditorValidityChange(valid: boolean) {
+   editorValid.value = valid;
+   if (!valid) store.markDirty();
+@@ -188,6 +198,7 @@
+   const result = await store.save();
+   if (result.success) ElMessage.success(result.message);
+   else ElMessage.error(result.message);
++  await applyStatus.value?.refresh();
+ }
+ 
+ function onManage() {
+--- /dev/null
++++ b/frontend/src/components/settings/ConfigApplyStatus.vue
+@@ -0,0 +1,153 @@
++<template>
++  <section class="apply-status" aria-label="配置应用状态">
++    <el-tag :type="presentation.type" role="status">{{ presentation.label }}</el-tag>
++    <span v-if="error" class="apply-error" role="alert">{{ error }}</span>
++    <el-button :loading="reading" :disabled="writing" @click="refresh">刷新状态</el-button>
++    <el-button v-if="status?.available && !status.in_sync" :disabled="disabled || writing || restartRequested" :loading="writing" @click="restart">应用并重启</el-button>
++    <details v-if="status">
++      <summary>配置版本</summary>
++      <dl>
++        <dt>已保存</dt><dd>{{ status.saved_sha256 || '不可确认' }}</dd>
++        <dt>运行中</dt><dd>{{ status.running_sha256 || '不可确认' }}</dd>
++        <dt>范围</dt><dd>主文件与原生外部插件配置完整集合</dd>
++      </dl>
++    </details>
++  </section>
++</template>
++
++<script setup lang="ts">
++import { computed, ref, onMounted, onActivated, onDeactivated, onBeforeUnmount } from "vue";
++import client from "@/api/client";
++
++defineProps<{ disabled: boolean }>();
++interface Application { result: string; candidate_sha256?: string | null }
++interface ApplyStatus {
++  available: boolean; in_sync: boolean;
++  saved_sha256: string | null; running_sha256: string | null;
++  state: Application; last_application: Application;
++}
++function object(value: unknown): value is Record<string, unknown> {
++  return value !== null && typeof value === "object" && !Array.isArray(value);
++}
++function digest(value: unknown): value is string | null {
++  return value === null || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
++}
++function application(value: unknown): Application {
++  if (!object(value)) throw new Error("Invalid application state");
++  const result = value.result ?? "";
++  const candidate = value.candidate_sha256;
++  if (typeof result !== "string" || result.length > 40 || (candidate !== undefined && !digest(candidate))) throw new Error("Invalid application state");
++  return { result, candidate_sha256: candidate };
++}
++function decode(value: unknown): ApplyStatus {
++  if (!object(value) || value.success !== true || value.hash_scope !== "entari-native-files-v1"
++    || typeof value.available !== "boolean" || typeof value.in_sync !== "boolean"
++    || !digest(value.saved_sha256) || !digest(value.running_sha256)) throw new Error("Invalid configuration state");
++  if (value.in_sync && (!value.running_sha256 || value.saved_sha256 !== value.running_sha256)) throw new Error("Inconsistent configuration state");
++  return { available: value.available, in_sync: value.in_sync,
++    saved_sha256: value.saved_sha256, running_sha256: value.running_sha256,
++    state: application(value.state), last_application: application(value.last_application) };
++}
++const status = ref<ApplyStatus | null>(null);
++const error = ref("");
++const reading = ref(false);
++const writing = ref(false);
++const restartRequested = ref(false);
++let active = false;
++let readController: AbortController | null = null;
++let writeController: AbortController | null = null;
++let timer: ReturnType<typeof setTimeout> | undefined;
++let polls = 0;
++const controllerResult = computed(() => {
++  const value = status.value;
++  if (!value) return "";
++  const candidate = value.last_application.candidate_sha256;
++  return !candidate || candidate === value.state.candidate_sha256 ? value.state.result : "";
++});
++const presentation = computed<{ label: string; type: "success" | "warning" | "danger" | "info" }>(() => {
++  const value = status.value;
++  if (error.value) return { label: "运行状态不可确认", type: "info" };
++  if (!value) return { label: "正在读取配置状态", type: "info" };
++  if (!value.saved_sha256) return { label: "配置文件集不可确认", type: "danger" };
++  const local = value.last_application.result;
++  const remote = controllerResult.value;
++  if (local === "rollback_failed" || remote === "rollback_failed") return { label: "应用或恢复失败，需要管理员检查", type: "danger" };
++  if (["rolled_back", "rejected"].includes(remote)) return { label: "应用失败，已恢复上一配置集", type: "warning" };
++  if (local === "failed") return { label: "配置已保存，但应用失败", type: "danger" };
++  if (value.in_sync) return { label: "已应用", type: "success" };
++  if (["checking", "restarting", "verifying"].includes(remote) || local === "applying") return { label: "正在应用已保存配置", type: "warning" };
++  if (local === "rejected") return { label: "配置未应用，请检查后重试", type: "warning" };
++  if (!value.available || local === "manual_restart") return { label: "已保存待应用，请手动重启", type: "warning" };
++  return { label: "已保存待应用", type: "warning" };
++});
++function clearTimer() {
++  if (timer !== undefined) clearTimeout(timer);
++  timer = undefined;
++}
++async function load() {
++  if (!active) return;
++  clearTimer();
++  readController?.abort();
++  const controller = new AbortController();
++  readController = controller;
++  reading.value = true;
++  try {
++    const response = await client.get<unknown>("/api/config-apply/status", { signal: controller.signal });
++    if (!active || controller !== readController) return;
++    status.value = decode(response.data);
++    error.value = "";
++    if (status.value.in_sync) restartRequested.value = false;
++  } catch {
++    if (!controller.signal.aborted && active) error.value = "无法确认运行状态；重启期间可能暂时断开，请稍后刷新。";
++  } finally {
++    if (active && controller === readController) {
++      reading.value = false;
++      if (polls > 0 && status.value?.available && !status.value.in_sync
++        && !["failed", "rejected", "rollback_failed", "manual_restart"].includes(status.value.last_application.result)
++        && !["rolled_back", "rejected", "rollback_failed"].includes(controllerResult.value)) {
++        polls -= 1;
++        timer = setTimeout(load, 5000);
++      }
++    }
++  }
++}
++function refresh() { polls = 30; return load(); }
++async function restart() {
++  if (writing.value || restartRequested.value || !status.value?.available) return;
++  if (!window.confirm("应用已保存的完整配置集并重启 Bot？期间聊天与管理页面会短暂断开。")) return;
++  restartRequested.value = true;
++  writing.value = true;
++  writeController = new AbortController();
++  try {
++    const response = await client.post<unknown>("/api/config-apply/restart", undefined, { signal: writeController.signal });
++    if (!object(response.data) || response.data.success !== true || typeof response.data.request_id !== "string"
++      || !/^[a-f0-9]{32}$/.test(response.data.request_id)) throw new Error("Unconfirmed restart request");
++    if (active) await refresh();
++  } catch (failure) {
++    if (!active) return;
++    const rejected = object(failure) && object(failure.response) && [400, 401, 403, 409, 428, 503].includes(Number(failure.response.status));
++    restartRequested.value = !rejected;
++    error.value = rejected ? "重启请求被拒绝，请刷新状态并检查管理服务。" : "重启请求结果未确认；不要重复提交，请刷新状态。";
++  } finally {
++    writing.value = false;
++  }
++}
++function activate() { if (!active) { active = true; void refresh(); } }
++function stop() {
++  active = false; clearTimer(); readController?.abort(); writeController?.abort(); reading.value = false;
++}
++onMounted(activate);
++onActivated(activate);
++onDeactivated(stop);
++onBeforeUnmount(stop);
++defineExpose({ refresh });
++</script>
++
++<style scoped>
++.apply-status { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
++.apply-error { color: var(--el-color-danger); }
++details { width: 100%; font-size: 13px; }
++summary { cursor: pointer; }
++dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; }
++dd { margin: 0; overflow-wrap: anywhere; }
++</style>

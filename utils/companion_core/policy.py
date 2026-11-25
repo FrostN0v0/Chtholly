@@ -1,4 +1,4 @@
-"""Pure bounded review scheduling and independent outbound-contact policy."""
+"""Pure review scheduling and independent outbound-contact policy."""
 
 from __future__ import annotations
 
@@ -13,24 +13,13 @@ UTC = timezone.utc
 SHANGHAI = timezone(timedelta(hours=8), name="Asia/Shanghai")
 USER_QUIET_GRACE_MINUTES = 5
 
-_LIMIT_RANGES = {
-    "request_timeout": (5.0, 180.0),
-    "reflection_interval_minutes": (10, 1440),
-    "daily_reflections": (1, 48),
-    "daily_contacts": (0, None),
-    "contact_interval_minutes": (5, 10080),
-    "member_idle_days": (1, 90),
-    "input_chars": (1000, 64000),
-    "output_tokens": (256, 8192),
-}
 
 
 class CompanionPolicyError(ValueError):
-    """Host policy inputs are not bounded or do not identify aware instants."""
+    """Host policy inputs have invalid types or do not identify aware instants."""
 
 
 def _limit_value(name: str, value: object) -> int | float:
-    minimum, maximum = _LIMIT_RANGES[name]
     if name == "request_timeout":
         if type(value) not in (int, float):
             raise CompanionPolicyError(f"{name} must be a finite number, not a boolean or numeric string")
@@ -44,9 +33,6 @@ def _limit_value(name: str, value: object) -> int | float:
         if type(value) is not int:
             raise CompanionPolicyError(f"{name} must be an integer, not a boolean or numeric string")
         normalized = value
-    if normalized < minimum or (maximum is not None and normalized > maximum):
-        bound = f"at least {minimum}" if maximum is None else f"between {minimum} and {maximum}"
-        raise CompanionPolicyError(f"{name} must be {bound}")
     return normalized
 
 
@@ -71,7 +57,8 @@ def normalize_limits(config: Mapping[str, object]) -> CompanionLimits:
     """Accept only core limit names; the host strips its companion_ prefix."""
     if not isinstance(config, Mapping):
         raise CompanionPolicyError("companion limits must be a mapping")
-    if any(not isinstance(name, str) or name not in _LIMIT_RANGES for name in config):
+    limit_names = {field.name for field in fields(CompanionLimits)}
+    if any(not isinstance(name, str) or name not in limit_names for name in config):
         raise CompanionPolicyError("companion limits contains unknown names")
     return CompanionLimits(**dict(config))
 
@@ -94,7 +81,7 @@ def _nonnegative_count(value: int, *, label: str) -> int:
 
 
 def next_review_at(now: datetime, minutes: int, *, limits: CompanionLimits) -> datetime:
-    """Clamp model scheduling suggestions independently of contact eligibility.
+    """Apply host review scheduling independently of contact eligibility.
 
     The reflection interval is the host's preferred default, not a minimum
     delay: a grounded concern may warrant an earlier internal review. Daily
@@ -105,9 +92,8 @@ def next_review_at(now: datetime, minutes: int, *, limits: CompanionLimits) -> d
         raise CompanionPolicyError("limits must be CompanionLimits")
     if type(minutes) is not int:
         raise CompanionPolicyError("review minutes must be an integer")
-    bounded = min(1440, max(10, minutes))
     try:
-        return current + timedelta(minutes=bounded)
+        return current + timedelta(minutes=minutes)
     except OverflowError as exc:
         raise CompanionPolicyError("review time exceeds the supported datetime range") from exc
 

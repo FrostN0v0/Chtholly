@@ -10,9 +10,9 @@ from arclet.entari import At, Session
 from entari_plugin_database import select, get_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from .models import UserMemory, Conversation, UserRelation, UserProfileFact
+from .models import UserMemory, Conversation, UserProfileFact
 from .perception import MentionedParticipant, get_channel_perception
-from .relationships.identity import merge_relationship_identity
+from .canonical_identity import merge_canonical_identity
 
 MAX_MENTIONED_PARTICIPANTS = 10
 
@@ -71,50 +71,6 @@ def _identity_sources(values: Iterable[str], target: str) -> set[str]:
     return {value.strip() for value in values if value and value.strip() and value.strip() != target}
 
 
-async def _merge_relation(
-    session: AsyncSession,
-    channel_id: str,
-    source_ids: set[str],
-    target_id: str,
-) -> bool:
-    rows = list(
-        (
-            await session.execute(
-                select(UserRelation).where(
-                    UserRelation.channel_id == channel_id,
-                    UserRelation.user_id.in_([target_id, *source_ids]),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    if not any(row.user_id in source_ids for row in rows):
-        return False
-    target = next((row for row in rows if row.user_id == target_id), None)
-    latest = max(rows, key=lambda row: row.last_interaction)
-    if target is None:
-        target = latest
-        target.user_id = target_id
-    elif latest is not target:
-        target.affection = latest.affection
-        target.trust = latest.trust
-        target.dependence = latest.dependence
-        target.resentment = latest.resentment
-        target.familiarity = latest.familiarity
-        target.impression = latest.impression
-        target.last_interaction = latest.last_interaction
-    stale_ids = [row.user_id for row in rows if row is not target]
-    if stale_ids:
-        await session.execute(
-            delete(UserRelation).where(
-                UserRelation.channel_id == channel_id,
-                UserRelation.user_id.in_(stale_ids),
-            )
-        )
-    return True
-
-
 async def _merge_profile_facts(
     session: AsyncSession,
     channel_id: str,
@@ -169,14 +125,7 @@ async def migrate_legacy_user_state(
         return
     async with get_session() as raw_session:
         session = raw_session
-        relation_changed = await _merge_relation(session, channel_id, source_ids, target_user_id)
-        await merge_relationship_identity(
-            session,
-            channel_id,
-            source_ids,
-            target_user_id,
-            relation_changed=relation_changed,
-        )
+        await merge_canonical_identity(session, channel_id, source_ids, target_user_id)
         await _merge_profile_facts(session, channel_id, source_ids, target_user_id)
         await session.execute(
             update(UserMemory)

@@ -16,6 +16,9 @@ from entari_plugin_webui.services import config_service
 from entari_plugin_webui.core.error import AppError
 
 from utils.webui_config_core import ConfigValidationError
+from utils.webui_config_core.file_set import ConfigSetError, capture_config_set
+from utils.webui_config_core.native_source import clone_saved_config
+from utils.webui_config_core.templates import interpolate_config_values
 
 from .saving import SaveError, ConfigSaver, requires_managed_restart
 from .control import read_status, status_payload, request_restart
@@ -44,6 +47,9 @@ def _safe_error(exc: Exception) -> AppError:
             "config_rollback_failed": 503,
             "model_state_failed": 503,
         }.get(exc.code, 400)
+        return AppError(message=str(exc), code=exc.code, status=status, config_path=exc.path)
+    if isinstance(exc, ConfigSetError):
+        status = 409 if exc.code in {"source_changed", "config_set_conflict"} else 503
         return AppError(message=str(exc), code=exc.code, status=status)
     if isinstance(exc, SaveError):
         return AppError(message=str(exc), code=exc.code, status=exc.status)
@@ -63,8 +69,11 @@ def _safe_error(exc: Exception) -> AppError:
 
 def _error(exc: Exception) -> JSONResponse:
     error = _safe_error(exc)
+    payload = {"success": False, "code": error.code, "message": error.message}
+    if error.config_path is not None:
+        payload["config_path"] = error.config_path
     return JSONResponse(
-        {"success": False, "code": error.code, "message": error.message},
+        payload,
         status_code=error.status,
         headers={"Cache-Control": "no-store"},
     )
@@ -108,6 +117,21 @@ class ConfigMutationGuard:
 
 def install_api(app: FastAPI, running_sha256: str | None) -> Callable[[], None]:
     saver = ConfigSaver(running_sha256, restart_available=lambda: read_status()[0])
+    dispose_etag = config_service.install_etag_provider(
+        lambda cfg: capture_config_set(cfg.path, readonly=True, env_vars=cfg.env_vars).digest
+    )
+
+    def saved_section(section: str):
+        try:
+            live = EntariConfig.instance
+            snapshot = capture_config_set(live.path, readonly=True, env_vars=live.env_vars)
+            clone = clone_saved_config(live, snapshot)
+            raw = config_service.read_section(clone, section)
+            return config_service.SectionSnapshot(raw, interpolate_config_values(raw, live.env_vars), snapshot.digest)
+        except Exception as exc:
+            raise _safe_error(exc) from None
+
+    dispose_reader = config_service.install_section_reader(saved_section)
     router = APIRouter(dependencies=[Depends(require_auth), Depends(require_same_origin)])
     current = config_service._update_section
     original = getattr(current, "_chtholly_config_apply_original", current)
@@ -135,6 +159,7 @@ def install_api(app: FastAPI, running_sha256: str | None) -> Callable[[], None]:
                     saver.running_sha256,
                     application_mode=saver.application_mode,
                     last_application=saver.last_application,
+                    env_vars=EntariConfig.instance.env_vars,
                 ),
                 headers={"Cache-Control": "no-store"},
             )
@@ -156,6 +181,8 @@ def install_api(app: FastAPI, running_sha256: str | None) -> Callable[[], None]:
     app.openapi_schema = None
 
     def dispose() -> None:
+        dispose_etag()
+        dispose_reader()
         if config_service._update_section is protected_update:
             config_service._update_section = original
         if middleware in app.user_middleware:

@@ -7,15 +7,16 @@ from typing import Any
 from hashlib import sha256
 from datetime import datetime, timedelta
 from dataclasses import asdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from sqlalchemy import func, select
 
-from utils.companion_core import CompanionLimits, ContactProposal, normalize_limits
+from utils.companion_core import CompanionLimits, ContactProposal, ReflectionProposal, normalize_limits
 from utils.companion_core.policy import contact_block_reason
 
-from .types import ReviewClaim, ContactClaim, ModeSnapshot, CompanionConflict, CompanionCorruptState
-from .models import CompanionLife, CompanionMode, CompanionMember, CompanionReview, CompanionContact, CompanionAttention
+from .types import CommittedReview, ContactClaim, CompanionConflict, CompanionCorruptState
+from .models import ContactReview, CompanionMember, CompanionContact, CompanionAttention
+from ..scope_policy_models import ScopePolicy
 from ..models import AgentTurn, ContextSession
 from .persistence import (
     ACTIVE,
@@ -26,13 +27,11 @@ from .persistence import (
     naive,
     token,
     bounded,
-    session,
     positive,
     receipts,
     permitted,
-    life_state,
     transaction,
-    enabled_mode,
+    contact_policy,
     bound_contact,
     valid_contact,
     attention_state,
@@ -41,14 +40,16 @@ from .persistence import (
 )
 from .state_store import validate_evidence
 from .decision_audit import ContactDecision
+from .validity import action_block_reason, action_window_current, expire_action, proposal_sources, source_identity, source_items
 
 
 def _claim(row: CompanionContact) -> ContactClaim:
+    window = contact_proposal(row.proposal_json).action_window
     return ContactClaim(
         row.attempt_ref,
         row.scope_id,
         row.persona_key,
-        row.mode_revision,
+        row.policy_revision,
         row.context_revision,
         row.member_ref,
         row.member_version,
@@ -57,7 +58,9 @@ def _claim(row: CompanionContact) -> ContactClaim:
         row.display_name,
         row.lease_token,
         aware(row.lease_deadline),
-        "wait" if not row.origin_review_token else "opportunity",
+        origin_proposal_digest=row.origin_proposal_digest or "",
+        action_not_before=datetime.fromisoformat(window.not_before) if window and window.not_before else None,
+        action_not_after=datetime.fromisoformat(window.not_after) if window and window.not_after else None,
     )
 
 
@@ -75,7 +78,7 @@ async def _budget(db: Any, scope_id: int, user_id: str, day: str, *, excluding: 
         .where(
             CompanionContact.scope_id == scope_id,
             CompanionContact.budget_day == day,
-            (CompanionContact.status == ACTIVE)
+            CompanionContact.status.in_((ACTIVE, "unknown", "delivered"))
             | CompanionContact.transport_started_at.is_not(None)
             | (CompanionContact.origin_review_token == ""),
         )
@@ -139,18 +142,13 @@ def _block_reason(
     last_user: datetime | None,
     count: int,
     limits: CompanionLimits,
-    wait: bool = False,
 ) -> str | None:
     if last_user is None:
         return "no_actual_input"
     user_time = aware(last_user)
-    if wait:
-        # One explicit continuation is not a fresh contact cooldown, but still
-        # consumes the durable daily budget and obeys quiet/inactivity fences.
-        user_time = min(user_time, now - timedelta(minutes=5))
     return contact_block_reason(
         now,
-        last_contact=None if wait else aware(last_contact),
+        last_contact=aware(last_contact),
         last_user_at=user_time,
         contacts_today=count,
         limits=limits,
@@ -188,71 +186,47 @@ async def claim_contact(
     proposal: ContactProposal,
     *,
     now: datetime,
-    origin: ReviewClaim | None,
+    origin: CommittedReview,
     limits: CompanionLimits,
     lease_seconds: int = 300,
     decision: ContactDecision | None = None,
-    mode_snapshot: ModeSnapshot | None = None,
 ) -> ContactClaim | None:
     current_time = naive(now)
     if decision is not None:
         decision.set("failed", "contact_claim_failed", at=now)
-    positive(lease_seconds, "lease_seconds", maximum=3600)
+    if type(lease_seconds) is not int:
+        raise ValueError("Invalid lease_seconds")
     validated = ContactProposal.model_validate(proposal.model_dump(mode="json"))
     validated_limits = normalize_limits(asdict(limits))
     if validated.member_ref != member_ref:
         raise CompanionConflict("Contact proposal does not match its requested target")
     day = now.astimezone(SHANGHAI).date().isoformat()
     async with transaction() as db:
-        mode = await enabled_mode(db, scope_id, persona_key)
+        mode = await contact_policy(db, scope_id, persona_key)
         if mode is None:
             if decision is not None:
-                decision.set("blocked", "mode_changed")
+                decision.set("blocked", "policy_changed")
             return None
-        if origin is None:
-            if mode_snapshot is None or (
-                mode_snapshot.scope_id,
-                mode_snapshot.persona_key,
-                mode_snapshot.revision,
-                mode_snapshot.context_revision,
-            ) != (scope_id, persona_key, mode.revision, mode.context_revision):
-                return None
-        else:
-            if (origin.scope_id, origin.persona_key, origin.mode_revision, origin.context_revision) != (
-                scope_id,
-                persona_key,
-                mode.revision,
-                mode.context_revision,
-            ):
-                if decision is not None:
-                    decision.set("blocked", "mode_changed")
-                return None
-            review = await db.get(CompanionReview, origin.lease_token)
-            life = await db.get(CompanionLife, (scope_id, persona_key))
-            if (
-                review is None
-                or review.status != "completed"
-                or (
-                    review.scope_id,
-                    review.persona_key,
-                    review.mode_revision,
-                    review.context_revision,
-                    review.life_version,
-                )
-                != (
-                    origin.scope_id,
-                    origin.persona_key,
-                    origin.mode_revision,
-                    origin.context_revision,
-                    origin.life_version,
-                )
-                or review.committed_life_version != (life.version if life else 0)
-            ):
-                if decision is not None:
-                    decision.set("blocked", "review_changed")
-                return None
-            if review.contact_proposal_json is None or contact_proposal(review.contact_proposal_json) != validated:
-                raise CompanionConflict("Contact motive does not match its committed originating review")
+        if not isinstance(origin, CommittedReview) or (
+            origin.scope_id, origin.persona_key, origin.policy_revision, origin.context_revision
+        ) != (scope_id, persona_key, mode.revision, mode.context_revision):
+            if decision is not None:
+                decision.set("blocked", "policy_changed")
+            return None
+        review = await db.scalar(select(ContactReview).where(ContactReview.committed_ref == origin.review_ref))
+        if (
+            review is None or review.status != "completed" or review.proposal_json is None
+            or (review.scope_id, review.persona_key, review.policy_revision, review.context_revision)
+            != (origin.scope_id, origin.persona_key, origin.policy_revision, origin.context_revision)
+            or review.proposal_digest != origin.proposal_digest
+            or sha256(review.proposal_json.encode("utf-8")).hexdigest() != origin.proposal_digest
+        ):
+            if decision is not None:
+                decision.set("blocked", "review_changed")
+            return None
+        committed = ReflectionProposal.model_validate(json.loads(review.proposal_json))
+        if committed.contact != validated:
+            raise CompanionConflict("Contact motive does not match its committed originating review")
         await validate_contact_target(db, scope_id, validated)
         member = None
         if validated.target == "member":
@@ -266,24 +240,23 @@ async def claim_contact(
             )
             if not await permitted(db, scope_id, member.user_id):
                 return None
+        sources = await proposal_sources(db, scope_id, persona_key, validated)
+        if not await action_window_current(db, scope_id, persona_key, validated, sources):
+            if decision is not None:
+                decision.set("blocked", "action_window_changed")
+            return None
+        temporal_reason = action_block_reason(validated, now)
+        if temporal_reason is not None:
+            if decision is not None:
+                decision.set("blocked", temporal_reason)
+            return None
         registered_ref = member_ref or ""
         blocked = await db.scalar(
             select(CompanionContact.attempt_ref)
             .where(
                 CompanionContact.scope_id == scope_id,
-                CompanionContact.persona_key == persona_key,
-                (CompanionContact.member_ref == registered_ref) if member is not None else True,
-                (
-                    (CompanionContact.status == ACTIVE)
-                    | (
-                        (CompanionContact.status == "unknown")
-                        & (
-                            (CompanionContact.proposal_key == validated.key)
-                            if origin is not None and member is not None
-                            else True
-                        )
-                    )
-                ),
+                (CompanionContact.platform_user_id == member.platform_user_id) if member is not None else True,
+                CompanionContact.status.in_((ACTIVE, "unknown")),
             )
             .limit(1)
         )
@@ -304,7 +277,6 @@ async def claim_contact(
             last_user=last_user,
             count=count,
             limits=validated_limits,
-            wait=origin is None,
         )
         if reason is not None:
             if decision is not None:
@@ -320,22 +292,37 @@ async def claim_contact(
                     },
                 )
             return None
-        base = {"key": validated.key, "evidence": sorted(validated.evidence_turn_ids)}
-        if validated.purpose == "free_chat":
-            life = await db.get(CompanionLife, (scope_id, persona_key))
-            life_state(life)
-            base["life_version"] = life.version if life else 0
-            base["member_version"] = member.version if member is not None else 0
-        identity = sha256(dumps(base).encode("utf-8")).hexdigest()
-        prior = await db.scalar(
-            select(CompanionContact.attempt_ref).where(
+        if sources:
+            # Only newly cited source items may revive a grounded follow-up.
+            # Activity/version changes and rewritten keys/topics are not evidence.
+            previous = (await db.scalars(select(CompanionContact).where(
+                CompanionContact.scope_id == scope_id,
+                CompanionContact.persona_key == persona_key,
+                CompanionContact.member_ref == registered_ref,
+            ))).all()
+            consumed: set[str] = set()
+            for prior in previous:
+                prior_sources = source_items(prior.source_items_json)
+                if not prior_sources:
+                    prior_sources = await proposal_sources(db, scope_id, persona_key, contact_proposal(prior.proposal_json))
+                consumed.update(prior_sources)
+            duplicate = set(sources).issubset(consumed)
+            identity = source_identity(sources)
+        else:
+            base = {
+                "purpose": validated.purpose,
+                "topic": " ".join(validated.topic.casefold().split()),
+                "evidence": [],
+                "member_version": member.version if member is not None else mode.context_revision,
+            }
+            identity = sha256(dumps(base).encode("utf-8")).hexdigest()
+            duplicate = await db.scalar(select(CompanionContact.attempt_ref).where(
                 CompanionContact.scope_id == scope_id,
                 CompanionContact.persona_key == persona_key,
                 CompanionContact.member_ref == registered_ref,
                 CompanionContact.identity == identity,
-            )
-        )
-        if prior is not None:
+            )) is not None
+        if duplicate:
             if decision is not None:
                 decision.set("blocked", "duplicate_contact")
             return None
@@ -343,10 +330,12 @@ async def claim_contact(
             attempt_ref=token("contact"),
             scope_id=scope_id,
             persona_key=persona_key,
-            mode_revision=mode.revision,
+            policy_revision=mode.revision,
             context_revision=mode.context_revision,
             member_ref=registered_ref,
-            origin_review_token=origin.lease_token if origin is not None else "",
+            origin_review_token=origin.review_ref,
+            origin_proposal_digest=origin.proposal_digest,
+            source_items_json=dumps(list(sources)),
             member_version=member.version if member is not None else 0,
             user_id=user_id,
             platform_user_id=member.platform_user_id if member is not None else "",
@@ -372,58 +361,25 @@ async def claim_contact(
     return claim
 
 
-async def claim_wait_contact(
-    mode: ModeSnapshot, *, now: datetime, limits: CompanionLimits
-) -> tuple[ContactClaim, ContactProposal] | None:
-    """Reserve one explicit host continuation without inventing a review or human."""
-    from .scope_kinds import scope_is_private
-
-    async with session() as db:
-        private = await scope_is_private(db, mode.scope_id)
-        member = None
-        if private:
-            members = (
-                await db.scalars(
-                    select(CompanionMember).where(
-                        CompanionMember.scope_id == mode.scope_id, CompanionMember.persona_key == mode.persona_key
-                    )
-                )
-            ).all()
-            if len(members) != 1:
-                return None
-            member = members[0]
-    proposal = ContactProposal(
-        target="member" if member is not None else "channel",
-        member_ref=member.member_ref if member is not None else None,
-        key=token("wait"),
-        purpose="free_chat",
-        topic="Reconsider the explicitly scheduled companion continuation at the current host time.",
-        reason="The previous live dialogue selected one finite wait; no new human input is implied.",
-    )
-    claim = await claim_contact(
-        mode.scope_id,
-        mode.persona_key,
-        proposal.member_ref,
-        proposal,
-        now=now,
-        origin=None,
-        limits=limits,
-        mode_snapshot=mode,
-    )
-    return (claim, proposal) if claim is not None else None
 
 
 async def contact_valid(claim: ContactClaim, *, now: datetime) -> bool:
-    async with session() as db:
+    async with transaction() as db:
         row = await db.get(CompanionContact, claim.attempt_ref)
-        return await valid_contact(db, row, claim, naive(now))
+        current_time = naive(now)
+        if bound_contact(row, claim) and await expire_action(db, row, current_time):
+            return False
+        return await valid_contact(db, row, claim, current_time)
 
 
 async def renew_contact(claim: ContactClaim, *, now: datetime, lease_seconds: int = 300) -> bool:
     current_time = naive(now)
-    positive(lease_seconds, "lease_seconds", maximum=3600)
+    if type(lease_seconds) is not int:
+        raise ValueError("Invalid lease_seconds")
     async with transaction() as db:
         row = await db.get(CompanionContact, claim.attempt_ref)
+        if bound_contact(row, claim) and await expire_action(db, row, current_time):
+            return False
         if not await valid_contact(db, row, claim, current_time):
             return False
         row.lease_deadline = current_time + timedelta(seconds=lease_seconds)
@@ -462,11 +418,18 @@ async def bind_contact_turn(claim: ContactClaim, turn_id: int, *, now: datetime 
         return True
 
 
-async def record_transport_started(claim: ContactClaim, *, now: datetime) -> bool:
-    current_time = naive(now)
-    day = now.astimezone(SHANGHAI).date().isoformat()
+async def record_transport_started(
+    claim: ContactClaim, *, now: datetime, clock: Callable[[], datetime] | None = None
+) -> bool:
     async with transaction() as db:
+        # BEGIN IMMEDIATE may wait behind another writer. Never authorize a
+        # deadline with the timestamp sampled before that wait.
+        now = clock() if clock is not None else now
+        current_time = naive(now)
+        day = now.astimezone(SHANGHAI).date().isoformat()
         row = await db.get(CompanionContact, claim.attempt_ref)
+        if bound_contact(row, claim) and await expire_action(db, row, current_time):
+            return False
         if not await valid_contact(db, row, claim, current_time) or row.transport_inflight:
             return False
         if row.turn_id is None:
@@ -490,7 +453,6 @@ async def record_transport_started(claim: ContactClaim, *, now: datetime) -> boo
                 last_user=last_user,
                 count=used,
                 limits=limits,
-                wait=not row.origin_review_token,
             )
             is not None
         ):
@@ -503,6 +465,29 @@ async def record_transport_started(claim: ContactClaim, *, now: datetime) -> boo
         if member is not None:
             member.last_contact_at = max(member.last_contact_at or current_time, current_time)
         return True
+
+
+async def reject_unstarted_transport(claim: ContactClaim, *, now: datetime) -> None:
+    """Undo only our newly authorized boundary when no native send was called."""
+    current_time = naive(now)
+    async with transaction() as db:
+        row = await db.get(CompanionContact, claim.attempt_ref)
+        if not bound_contact(row, claim) or row.status != ACTIVE or not row.transport_inflight:
+            return
+        row.transport_inflight = False
+        confirmed = receipts(row)
+        if not confirmed:
+            started = row.transport_started_at
+            row.transport_started_at = None
+            member = await db.get(CompanionMember, (claim.scope_id, claim.persona_key, claim.member_ref))
+            if member is not None and member.last_contact_at == started:
+                member.last_contact_at = row.previous_contact_at
+        if await expire_action(db, row, current_time):
+            return
+        row.status = "delivered" if confirmed else "cancelled"
+        row.reason, row.finished_at, row.lease_deadline = "action_window_not_started", current_time, current_time
+        if confirmed:
+            await _waiting_reply(db, row, current_time)
 
 
 async def record_receipts(claim: ContactClaim, receipts: Sequence[str], *, now: datetime) -> None:
@@ -567,10 +552,10 @@ async def _waiting_reply(db: Any, row: CompanionContact, now: datetime) -> None:
             item.version += 1
             changed = True
     if changed:
-        mode = await db.get(CompanionMode, row.scope_id)
+        mode = await db.get(ScopePolicy, row.scope_id)
         if mode is not None and mode.persona_key == row.persona_key:
             if mode.review_token is not None:
-                review = await db.get(CompanionReview, mode.review_token)
+                review = await db.get(ContactReview, mode.review_token)
                 if review is not None and review.status == ACTIVE:
                     review.status, review.reason, review.finished_at = "cancelled", "confirmed_contact_feedback", now
                 mode.review_token = mode.review_deadline = None
@@ -587,6 +572,8 @@ async def finish_contact(claim: ContactClaim, *, status: str, now: datetime, rea
         row = await db.get(CompanionContact, claim.attempt_ref)
         if not bound_contact(row, claim):
             return False
+        if await expire_action(db, row, current_time):
+            return True
         confirmed = receipts(row)
         if status == "delivered" and not confirmed:
             raise CompanionConflict("Delivered contacts require actual confirmed message IDs")

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import json
+import sys
 from uuid import uuid4
 from types import SimpleNamespace
 import asyncio
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 import importlib
-from contextlib import asynccontextmanager
+from contextlib import contextmanager, asynccontextmanager
 from collections import deque
 
 import pytest
@@ -33,25 +34,31 @@ if not hasattr(EntariConfig, "instance"):
 
 from entari_plugin_database import Base
 from entari_plugin_llm.event import LLMToolEvent
-from entari_plugin_llm.tools import available_functions
+from entari_plugin_llm.config import ScopedModel
 
-from plugins.llm_chat import personality, agent_events, context_builder, session_manager
+from scripts.native_probe_transport import OpenAIWireTransport
+
+from plugins.llm_chat import personality, agent_events, context_builder, session_manager, participation_admission
 from plugins.llm_chat.config import LLMChatConfig, PersonaConfig
 from plugins.llm_chat.models import AgentTurn, ScopePersonaSelection
 from plugins.llm_chat.persona import store as persona_store, memory_context
-from plugins.llm_chat.companion import store, service, observations
-from plugins.llm_chat.relationships import state as relationship_state, evidence
+from plugins.llm_chat.companion import store, observations, dialogue_store
+from plugins.llm_chat.memory import evidence
+from plugins.llm_chat.scope_policy_models import ScopePolicy
 from plugins.llm_chat.delivery_audit import install_delivery_audit
 from plugins.llm_chat.group_delivery import install_group_delivery
 from plugins.llm_chat.session_manager import ScopeIdentity
+from plugins.llm_chat.product_migration import initialize_product_store
 
 UTC = UTC
 NOW = datetime(2026, 10, 10, 2, 0, tzinfo=UTC)
-MODEL = SimpleNamespace(
+MODEL = ScopedModel(
     name="test-model",
     alias="test-model",
+    provider="openai-compatible",
+    vision=True,
     prompt="",
-    extra={},
+    extra={"max_retries": 0},
     base_url="https://provider.invalid/v1",
     api_key="not-a-real-key",
 )
@@ -73,17 +80,21 @@ class Clock:
         await asyncio.sleep(0)
 
 
-def config(**overrides):
+def config(**sections):
+    """Construct native grouped settings; callers override groups, never retired keys."""
     values = {
-        "model": "test-model",
-        "memory_enabled": False,
-        "default_persona": "alpha",
-        "personas": {
-            "alpha": PersonaConfig(name="Alpha", prompt="Alpha is a quiet fictional painter."),
-            "beta": PersonaConfig(name="Beta", prompt="Beta is an independent fictional reader."),
+        "chat": {"model": "test-model"},
+        "memory": {"enabled": False},
+        "persona": {
+            "default_persona": "alpha",
+            "personas": {
+                "alpha": PersonaConfig(name="Alpha", prompt="Alpha is a quiet fictional painter."),
+                "beta": PersonaConfig(name="Beta", prompt="Beta is an independent fictional reader."),
+            },
         },
     }
-    values.update(overrides)
+    for group, value in sections.items():
+        values[group] = {**values.get(group, {}), **value} if isinstance(value, dict) else value
     return LLMChatConfig(**values)
 
 
@@ -97,7 +108,6 @@ async def companion_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         await connection.run_sync(Base.metadata.create_all)
     for module in (
         store,
-        service,
         observations,
         agent_events,
         context_builder,
@@ -105,11 +115,17 @@ async def companion_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         session_manager,
         persona_store,
         memory_context,
-        relationship_state,
         evidence,
+        participation_admission,
     ):
         monkeypatch.setattr(module, "get_session", factory)
+    for name in ("plugins.llm_chat.companion.service",):
+        module = sys.modules.get(name)
+        if module is not None:
+            monkeypatch.setattr(module, "get_session", factory)
+    await initialize_product_store("alpha", session_factory=factory, now=NOW)
     await store.initialize_store(now=NOW)
+    await dialogue_store.initialize_store(now=NOW, session_factory=factory)
     try:
         yield SimpleNamespace(engine=engine, factory=factory)
     finally:
@@ -201,12 +217,10 @@ async def native_transport(monkeypatch):
 
 
 def install_provider(monkeypatch: pytest.MonkeyPatch, responses):
-    """Replace only the external completion and model-configuration boundary."""
+    """Inject public SDK HTTP transport; retain real Agno and SDK serialization."""
     script = deque(responses)
-    payloads = []
 
     async def completion(**payload):
-        payloads.append(payload)
         if not script:
             raise AssertionError("Unexpected extra external completion request")
         result = script.popleft()
@@ -218,14 +232,16 @@ def install_provider(monkeypatch: pytest.MonkeyPatch, responses):
                 result = await result
         return result
 
-    monkeypatch.setattr(litellm, "acompletion", completion)
+    wire = OpenAIWireTransport(completion)
+    monkeypatch.setattr("agno.models.openai.chat.AsyncOpenAIClient", wire.client)
     for module_name in (
         "plugins.llm_chat.companion.provider",
         "plugins.llm_chat.companion.host_dialogue",
         "entari_plugin_llm.service",
+        "utils.llm_model_core.snapshot",
     ):
         monkeypatch.setattr(importlib.import_module(module_name), "get_model_config", lambda *_args, **_kwargs: MODEL)
-    return payloads
+    return wire.requests
 
 
 def response(content=None, *, calls=()):
@@ -246,27 +262,41 @@ def tool_call(name, arguments, call_id):
     return {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
+@contextmanager
+def product_tool_scope(recorder):
+    """Supply the explicit native run ownership required by policy unit tests."""
+    from plugins.llm_chat.core.tool_trace import llm_chat_tool_trace_scope
+    from plugins.llm_chat.product_runtime import product_generation_scope
+    from plugins.llm_chat.runtime_context import copy_llm_chat_context
+    from plugins.llm_chat.tool_policy import tool_call_limit_scope
+
+    context = copy_llm_chat_context()
+    with (
+        product_generation_scope(MODEL, ctx=context),
+        tool_call_limit_scope(64),
+        llm_chat_tool_trace_scope(recorder),
+    ):
+        yield
+
+
 @asynccontextmanager
 async def native_tools():
     """Use Entari's native niche lifecycle, with no import/package aliases."""
     owner = niche(f"companion-native-tests-{uuid4().hex}", config={})(lambda _plugin: None)
     owner.exec_apply()
     token = current_plugin.set(owner)
-    before = dict(available_functions)
     try:
-        from plugins.llm_chat.agno_compat import register_llm_chat_tool, install_agno_tool_bridge
+        from plugins.llm_chat.tool_authorization import register_product_tool
 
-        install_agno_tool_bridge()
         dispatcher = PluginDispatcher(owner, LLMToolEvent)
-        dispatcher.register_hooks.append(register_llm_chat_tool)
+        dispatcher.register_hooks.append(register_product_tool)
         yield dispatcher
     finally:
         current_plugin.reset(token)
         pending = owner.dispose()
         if pending:
-            assert all(task.get_loop() is asyncio.get_running_loop() for task in pending)
+            # Disposal must settle native subscribers before the next test.
             await asyncio.gather(*pending)
-        assert dict(available_functions) == before
 
 
 async def scope(database, *, channel="companion-group", persona="alpha"):
@@ -285,15 +315,16 @@ async def scope(database, *, channel="companion-group", persona="alpha"):
 async def completed_turn(
     database, native_scope, *, user="alice-unified", text="I am waiting for my exam result", at=NOW
 ):
-    from plugins.llm_chat.companion.context import mode_baseline
+    from plugins.llm_chat.companion.context import policy_baseline
 
     persona = await personality.resolve_scope_persona(config(), native_scope.id)
-    mode = await store.get_mode(native_scope.id)
-    baseline = mode_baseline(
+    policy = await store.get_scope_policy(native_scope.id)
+    baseline = policy_baseline(
         context_builder.build_baseline_fingerprint(
             model_name=MODEL.name, persona=persona.baseline_text, tool_schemas=()
         ),
-        mode.mode,
+        policy.participation,
+        proactive_contact=policy.proactive_contact,
     )
     active = await session_manager.get_active_session(native_scope.id)
     if active is None:
@@ -320,10 +351,43 @@ async def completed_turn(
     return turn
 
 
+async def set_policy(
+    scope_id, participation="ambient", *, proactive_contact=True, persona_key="alpha", now=NOW,
+    expected_revision=None,
+):
+    """Explicit test setup through the same revision/claim fences, never legacy mode aliases."""
+    from plugins.llm_chat.companion.persistence import transaction, invalidate, naive, policy_snapshot
+    from plugins.llm_chat.companion.types import CompanionConflict
+
+    async with transaction() as db:
+        row = await db.get(ScopePolicy, scope_id)
+        revision = row.revision if row is not None else 0
+        if expected_revision is not None and expected_revision != revision:
+            raise CompanionConflict("Scope policy revision changed")
+        if row is None:
+            row = ScopePolicy(
+                scope_id=scope_id, participation=participation, proactive_contact=proactive_contact,
+                revision=1, persona_key=persona_key, context_revision=0,
+                next_review_at=naive(now) if proactive_contact else None, updated_at=naive(now),
+            )
+            db.add(row)
+        elif (row.participation, row.proactive_contact, row.persona_key) != (
+            participation, proactive_contact, persona_key
+        ):
+            await invalidate(db, row, naive(now), "policy_changed")
+            row.participation, row.proactive_contact, row.persona_key = participation, proactive_contact, persona_key
+            row.revision += 1
+            row.context_revision += 1
+            if proactive_contact and row.next_review_at is None:
+                row.next_review_at = naive(now)
+            row.updated_at = naive(now)
+        return policy_snapshot(row, scope_id)
+
+
 async def enable_member(
     database, native_scope, *, user="alice-unified", platform_user="platform-alice", at=NOW - timedelta(minutes=10)
 ):
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=at)
+    await set_policy(native_scope.id, persona_key="alpha", now=at)
     turn = await completed_turn(database, native_scope, user=user, at=at)
     member = await store.record_chat(
         native_scope.id,

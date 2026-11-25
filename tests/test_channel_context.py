@@ -2,7 +2,7 @@
 
 import json
 
-from plugins.llm_chat.core.channel_context import MAX_CHANNEL_CONTEXT_CHARS, build_channel_context
+from plugins.llm_chat.core.channel_context import build_channel_context
 
 
 def _message(cursor: str, text: str, *, reply: str = "", is_bot: bool = False) -> dict[str, object]:
@@ -40,18 +40,30 @@ def test_channel_context_preserves_speakers_unknown_mentions_and_relative_replie
         assert private not in encoded
 
 
-def test_channel_context_keeps_newest_contiguous_records_and_marks_a_reply_to_dropped_content() -> None:
+def test_channel_context_honors_the_requested_window_and_marks_a_reply_to_dropped_content() -> None:
     messages = [
         _message("1", "Old dropped words " + "a" * 4400),
         _message("2", "Recent words " + "b" * 4400),
         _message("3", "Newest words " + "c" * 4400, reply="1"),
     ]
-    snapshot = build_channel_context(messages, requested_messages=3)
+    snapshot = build_channel_context(messages, requested_messages=2)
     selected = snapshot.model_payload["messages"]
     assert [message["content"].split(" ")[0] for message in selected] == ["Recent", "Newest"]
     assert selected[-1]["reply_to_status"] == "outside_context"
     assert "reply_to_index" not in selected[-1]
     assert snapshot.model_payload["truncated"] is True
-    assert (
-        len(json.dumps(snapshot.model_payload, ensure_ascii=False, separators=(",", ":"))) <= MAX_CHANNEL_CONTEXT_CHARS
-    )
+
+
+def test_channel_context_keeps_configured_messages_beyond_the_previous_character_ceiling() -> None:
+    messages = [_message(str(index), f"message-{index} " + "a" * 4400) for index in range(4)]
+    for requested_messages in (4, 10):
+        snapshot = build_channel_context(messages, requested_messages=requested_messages)
+        assert [message["content"] for message in snapshot.model_payload["messages"]] == [
+            message["content"] for message in messages
+        ]
+        assert snapshot.model_payload["truncated"] is False
+
+
+def test_zero_requested_channel_messages_does_not_preload_history() -> None:
+    snapshot = build_channel_context([_message("1", "Past message")], requested_messages=0)
+    assert snapshot.model_payload["messages"] == []

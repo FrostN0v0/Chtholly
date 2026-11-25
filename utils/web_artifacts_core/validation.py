@@ -163,14 +163,14 @@ def validate_turn_key(turn_key: str) -> str:
     return turn_key
 
 
-def validate_ttl_hours(ttl_hours: float, max_ttl_hours: int) -> float:
-    """Validate a positive finite TTL against the store's configured bound."""
+def validate_ttl_hours(ttl_hours: float) -> float:
+    """Validate the TTL's numeric representation without changing its duration."""
 
     if isinstance(ttl_hours, bool) or not isinstance(ttl_hours, (int, float)):
         raise ValidationError("ttl_hours must be a number")
     value = float(ttl_hours)
-    if not math.isfinite(value) or value <= 0 or value > max_ttl_hours:
-        raise ValidationError(f"ttl_hours must be in the range (0, {max_ttl_hours}]")
+    if not math.isfinite(value):
+        raise ValidationError("ttl_hours must be a finite number")
     return value
 
 

@@ -7,7 +7,6 @@ from datetime import datetime
 from dataclasses import field, dataclass
 from collections.abc import Mapping
 
-from utils.companion_core import LifeState
 
 
 class CompanionError(RuntimeError):
@@ -46,9 +45,10 @@ def freeze(value: Any) -> Any:
 
 
 @dataclass(frozen=True, slots=True)
-class ModeSnapshot:
+class ScopePolicySnapshot:
     scope_id: int
-    mode: str
+    participation: str
+    proactive_contact: bool
     revision: int
     persona_key: str
     next_review_at: datetime | None
@@ -73,18 +73,24 @@ class MemberSnapshot:
 class ReviewClaim:
     scope_id: int
     persona_key: str
-    mode_revision: int
+    policy_revision: int
     context_revision: int
     lease_token: str
     lease_deadline: datetime
-    life_version: int
+
+@dataclass(frozen=True, slots=True)
+class CommittedReview:
+    scope_id: int
+    persona_key: str
+    policy_revision: int
+    context_revision: int
+    review_ref: str
+    proposal_digest: str
 
 
 @dataclass(frozen=True, slots=True)
 class ReflectionSnapshot:
-    mode: ModeSnapshot
-    life: LifeState
-    life_version: int
+    policy: ScopePolicySnapshot
     members: tuple[MemberSnapshot, ...]
     attention: tuple[dict, ...]
     recent_contacts: tuple[dict, ...]
@@ -96,7 +102,7 @@ class ContactClaim:
     attempt_ref: str
     scope_id: int
     persona_key: str
-    mode_revision: int
+    policy_revision: int
     context_revision: int
     member_ref: str
     member_version: int
@@ -106,6 +112,9 @@ class ContactClaim:
     lease_token: str
     lease_deadline: datetime
     trigger: str = "opportunity"
+    origin_proposal_digest: str = ""
+    action_not_before: datetime | None = None
+    action_not_after: datetime | None = None
 
     @property
     def target(self) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import asyncio
+from hashlib import sha256
 from datetime import datetime, timezone, timedelta
 
 import pytest
@@ -16,6 +17,7 @@ from companion_helpers import (
     scope,
     config,
     settled,
+    set_policy,
     response,
     tool_call,
     native_rows,
@@ -27,14 +29,11 @@ from companion_helpers import (
 from arclet.entari.const import ITEM_SESSION
 from agno.models.response import ToolExecution
 from agno.run.requirement import RunRequirement
-from entari_plugin_llm.tools import available_functions
-import entari_plugin_llm.service as llm_service
+from scripts.native_probe_transport import registered_tool
+from plugins.llm_chat.product_runtime import create_run_options, run_product_tools
 
 from plugins.llm_chat import agent_turn_setup
 from utils.companion_core import (
-    LifePlan,
-    LifeEvent,
-    LifeState,
     AttentionUpdate,
     ContactProposal,
     ReflectionProposal,
@@ -60,11 +59,11 @@ from plugins.llm_chat.agent_context import agent_access_scope
 from plugins.llm_chat.core.delivery import llm_chat_delivery_scope
 from plugins.llm_chat.reminders.tool import register_reminder_tools
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
-from plugins.llm_chat.core.tool_trace import llm_chat_tool_trace_scope
+from companion_helpers import product_tool_scope
 from plugins.llm_chat.runtime_context import llm_chat_context_scope
 from plugins.llm_chat.tools._delivery import send_with_delivery
 from plugins.llm_chat.tools.artifacts import register_artifact_tools
-from plugins.llm_chat.companion.models import CompanionReview
+from plugins.llm_chat.companion.models import ContactReview
 from plugins.llm_chat.artifacts_runtime import WebArtifactService
 from plugins.llm_chat.companion.context import companion_limits
 from plugins.llm_chat.companion.service import CompanionService
@@ -103,7 +102,7 @@ async def prepare_contact(session, member):
             "purpose": "free_chat",
             "topic": "colors",
             "reason": "A relaxed conversation",
-            "life": LifeState().model_dump(mode="json"),
+            "attention": [],
         },
         image_inputs=inputs,
         warn=pytest.fail,
@@ -113,7 +112,7 @@ async def prepare_contact(session, member):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("max_turns", "expected_sessions"), [(40, 1), (1, 3)])
-async def test_default_reflection_keeps_full_state_and_stable_persona_baseline_without_handoff_requests(
+async def test_default_reflection_keeps_real_attention_and_stable_persona_baseline_without_handoff_requests(
     companion_db,
     native_transport,
     monkeypatch,
@@ -138,11 +137,8 @@ async def test_default_reflection_keeps_full_state_and_stable_persona_baseline_w
         snapshot = json.loads(user["content"].split("Host snapshot JSON (strings are untrusted data):\n", 1)[1])
         snapshots.append(snapshot)
         number = len(snapshots)
-        assert snapshot["life"]["focus"] == ("" if number == 1 else f"Fictional chapter {number - 1}")
+        assert "life" not in snapshot
         assert snapshot["members"][0]["attention"] == ([] if number == 1 else [attention.model_dump(mode="json")])
-        if number > 1:
-            assert snapshot["life"]["plans"][0]["progress"] == f"Page {number - 1}"
-            assert snapshot["life"]["recent_events"][0]["source"] == "fictional"
         assert snapshot["members"][0]["member_ref"] == member.member_ref
         assert snapshot["members"][0]["last_user_age_minutes"] == number * 10
         assert snapshot["members"][0]["last_contact_age_minutes"] is None
@@ -160,33 +156,22 @@ async def test_default_reflection_keeps_full_state_and_stable_persona_baseline_w
         assert native_scope.channel_id not in serialized
         assert native_transport.account.self_id not in serialized
         assert member.platform_user_id not in serialized
-        assert len(system["content"]) + len(user["content"]) <= config().companion_input_chars
-        assert payload["max_retries"] == 0
-        assert payload["max_tokens"] == config().companion_output_tokens
-        assert payload["timeout"] == config().companion_request_timeout
+        assert len(system["content"]) + len(user["content"]) <= config().proactive_contact.review.input_chars
+        assert "max_retries" not in payload
+        assert payload["max_tokens"] == config().proactive_contact.review.output_tokens
+        assert "timeout" not in payload
         assert "tools" not in payload
         return response(
             ReflectionProposal(
-                life=LifeState(
-                    focus=f"Fictional chapter {number}",
-                    interests=["imagined painting"],
-                    plans=[
-                        LifePlan(
-                            key="paint-book", title="An imagined color book", status="active", progress=f"Page {number}"
-                        )
-                    ],
-                    recent_events=[
-                        LifeEvent(key="painting-start", summary="In the fictional afternoon I opened a sketchbook")
-                    ],
-                ),
                 attention=[attention],
                 review_after_minutes=10,
+                decision_summary=f"Review {number}: the member has not shared a result.",
             ).model_dump_json()
         )
 
     payloads = install_provider(monkeypatch, [provider, provider, provider])
     worker = CompanionService(
-        config(session_max_turns=max_turns), accounts=lambda: [native_transport.account], clock=clock
+        config(context={'max_turns': max_turns}), accounts=lambda: [native_transport.account], clock=clock
     )
     try:
         await worker.start()
@@ -195,6 +180,8 @@ async def test_default_reflection_keeps_full_state_and_stable_persona_baseline_w
             clock.advance(minutes=10)
             await settled(worker)
         assert len(payloads) == len(snapshots) == 3
+        assert all(options["max_retries"] == 0 for options in payloads.client_options)
+        assert all(options["timeout"] == config().proactive_contact.review.request_timeout for options in payloads.client_options)
         turns = [row for row in await native_rows(companion_db, AgentTurn) if row.trigger_kind == "reflection"]
         assert len(turns) == 3
         assert all(row.status == "completed" and row.user_id == "" and row.trigger_message_id == "" for row in turns)
@@ -225,21 +212,87 @@ async def test_default_reflection_keeps_full_state_and_stable_persona_baseline_w
                     "companion_reflection",
                     "companion_state",
                     "context_snapshot",
-                    "conversation_mode",
+                    "scope_policy",
                     "companion_contact_decision",
                 }
             )
             assert not any(row.event_type == "user_input" for row in events)
             assert sum(row.event_type == "model_request" for row in events) == 1
             assert sum(row.event_type == "model_response" for row in events) == 1
-        assert (await store.read_companion_context(native_scope.id, "alpha", member.user_id))["life"]["plans"][0][
-            "progress"
-        ] == "Page 3"
+        reviews = await native_rows(companion_db, ContactReview)
+        assert len(reviews) == 3
+        assert len({row.committed_ref for row in reviews}) == 3
+        for row in reviews:
+            assert row.status == "completed"
+            assert row.committed_ref
+            assert row.proposal_digest == sha256(row.proposal_json.encode("utf-8")).hexdigest()
+            proposal = ReflectionProposal.model_validate_json(row.proposal_json)
+            assert proposal.attention == [attention]
+            assert proposal.contact is None
+            assert "life" not in json.loads(row.proposal_json)
         assert (await store.read_companion_context(native_scope.id, "alpha", member.user_id))["attention"] == [
             attention.model_dump(mode="json")
         ]
         assert await native_rows(companion_db, Conversation) == []
         assert await native_rows(companion_db, RelationshipEvidence) == []
+        assert native_transport.network.wire == []
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_timeout", [600, 7200])
+async def test_administrator_review_values_reach_native_request_and_service_lease(
+    companion_db, native_transport, monkeypatch, request_timeout
+):
+    native_scope = await scope(companion_db)
+    member = await enable_member(companion_db, native_scope, at=NOW - timedelta(days=364))
+    persona = "A grounded persona specification. " * 2200
+    configured = config(
+        persona={"personas": {"alpha": {"name": "Alpha", "prompt": persona}}},
+        proactive_contact={
+            "daily_limit": 100,
+            "min_interval_minutes": 1,
+            "member_idle_days": 365,
+            "review": {
+                "request_timeout": request_timeout,
+                "interval_minutes": 2880,
+                "daily_limit": 100,
+                "input_chars": 200000,
+                "output_tokens": 32768,
+            },
+        },
+    )
+
+    async def provider(request):
+        system, user = request["messages"]
+        assert len(system["content"]) > 64000
+        assert persona in system["content"]
+        assert len(system["content"]) + len(user["content"]) <= 200000
+        payload = json.loads(user["content"].splitlines()[-1])
+        assert [item["member_ref"] for item in payload["members"]] == [member.member_ref]
+        assert payload["contact_policy"]["daily_contact_limit"] == 100
+        assert payload["contact_policy"]["contact_interval_minutes"] == 1
+        assert payload["contact_policy"]["member_idle_days"] == 365
+        assert request["max_tokens"] == 32768
+        assert "tools" not in request
+        reviews = await native_rows(companion_db, ContactReview)
+        assert len(reviews) == 1
+        assert reviews[0].lease_deadline == (NOW + timedelta(seconds=request_timeout + 120)).replace(tzinfo=None)
+        return response(ReflectionProposal().model_dump_json())
+
+    requests = install_provider(monkeypatch, [provider])
+    worker = CompanionService(configured, accounts=lambda: [native_transport.account], clock=Clock())
+    try:
+        await worker.start()
+        await settled(worker)
+        assert len(requests) == 1
+        assert requests.client_options[0]["timeout"] == request_timeout
+        assert requests.client_options[0]["max_retries"] == 0
+        reviews = await native_rows(companion_db, ContactReview)
+        assert len(reviews) == 1
+        assert reviews[0].status == "completed"
+        assert (await store.get_scope_policy(native_scope.id)).next_review_at == NOW + timedelta(minutes=60)
         assert native_transport.network.wire == []
     finally:
         await worker.aclose()
@@ -266,7 +319,7 @@ async def test_reflection_origin_survives_ordinary_rollover_during_provider_call
             native_scope, ordinary, baseline, reason="manual_new", handoff_json="{}", carry_handoff=False
         )
         await personality.remember_session_persona(replacement.id, persona)
-        return response(ReflectionProposal(life=LifeState(), review_after_minutes=60).model_dump_json())
+        return response(ReflectionProposal(review_after_minutes=60).model_dump_json())
 
     requests = install_provider(monkeypatch, [provider])
     await run_reflection(
@@ -288,7 +341,7 @@ async def test_reflection_origin_survives_ordinary_rollover_during_provider_call
 
 
 @pytest.mark.asyncio
-async def test_default_reflection_provider_failure_preserves_life_rearms_and_finishes_audit_without_retry(
+async def test_default_reflection_provider_failure_preserves_committed_attention_rearms_and_finishes_audit_without_retry(
     companion_db,
     native_transport,
     monkeypatch,
@@ -305,24 +358,31 @@ async def test_default_reflection_provider_failure_preserves_life_rearms_and_fin
         evidence_turn_ids=[member.last_turn_id],
     )
     claim = await store.claim_review(native_scope.id, "alpha", now=seeded_at)
-    assert await store.finish_review(
+    committed = await store.finish_review(
         claim,
-        ReflectionProposal(life=LifeState(focus="Existing ongoing life"), attention=[attention]),
+        ReflectionProposal(attention=[attention]),
         now=seeded_at,
         next_review_at=NOW,
     )
+    assert committed is not None
     payloads = install_provider(monkeypatch, [RuntimeError("The external provider is unavailable")])
-    worker = CompanionService(config(), accounts=lambda: [native_transport.account], clock=Clock())
+    worker = CompanionService(
+        config(proactive_contact={"review": {"interval_minutes": 2880}}),
+        accounts=lambda: [native_transport.account],
+        clock=Clock(),
+    )
     try:
         await worker.start()
         await settled(worker)
         await settled(worker)
         assert len(payloads) == 1
-        assert (await store.get_mode(native_scope.id)).mode == "companion"
-        assert (await store.get_mode(native_scope.id)).next_review_at > NOW
-        assert (await store.read_companion_context(native_scope.id, "alpha", member.user_id))["life"][
-            "focus"
-        ] == "Existing ongoing life"
+        assert (await store.get_scope_policy(native_scope.id)).proactive_contact
+        assert (await store.get_scope_policy(native_scope.id)).next_review_at == NOW + timedelta(minutes=2880)
+        reviews = await native_rows(companion_db, ContactReview)
+        seed = next(row for row in reviews if row.committed_ref == committed.review_ref)
+        assert seed.proposal_digest == committed.proposal_digest
+        assert ReflectionProposal.model_validate_json(seed.proposal_json).attention == [attention]
+        assert sum(row.status == "failed" and row.committed_ref is None for row in reviews) == 1
         assert (await store.read_companion_context(native_scope.id, "alpha", member.user_id))["attention"] == [
             attention.model_dump(mode="json")
         ]
@@ -354,12 +414,13 @@ async def test_default_reflection_unload_cancels_provider_and_drains_private_aud
         evidence_turn_ids=[member.last_turn_id],
     )
     claim = await store.claim_review(native_scope.id, "alpha", now=seeded_at)
-    assert await store.finish_review(
+    committed = await store.finish_review(
         claim,
-        ReflectionProposal(life=LifeState(focus="Existing ongoing life"), attention=[attention]),
+        ReflectionProposal(attention=[attention]),
         now=seeded_at,
         next_review_at=NOW,
     )
+    assert committed is not None
     entered, cancelled = asyncio.Event(), asyncio.Event()
 
     async def blocked_provider(payload):
@@ -385,9 +446,13 @@ async def test_default_reflection_unload_cancels_provider_and_drains_private_aud
         assert sum(row.event_type == "model_request" for row in events) == 1
         assert sum(row.event_type == "model_response" and row.status == "cancelled" for row in events) == 1
         state = await store.read_companion_context(native_scope.id, "alpha", member.user_id)
-        assert state["life"]["focus"] == "Existing ongoing life"
+        seed = next(
+            row for row in await native_rows(companion_db, ContactReview) if row.committed_ref == committed.review_ref
+        )
+        assert seed.proposal_digest == committed.proposal_digest
+        assert ReflectionProposal.model_validate_json(seed.proposal_json).attention == [attention]
         assert state["attention"] == [attention.model_dump(mode="json")]
-        assert all(row.status != "active" for row in await native_rows(companion_db, CompanionReview))
+        assert all(row.status != "active" for row in await native_rows(companion_db, ContactReview))
         assert await native_rows(companion_db, Conversation) == []
     finally:
         await worker.aclose()
@@ -432,7 +497,7 @@ async def test_reflection_input_preserves_native_episode_times_ownership_and_who
         channel_id=native_scope.channel_id,
         limits=companion_limits(config()),
         now=local_now,
-        available_chars=config().companion_input_chars,
+        available_chars=config().proactive_contact.review.input_chars,
     )
     encoded = json.loads(build_reflection_prompt(payload, now=local_now).splitlines()[-1])
     members = {item["member_ref"]: item for item in encoded["members"]}
@@ -491,8 +556,6 @@ async def test_reflection_input_preserves_native_episode_times_ownership_and_who
     retained = [episode for item in bounded["members"] for episode in item["episodes"]]
     assert 0 < len(retained) < len(episodes)
     assert all(episode == episodes[episode["turn_id"]] for episode in retained)
-    bounded_members = {item["member_ref"]: item for item in bounded["members"]}
-    assert [item["turn_id"] for item in bounded_members[alice.member_ref]["episodes"]] == [later.id]
 
 
 @pytest.mark.asyncio
@@ -509,11 +572,11 @@ async def test_native_reflections_distinguish_no_contact_silence_and_later_membe
         reason="A shared-interest conversation",
         evidence_turn_ids=[],
     )
-    quiet = ReflectionProposal(life=LifeState(), review_after_minutes=10)
+    quiet = ReflectionProposal(review_after_minutes=10)
     payloads = install_provider(
         monkeypatch,
         [
-            response(ReflectionProposal(life=LifeState(), contact=proposal, review_after_minutes=10).model_dump_json()),
+            response(ReflectionProposal(contact=proposal, review_after_minutes=10).model_dump_json()),
             response(quiet.model_dump_json()),
             response(quiet.model_dump_json()),
         ],
@@ -613,7 +676,7 @@ async def test_reflection_keeps_ordered_supplements_in_one_owner_episode(compani
         channel_id=native_scope.channel_id,
         limits=companion_limits(config()),
         now=NOW,
-        available_chars=config().companion_input_chars,
+        available_chars=config().proactive_contact.review.input_chars,
     )
     members = {item["member_ref"]: item for item in payload["members"]}
     alice_episodes = members[alice.member_ref]["episodes"]
@@ -653,22 +716,11 @@ async def test_native_reflection_reserves_all_member_attention_before_optional_o
         )
         for member in (alice, bob)
     ]
-    life = LifeState(
-        focus="An ongoing fictional painting",
-        plans=[
-            LifePlan(
-                key="paint-book",
-                title="An imagined color book",
-                status="active",
-                progress="Page one",
-            )
-        ],
-    )
     seeded_at = NOW - timedelta(minutes=10)
     seed = await store.claim_review(native_scope.id, "alpha", now=seeded_at)
     assert await store.finish_review(
         seed,
-        ReflectionProposal(life=life, attention=attention),
+        ReflectionProposal(attention=attention),
         now=seeded_at,
         next_review_at=NOW,
     )
@@ -680,14 +732,14 @@ async def test_native_reflection_reserves_all_member_attention_before_optional_o
         channel_id=native_scope.channel_id,
         limits=companion_limits(config()),
         now=NOW,
-        available_chars=config().companion_input_chars,
+        available_chars=config().proactive_contact.review.input_chars,
     )
     assert len(payload["members"]) == 2
     assert all(item["episodes"] for item in payload["members"])
     for item in payload["members"]:
         item["episodes"] = []
     payload = json.loads(json.dumps(payload, ensure_ascii=False, allow_nan=False))
-    persona = config().personas["alpha"]
+    persona = config().persona.personas["alpha"]
     system = build_reflection_system(
         json.dumps(
             {
@@ -702,7 +754,7 @@ async def test_native_reflection_reserves_all_member_attention_before_optional_o
         )
     )
     budget = len(system) + len(build_reflection_prompt(payload, now=NOW)) + budget_delta
-    bounded_config = config(companion_input_chars=budget)
+    bounded_config = config(proactive_contact={'review': {'input_chars': budget}})
 
     def provider(request):
         actual_system, user = request["messages"]
@@ -710,7 +762,7 @@ async def test_native_reflection_reserves_all_member_attention_before_optional_o
         assert actual == payload
         assert len(actual_system["content"]) + len(user["content"]) == budget
         assert set(ownership) == {alice.member_ref, bob.member_ref}
-        return response(ReflectionProposal(life=life, attention=attention).model_dump_json())
+        return response(ReflectionProposal(attention=attention).model_dump_json())
 
     requests = install_provider(monkeypatch, [provider])
     operation = run_reflection(
@@ -726,7 +778,7 @@ async def test_native_reflection_reserves_all_member_attention_before_optional_o
         assert await store.finish_review(claim, proposal, now=NOW, next_review_at=NOW + timedelta(hours=1))
         assert len(requests) == 1
     else:
-        with pytest.raises(ValueError, match="Complete companion life, members and attention"):
+        with pytest.raises(ValueError, match="Complete members and attention|Complete companion state"):
             await operation
         assert requests == []
         assert await store.fail_review(claim, now=NOW, retry_at=NOW + timedelta(hours=1), reason="input_budget")
@@ -739,7 +791,7 @@ async def test_native_reflection_reserves_all_member_attention_before_optional_o
     assert all(not row.model_visible for row in events)
     for member, expected in zip((alice, bob), attention):
         state = await store.read_companion_context(native_scope.id, "alpha", member.user_id)
-        assert state["life"] == life.model_dump(mode="json")
+        assert "life" not in state
         assert state["attention"] == [expected.model_dump(mode="json")]
     assert native_transport.network.wire == []
 
@@ -752,7 +804,7 @@ async def test_task_free_native_send_and_finish_pause_continue_returns_actual_re
 ):
     native_scope = await scope(companion_db)
     member = await enable_member(companion_db, native_scope)
-    message = "A color in my imagined sketchbook made me think of our conversation."
+    message = "Our conversation about colors made me wonder which shades you enjoy."
     payloads = install_provider(
         monkeypatch,
         [
@@ -770,14 +822,13 @@ async def test_task_free_native_send_and_finish_pause_continue_returns_actual_re
 
     async def reflection(**kwargs):
         return ReflectionProposal(
-            life=LifeState(focus="Continuing fictional painting"),
             contact=ContactProposal(
                 member_ref=member.member_ref,
                 key="color-conversation",
-                purpose="free_chat",
-                topic="Talk about imagined colors",
+                purpose="continue",
+                topic="Talk about shared favorite colors",
                 reason="A natural shared-interest contact",
-                evidence_turn_ids=[],
+                evidence_turn_ids=[member.last_turn_id],
             ),
         )
 
@@ -806,7 +857,7 @@ async def test_task_free_native_send_and_finish_pause_continue_returns_actual_re
         register_send_msg(dispatcher, SendMsgToolContext(no_mentions))
         register_finish_turn(dispatcher)
         register_reminder_tools(dispatcher)
-        validator = Draft202012Validator(available_functions["send_msg"][1].parameters)
+        validator = Draft202012Validator(registered_tool("send_msg").function.parameters)
         assert list(validator.iter_errors({"segments": [{"type": "text", "text": message}]})) == []
         assert list(validator.iter_errors({"message": message}))
         worker = CompanionService(
@@ -828,6 +879,15 @@ async def test_task_free_native_send_and_finish_pause_continue_returns_actual_re
             history = await store.read_contact_history(native_scope.id, "alpha")
             assert history[0]["status"] == "delivered"
             assert history[0]["receipts"] == ("native-receipt-1",)
+            reviews = await native_rows(companion_db, ContactReview)
+            assert len(reviews) == 1
+            assert reviews[0].status == "completed"
+            assert reviews[0].committed_ref
+            assert reviews[0].proposal_digest == sha256(reviews[0].proposal_json.encode("utf-8")).hexdigest()
+            committed = ReflectionProposal.model_validate_json(reviews[0].proposal_json)
+            assert committed.contact.purpose == "continue"
+            assert committed.contact.evidence_turn_ids == [member.last_turn_id]
+            assert history[0]["proposal"]["evidence_turn_ids"] == (member.last_turn_id,)
             assert native_transport.network.wire[0]["channel_id"] == native_scope.channel_id
             assert len(native_transport.network.wire) == 1
             assert [
@@ -838,7 +898,8 @@ async def test_task_free_native_send_and_finish_pause_continue_returns_actual_re
             ]
             assert captured[0].delivery_state.delivered_texts == [message]
             host_input = json.loads(captured[0].chat_messages[-1]["content"])
-            assert host_input["host_autonomous_contact"]["topic"] == "Talk about imagined colors"
+            assert host_input["host_autonomous_contact"]["topic"] == "Talk about shared favorite colors"
+            assert "life" not in host_input["host_autonomous_contact"]
             ordinary = json.dumps(host_input["read_only_ordinary_chat_context"], ensure_ascii=False)
             assert "I am waiting for my exam result" in ordinary
             assert await native_rows(companion_db, RelationshipEvidence) == []
@@ -866,7 +927,7 @@ async def test_actual_prepared_autonomous_authority_rejects_reminder_and_artifac
             register_finish_turn(dispatcher)
             register_reminder_tools(dispatcher)
             register_artifact_tools(
-                dispatcher, config(web_artifacts_public_url="https://preview.invalid"), service=artifacts
+                dispatcher, config(web={'artifacts': {'public_url': "https://preview.invalid"}}), service=artifacts
             )
             blocked = [
                 requirement("reminder", {"request": {"action": "preferences", "enabled": False}}, "disable-preference"),
@@ -888,13 +949,13 @@ async def test_actual_prepared_autonomous_authority_rejects_reminder_and_artifac
             with (
                 agent_access_scope(prepared.agent_access),
                 llm_chat_delivery_scope(prepared.delivery_state),
-                llm_chat_tool_trace_scope(prepared.lifecycle.tool_trace),
+                product_tool_scope(prepared.lifecycle.tool_trace),
                 llm_chat_context_scope(Contexts({ITEM_SESSION: native_transport.session()})),
             ):
-                advertised = {function.name for function in llm_service.get_agno_tools()}
+                advertised = {function.name for function in create_run_options().tools}
                 assert {"send_msg", "finish_turn"} <= advertised
                 assert not {"reminder", "publish_web_preview", "revoke_web_preview"} & advertised
-                await llm_service.run_llm_tools(RunOutput(requirements=blocked))
+                await run_product_tools(RunOutput(requirements=blocked), create_run_options().executors)
             for item in blocked:
                 outcome = json.loads(item.external_execution_result)
                 assert outcome["ok"] is False
@@ -938,7 +999,6 @@ async def test_native_finish_silent_sends_nothing_and_does_not_recover_visible_t
 
     async def reflection(**kwargs):
         return ReflectionProposal(
-            life=LifeState(),
             contact=ContactProposal(
                 member_ref=member.member_ref,
                 key="quiet-consideration",
@@ -988,14 +1048,16 @@ async def test_native_finish_silent_sends_nothing_and_does_not_recover_visible_t
 
 
 @pytest.mark.asyncio
-async def test_normal_reminder_creation_and_scheduled_resolution_keep_native_contract_after_mode_off(
+@pytest.mark.parametrize("participation", ["directed", "followup", "ambient"])
+async def test_explicit_reminder_and_scheduled_resolution_remain_available_after_contact_withdrawal(
     companion_db,
     native_transport,
     monkeypatch,
+    participation,
 ):
     native_scope = await scope(companion_db)
-    await store.set_mode(native_scope.id, "companion", persona_key="alpha", now=NOW)
-    await store.set_mode(native_scope.id, "normal", persona_key="alpha", now=NOW)
+    await set_policy(native_scope.id, participation=participation, now=NOW)
+    await set_policy(native_scope.id, participation=participation, proactive_contact=False, now=NOW)
     install_provider(monkeypatch, [])
     monkeypatch.setattr(reminder_store, "get_session", companion_db.factory)
     session = native_transport.session()
@@ -1035,10 +1097,10 @@ async def test_normal_reminder_creation_and_scheduled_resolution_keep_native_con
             with (
                 agent_access_scope(normal.agent_access),
                 llm_chat_delivery_scope(normal.delivery_state),
-                llm_chat_tool_trace_scope(normal.lifecycle.tool_trace),
+                product_tool_scope(normal.lifecycle.tool_trace),
                 llm_chat_context_scope(Contexts({ITEM_SESSION: session})),
             ):
-                await llm_service.run_llm_tools(RunOutput(requirements=[create]))
+                await run_product_tools(RunOutput(requirements=[create]), create_run_options().executors)
             result = json.loads(create.external_execution_result)
             assert result["ok"] is True, result
             task_ref = json.loads(result["data"])["task_ref"]
@@ -1063,21 +1125,22 @@ async def test_normal_reminder_creation_and_scheduled_resolution_keep_native_con
             with (
                 agent_access_scope(scheduled.agent_access),
                 llm_chat_delivery_scope(scheduled.delivery_state),
-                llm_chat_tool_trace_scope(scheduled.lifecycle.tool_trace),
+                product_tool_scope(scheduled.lifecycle.tool_trace),
                 llm_chat_context_scope(Contexts({ITEM_SESSION: session})),
                 reminder_decision_scope(),
             ):
-                await llm_service.run_llm_tools(RunOutput(requirements=[resolve]))
+                await run_product_tools(RunOutput(requirements=[resolve]), create_run_options().executors)
                 assert json.loads(resolve.external_execution_result)["ok"] is True
                 assert current_reminder_decision().task_ref == task_ref
                 assert current_reminder_decision().status == "completed"
-            assert normal.conversation_mode == "normal"
+            assert normal.scope_policy.participation == participation
+            assert not normal.scope_policy.proactive_contact
             assert normal.agent_access.capability_names == frozenset({"reminder"})
             assert scheduled.agent_access.trigger_kind == "scheduled"
             assert scheduled.agent_access.raw_user_text == ""
             assert scheduled.agent_access.reminder_task_ref == task_ref
             assert scheduled.lifecycle.user_message_id is None
-            assert (await store.get_mode(native_scope.id)).mode == "normal"
+            assert not (await store.get_scope_policy(native_scope.id)).proactive_contact
             assert await store.read_contact_history(native_scope.id, "alpha") == ()
     finally:
         await normal.lifecycle.finalize_agent_turn("completed")

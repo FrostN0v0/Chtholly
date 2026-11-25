@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 from typing import Protocol, TypeGuard
 import asyncio
 from collections.abc import Mapping, Callable, Sequence
@@ -23,22 +22,13 @@ SEARCH_SNIPPET_MAX_CHARS = 1200
 
 
 def _truncate(value: str, limit: int) -> str:
+    if limit <= 0:
+        return ""
     if len(value) <= limit:
         return value
     if limit <= 1:
         return "…"
     return f"{value[: limit - 1]}…"
-
-
-def _clamp_timeout(value: float) -> float:
-    timeout = float(value)
-    if not math.isfinite(timeout):
-        return 30.0
-    return min(60.0, max(1.0, timeout))
-
-
-def _clamp_results(value: int) -> int:
-    return min(10, max(1, int(value)))
 
 
 def _validate_api_key(api_key: str) -> str:
@@ -72,14 +62,13 @@ class ExaWebClient:
         toolkit_factory: Callable[..., ExaToolkitProtocol] = ExaTools,
     ) -> None:
         key = _validate_api_key(api_key)
-        request_timeout = _clamp_timeout(timeout)
         common_options = {
             "api_key": key,
             "enable_find_similar": False,
             "enable_answer": False,
             "enable_research": False,
             "show_results": False,
-            "timeout": request_timeout,
+            "timeout": timeout,
         }
         self._search_tools = toolkit_factory(
             **common_options,
@@ -101,7 +90,7 @@ class ExaWebClient:
             enable_get_contents=True,
             text=True,
             summary=False,
-            text_length_limit=max(1, int(max_page_chars)),
+            text_length_limit=max_page_chars,
         )
 
     async def search(self, query: str, *, max_results: int = 5) -> WebSearchData:
@@ -109,7 +98,7 @@ class ExaWebClient:
         raw_results = await self._call_tool(
             self._search_tools.search_exa,
             normalized_query,
-            num_results=_clamp_results(max_results),
+            num_results=max_results,
         )
         results = self._decode_results(raw_results)
 
@@ -147,7 +136,6 @@ class ExaWebClient:
         raw_results = await self._call_tool(self._content_tools.get_contents, [normalized_url])
         results = self._decode_results(raw_results)
 
-        limit = max(1, int(max_chars))
         for raw_item in results:
             if not isinstance(raw_item, Mapping):
                 continue
@@ -162,7 +150,7 @@ class ExaWebClient:
                 result_url = normalize_public_url(raw_url)
             except WebAccessError:
                 continue
-            return {"url": result_url, "content": _truncate(content, limit)}
+            return {"url": result_url, "content": _truncate(content, max_chars)}
         raise WebAccessError("Exa returned no usable page content")
 
     @staticmethod

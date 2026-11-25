@@ -103,16 +103,26 @@ def _models(config: StartupConfig, issues: list[str]) -> None:
         issues.append("llm.base_url must be an HTTP(S) URL.")
     selected: list[Mapping[str, object]] = [first] if first is not None else []
     chat = config.plugins.get("llm_chat", {})
-    for field in ("model", "eval_model", "image_generation_model", "image_tag_model"):
-        if field == "image_tag_model" and chat.get("image_tags_enabled") is False:
+    references = (
+        ("chat.model", ("chat", "model")),
+        ("memory.extraction.model", ("memory", "extraction", "model")),
+        ("proactive_contact.review.model", ("proactive_contact", "review", "model")),
+        ("media.images.generation.model", ("media", "images", "generation", "model")),
+        ("media.images.tagging.model", ("media", "images", "tagging", "model")),
+    )
+    for field, keys in references:
+        value: object = chat
+        for key in keys[:-1]:
+            value = value.get(key) if isinstance(value, Mapping) else None
+        if field == "media.images.tagging.model" and isinstance(value, Mapping) and value.get("enabled") is False:
             continue
-        identifier = chat.get(field)
-        if identifier in (None, ""):
+        value = value.get(keys[-1]) if isinstance(value, Mapping) else None
+        if value in (None, ""):
             continue
-        if not isinstance(identifier, str) or identifier not in identifiers:
+        if not isinstance(value, str) or value not in identifiers:
             issues.append(f"llm_chat.{field} must match a configured llm model name or alias.")
-        elif all(identifiers[identifier] is not model for model in selected):
-            selected.append(identifiers[identifier])
+        elif all(identifiers[value] is not model for model in selected):
+            selected.append(identifiers[value])
     # Custom gateways and local providers can be unauthenticated. Only require
     # credentials where a selected model targets a known public provider.
     provider_env = {"api.openai.com": "OPENAI_API_KEY", "api.anthropic.com": "ANTHROPIC_API_KEY"}
@@ -271,11 +281,13 @@ def validate_configuration(config: StartupConfig) -> ValidationResult:
         issues.append("plugin_workshop requires an explicitly configured nonempty webui.password.")
     if plugins.get("browser", {}).get("auto_download_browser") is True:
         issues.append("Set browser.auto_download_browser to false and install resources explicitly with --prepare.")
-    if "merged_forward_max_described_images" in plugins.get("llm_chat", {}):
-        issues.append(
-            "Retired llm_chat.merged_forward_max_described_images: review scripts/migrate_image_input_config.py "
-            "against the selected configuration before starting; migration is never automatic."
-        )
+    if "llm_chat" in plugins:
+        from utils.webui_config_core.validation import ConfigValidationError, validate_llm_chat_config
+
+        try:
+            validate_llm_chat_config(plugins["llm_chat"])
+        except ConfigValidationError as exc:
+            issues.append(str(exc))
     tts = plugins.get("tts_service")
     if tts is not None:
         provider = tts.get("provider", "gpt-sovits")

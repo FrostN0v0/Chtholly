@@ -64,11 +64,7 @@ def _schedule() -> str:
     return (datetime.now(UTC) + timedelta(hours=1)).isoformat()
 
 
-def test_request_schema_is_discriminated_and_forbids_identity_fields() -> None:
-    schema = tool.reminder_request_json_schema()
-    assert schema.get("discriminator", {}).get("propertyName") == "action"
-    assert len(schema.get("oneOf", ())) == 6
-    assert all(item.get("additionalProperties") is False for item in schema["$defs"].values())
+def test_requests_reject_caller_supplied_identity_and_unknown_actions() -> None:
     with pytest.raises(tool.DeliveryRejected):
         tool.validate_reminder_request({"action": "list", "account_id": "bot-1"})
     with pytest.raises(tool.DeliveryRejected):

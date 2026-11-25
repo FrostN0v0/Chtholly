@@ -45,22 +45,23 @@ from .chat_context import (
 from .image_inputs import ImageInputs, image_inputs_scope, current_image_inputs
 from .reply_record import bind_reply_record
 from .steer_inputs import bind_steer_inputs
-from .tool_runtime import registered_tool_schemas
+from .tool_runtime import get_registered_tool_schemas
 from .channel_turns import steer_participant_turn, cancel_active_participant_turns
+from .memory.worker import (
+    cancel_pending_extractions,
+    schedule_memory_extraction,
+    schedule_participant_memory_extraction,
+)
 from .reply_context import collect_reply_context
 from .delivery_audit import delivery_audit_scope, current_delivery_audit
 from .group_delivery import group_delivery_scope
 from .chat_completion import settle_chat_response
-from .chat_evaluation import (
-    cancel_pending_evaluations,
-    schedule_relationship_evaluation,
-    schedule_companion_relationship_evaluation,
-)
 from .forward_context import resolve_merged_forward_messages
 from .tools._delivery import send_with_delivery
 from .agent_turn_setup import PreparedAgentTurn, prepare_agent_turn
 from .agent_attachments import capture_user_input_images
 from .companion.runtime import record_companion_chat, interrupt_companion_for_input
+from .questions.runtime import close_question_runtime
 from .reaction_feedback import (
     ReactionFeedback,
     MessageReactionFeedback,
@@ -69,6 +70,7 @@ from .reaction_feedback import (
 )
 from .native_image_delivery import native_image_delivery_scope
 from .companion.participants import current_companion_participants
+from .companion.dialogue_control import dialogue_control_scope
 from .companion.dialogue_steering import DialogueSteeringState
 
 _LOGGER = log.wrapper("[llm_chat]")
@@ -108,14 +110,12 @@ plug = Plugin.current()
 
 
 async def close_chat_runtime() -> None:
-    from .questions.runtime import close_question_runtime
-
     await cancel_active_participant_turns()
     await close_question_runtime()
 
 
 plugin.collect_disposes(close_chat_runtime)
-plugin.collect_disposes(cancel_pending_evaluations)
+plugin.collect_disposes(cancel_pending_extractions)
 
 
 @plug.dispatch(MessageCreatedEvent).register(priority=825)
@@ -130,16 +130,39 @@ async def on_question_answer(
     if _is_prefixed_command(session.elements.extract_plain_text()):
         return None
     directed = await _addressed_to_me(session, is_reply_me, is_notice_me)
-    if await try_resume_question(session, ctx, config=config, directed=directed, companion_only=False):
+    if await try_resume_question(session, ctx, config=config, directed=directed):
         return BLOCK
     return None
 
 
 @plug.dispatch(MessageCreatedEvent).register(priority=900)
 @enter_if(_should_handle_chat)
-@steer_participant_turn
 async def on_chat(session: Session, ctx: Contexts):
-    return await handle_chat_turn(session, ctx)
+    if ctx.get("$llm_chat_member_admission") is None:
+        from .participation_admission import resolve_member_admission
+        admission = await resolve_member_admission(session, directed=True, config=config)
+        if admission is None:
+            return BLOCK
+        ctx["$llm_chat_member_admission"] = admission
+    return await _run_member_chat(session, ctx)
+
+
+@steer_participant_turn
+async def _run_member_chat(session: Session, ctx: Contexts):
+    state = current_steering()
+    try:
+        return await handle_chat_turn(session, ctx)
+    finally:
+        if not getattr(state, "exchange_settled", False):
+            admission = ctx.get("$llm_chat_member_admission")
+            if admission is not None:
+                from .companion.internal import settle_owned
+                from .participant_exchanges import close_scope_exchanges
+                try:
+                    await settle_owned(close_scope_exchanges(admission.policy.scope_id,
+                        platform_user_id=str(session.user.id)))
+                except Exception as exc:
+                    _LOGGER.warning(f"member exchange closure failed: {type(exc).__name__}")
 
 
 async def handle_chat_turn(
@@ -154,6 +177,10 @@ async def handle_chat_turn(
     steering = current_steering()
     if not isinstance(steering, DialogueSteeringState):
         interrupt_companion_for_input(session)
+        from .companion.runtime import current_companion_service
+        runtime = current_companion_service()
+        if runtime is not None:
+            await runtime.settle_input_fence(session)
     reaction = (
         feedback if feedback is not None else (None if quiet else MessageReactionFeedback(session, _LOGGER.warning))
     )
@@ -166,6 +193,7 @@ async def handle_chat_turn(
         llm_chat_reaction_scope(reaction) if reaction is not None else nullcontext(),
         main_model_scope(),
         image_inputs_scope(inputs),
+        dialogue_control_scope() if not isinstance(steering, DialogueSteeringState) else nullcontext(),
     ):
         try:
             if reaction is not None:
@@ -222,7 +250,7 @@ async def _run_chat(
         return BLOCK
 
     try:
-        model_name = pin_main_model(get_model_config(active_config.model, channel_id)).name
+        model_name = pin_main_model(get_model_config(active_config.chat.model, channel_id)).name
     except ModelNotFoundError as exc:
         _LOGGER.warning(f"channel model resolve failed, using global default: {summarize_exception(exc)}")
         model_name = None
@@ -291,7 +319,7 @@ async def _run_chat(
         mentioned_participants=mentioned_participants,
         reply_to=reply_to,
         warn=_LOGGER.warning,
-        tool_schemas=registered_tool_schemas,
+        tool_schemas=get_registered_tool_schemas(),
         input_attachments=input_attachments,
         image_inputs=inputs,
         is_operator=await _is_operator(session),
@@ -299,7 +327,27 @@ async def _run_chat(
     inputs.commit_input_audit()
     steering = current_steering()
     if steering is not None:
+        steering.scope_policy = prepared.scope_policy
         bind_steer_inputs(steering, prepared, active_config, session, model_name=model_name, warn=_LOGGER.warning)
+    if steering is not None and not isinstance(steering, DialogueSteeringState):
+        from .questions.runtime import current_question_resume
+        from .companion.internal import settle_owned
+        from .participant_exchanges import begin_exchange, settle_exchange
+        try:
+            if current_question_resume() is None and prepared.lifecycle.agent_turn_id is not None:
+                prepared.lifecycle.exchange_claim = await settle_owned(begin_exchange(
+                    prepared.scope_policy, str(session.user.id), prepared.lifecycle.agent_turn_id))
+                task = asyncio.current_task()
+                if prepared.lifecycle.exchange_claim is None or (task is not None and task.cancelling()):
+                    raise asyncio.CancelledError("Member exchange policy changed before generation")
+        except BaseException as exc:
+            terminal = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+            if prepared.lifecycle.exchange_claim is not None:
+                await settle_owned(settle_exchange(prepared.lifecycle.exchange_claim, status=terminal,
+                    confirmed=0, attempts=0, continuation="end"))
+            await settle_owned(prepared.lifecycle.preserve_and_rollback())
+            await settle_owned(prepared.lifecycle.finalize_agent_turn(terminal))
+            raise
     if isinstance(steering, DialogueSteeringState):
         from .companion.internal import settle_owned
 
@@ -378,8 +426,8 @@ async def run_prepared_agent_turn(
                     delivery_state=delivery_state,
                     image_inputs=image_inputs,
                     media_intent=prepared.media_intent,
-                    request_timeout=active_config.model_request_timeout,
-                    media_request_timeout=active_config.media_request_timeout,
+                    request_timeout=active_config.chat.request_timeout,
+                    media_request_timeout=active_config.chat.media_request_timeout,
                     tool_trace=turn.tool_trace,
                     agent_events=agent_events,
                     agent_access=agent_access,
@@ -444,6 +492,28 @@ async def run_prepared_agent_turn(
                     model_visible=False,
                 )
             await turn.finalize_agent_turn(turn_status)
+            from .participant_exchanges import begin_exchange, settle_exchange
+            from .companion.dialogue_control import current_dialogue_control
+            control = current_dialogue_control()
+            continuation = control.decision.action if control is not None else "listen"
+            claim = getattr(turn, "exchange_claim", None)
+            if claim is not None:
+                await settle_exchange(claim, status=turn_status, confirmed=delivery_state.confirmed_deliveries,
+                    attempts=delivery_state.delivery_attempts, continuation=continuation)
+                steering = current_steering()
+                if steering is not None:
+                    steering.exchange_settled = True
+            elif (isinstance(current_steering(), DialogueSteeringState) and participants is not None
+                  and turn_status == "completed" and continuation == "listen"
+                  and delivery_state.confirmed_deliveries > 0
+                  and delivery_state.delivery_attempts == delivery_state.confirmed_deliveries):
+                for member_session, _identity in participants.engaged_members():
+                    member_claim = await begin_exchange(
+                        prepared.scope_policy, str(member_session.user.id), turn.agent_turn_id
+                    )
+                    if member_claim is not None:
+                        await settle_exchange(member_claim, status=turn_status,
+                            confirmed=delivery_state.confirmed_deliveries, attempts=delivery_state.delivery_attempts)
             if (
                 (
                     agent_access.trigger_kind == "message"
@@ -453,14 +523,14 @@ async def run_prepared_agent_turn(
                 and turn.agent_turn_id is not None
             ):
                 if participants is not None:
-                    schedule_companion_relationship_evaluation(
+                    schedule_participant_memory_extraction(
                         active_config,
                         turn_id=turn.agent_turn_id,
                         persona_prompt=prepared.persona.prompt,
                         warn=_LOGGER.warning,
                     )
                 else:
-                    schedule_relationship_evaluation(
+                    schedule_memory_extraction(
                         active_config,
                         turn_id=turn.agent_turn_id,
                         user_id=user_id,

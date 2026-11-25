@@ -269,7 +269,7 @@ async def test_nested_forward_pixels_keep_node_identity_and_failed_image_positio
     runtime_session.internal = internal
     runtime_session.download = download
     inputs = ImageInputs(attachment_root=tmp_path)
-    config = LLMChatConfig(merged_forward_max_images=4)
+    config = LLMChatConfig(context={"forward": {"max_images": 4}})
     with image_inputs_scope(inputs):
         messages = await resolve_merged_forward_messages(config, session, lambda _: None)
         assert downloads == []

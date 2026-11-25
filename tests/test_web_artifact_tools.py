@@ -163,6 +163,21 @@ async def test_service_scope_reauthorization_does_not_cross_users(tmp_path: Path
     await service.close()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ttl_hours", [-1, 0, 720])
+async def test_service_preserves_administrator_artifact_ttl(tmp_path: Path, ttl_hours: int) -> None:
+    service = WebArtifactService(tmp_path, public_origin="https://preview.example", ttl_hours=ttl_hours)
+    try:
+        artifact = await service.publish(
+            ArtifactOwner(scope_id=1, user_id="user-a"),
+            "Configured lifetime",
+            [{"path": "index.html", "content": "<p>Configured lifetime</p>"}],
+        )
+        assert artifact.expires_at - artifact.created_at == pytest.approx(ttl_hours * 3600)
+    finally:
+        await service.close()
+
+
 class _UnsupportedFileSession:
     def __init__(self) -> None:
         self.channel = SimpleNamespace(id="channel-1")

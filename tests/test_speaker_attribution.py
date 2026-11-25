@@ -150,7 +150,7 @@ async def test_handoff_keeps_member_ownership_and_never_pairs_another_members_re
     await _turn(context_session, "102", "Star", '{"speaker":"Star","content":"[crying]"}', None)
     captured: list[dict[str, Any]] = []
 
-    async def complete(**kwargs: object) -> object:
+    async def complete(*_args: object, **kwargs: object) -> str:
         captured.append(json.loads(kwargs["messages"][1]["content"]))  # type: ignore[index]
         output = {
             "topic": "Name teasing",
@@ -164,11 +164,11 @@ async def test_handoff_keeps_member_ownership_and_never_pairs_another_members_re
             "participants": {"m_forged": "Nobody"},
         }
         fenced = "```json\n" + json.dumps(output, ensure_ascii=False) + "\n```"
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=fenced))])
+        return fenced
 
     model = SimpleNamespace(name="m", base_url=None, api_key=None)
     monkeypatch.setattr(session_handoff, "get_model_config", lambda *_args: model)
-    monkeypatch.setattr(session_handoff.litellm, "acompletion", complete)
+    monkeypatch.setattr(session_handoff, "strict_completion", complete)
     handoff = json.loads(
         await session_handoff.generate_session_handoff(
             context_session, scope=scope, model_name="m", timeout=1, source_max_chars=12_000, output_max_chars=6000

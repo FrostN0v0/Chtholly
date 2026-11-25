@@ -90,7 +90,7 @@ diff --git a/arclet/entari/config/schema/registry.py b/arclet/entari/config/sche
 diff --git a/arclet/entari/plugin/service.py b/arclet/entari/plugin/service.py
 --- a/arclet/entari/plugin/service.py
 +++ b/arclet/entari/plugin/service.py
-@@ -24,6 +24,8 @@
+@@ -24,27 +24,27 @@
      attr: str | None
      last: bool
      """是否为该名字的最后一次绑定（即当前在模块中生效的绑定）"""
@@ -99,7 +99,37 @@ diff --git a/arclet/entari/plugin/service.py b/arclet/entari/plugin/service.py
  
  
  class ServiceWaiters:
-@@ -120,7 +122,8 @@
+     def __init__(self):
+-        self._futures: dict[str, asyncio.Future] = {}
++        self._signals: dict[str, asyncio.Event] = {}
+ 
+     def assign(self, service_id: str):
+-        if service_id not in self._futures:
+-            self._futures[service_id] = asyncio.Future()
+-        self._futures[service_id].set_result(True)
++        if service_id not in self._signals:
++            self._signals[service_id] = asyncio.Event()
++        self._signals[service_id].set()
+ 
+     def clear(self, service_id: str):
+-        if service_id in self._futures:
+-            future = self._futures.pop(service_id)
+-            if not future.done():
+-                future.set_result(True)
++        if (signal := self._signals.pop(service_id, None)) is not None:
++            signal.set()
+ 
+     async def wait_for(self, service_id: str):
+-        if service_id not in self._futures:
+-            self._futures[service_id] = asyncio.Future()
+-        await self._futures[service_id]
++        if service_id not in self._signals:
++            self._signals[service_id] = asyncio.Event()
++        await self._signals[service_id].wait()
+ 
+ 
+ class PluginManagerService(Service):
+@@ -120,7 +120,8 @@
          for plug_id, edges in self.bindings.items():
              if plug_id == path or plug_id.startswith(path + "."):
                  continue
@@ -211,7 +241,27 @@ diff --git a/arclet/entari/plugin/module.py b/arclet/entari/plugin/module.py
 diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
 --- a/arclet/entari/plugin/model.py
 +++ b/arclet/entari/plugin/model.py
-@@ -194,6 +194,7 @@
+@@ -62,10 +62,15 @@
+         def __call__(self, func: Callable, /) -> Subscriber:
+             self._depth += 1
+             self._plugin.validate(func)
+-            sub = super().__call__(func)
+-            for hook in self.register_hooks:
+-                hook(sub)
+-            return sub
++            token = current_plugin.set(self._plugin)
++            try:
++                sub = super().__call__(func)
++                setattr(sub, "__entari_plugin__", self._plugin)
++                for hook in self.register_hooks:
++                    hook(sub)
++                return sub
++            finally:
++                current_plugin.reset(token)
+ 
+     class PluginScope(Scope[PluginRegisterWrapper]):
+         @classmethod
+@@ -194,6 +199,7 @@
      _apply: Callable[[Plugin], Any] | None = field(default=None, init=False, repr=False)
      _sys_entry: Any = field(default=None, init=False, repr=False)
      """本插件在 sys.modules 中登记的条目（代理对象），用于卸载时仅移除自身登记"""
@@ -219,7 +269,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
      staged: bool = field(default=False, repr=False, kw_only=True)
      """由加载器标记的暂存事务成员，不能从 current_plugin 推断"""
  
-@@ -240,7 +241,7 @@
+@@ -240,7 +246,7 @@
          is_staged = self.staged or (self.id in plugin_service.plugins and not self.id.startswith("$"))
          if is_staged:
              # 原子重载暂存：暂存期间新建的插件全部先入 _staged，promote 时再整体切换
@@ -228,7 +278,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
              self._scope.disable()
              plugin_service._staged[self.id] = self  # type: ignore
              # 暂存插件与同 id 的存活插件必须分开记录绑定，promote 时整体替换
-@@ -268,7 +269,8 @@
+@@ -268,7 +274,8 @@
              plugin_service.referents[self.path] = set()
          if self.path not in plugin_service.references:
              plugin_service.references[self.path] = set()
@@ -238,7 +288,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
          finalize(self, self.dispose, is_cleanup=True)
  
      def register_schema(
-@@ -279,7 +281,7 @@
+@@ -279,7 +286,7 @@
          replace: bool = False,
      ) -> None:
          """注册作用于本插件配置的 schema 片段"""
@@ -247,17 +297,18 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
  
      def config_schema(self, config_key: str | None = None, ref_root: str = "/") -> dict[str, Any]:
          """获取插件配置模型的 JSON Schema
-@@ -423,12 +425,17 @@
+@@ -423,20 +430,31 @@
                      yield from _gen(serv)
              yield service
  
 -        _services = [s for serv in self._services.values() for s in _gen(serv)]
-+        _services = [
-+            item
-+            for service in self._services.values()
-+            if manager.components.get(service.id) is service
-+            for item in _gen(service)
-+        ]
++        _services: list[Service] = []
++        for service in self._services.values():
++            registered = manager.components.get(service.id)
++            if registered is None or registered is service:
++                plugin_service.service_waiter.clear(service.id)
++            if registered is service:
++                _services.extend(_gen(service))
          if not _services:
              return
  
@@ -265,18 +316,36 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
 -            if not manager.task_group:
 +            if not manager.task_group or manager.components.get(service.id) is not service:
                  return
-             plugin_service.service_waiter.clear(service.id)
+-            plugin_service.service_waiter.clear(service.id)
              if service.id not in manager.task_group.sideload_trackers:
-@@ -455,6 +462,8 @@
+                 return
+             try:
+                 tracker = manager.task_group.sideload_trackers[service.id]
+-                manager.remove_component(service)
+-                await asyncio.wait([tracker, add_task(service.status.wait_for("finished"))])
++                launch = manager.tasks.get(service.id)
++                retiring = (launch is not None and launch.done()) or (
++                    service.manager is not None and service.manager.status.exiting
++                )
++                if not retiring:
++                    manager.remove_component(service)
++                # The tracker also settles cancelled launches that never reach finished.
++                await tracker
+             except (ValueError, KeyError):
+                 pass
+ 
+@@ -454,7 +472,9 @@
+         """
          if not is_cleanup and self.is_static:
              # static plugin can only be disposed in cleanup phase
-             return
+-            return
++            return set()
 +        if self._is_disposed:
-+            return
++            return set()
          # staged plugin shares position with same-id live plugin, must check identity:
          # during reload, the new plugin with same id is already in _staged,
          # if check by id it will mistakenly treat the old plugin as staged
-@@ -462,11 +471,9 @@
+@@ -462,11 +482,9 @@
          # 暂存树中止时 subplugins 会在下面被清空，先记下本事务的子插件 id
          _staged_sids = [self.id, *self.subplugins] if _was_staged else []
          # do not change the unloaded flag of live plugin
@@ -290,7 +359,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
          if not self.id.startswith("$") and self.id not in plugin_service._subplugined:
              log.plugin.debug(f"disposing plugin <y>{self.id}</y>")
          self._is_disposed = True
-@@ -477,9 +484,10 @@
+@@ -477,9 +495,10 @@
          self._services.clear()
          # only remove if entry in sys.modules is self._sys_entry
          _entry = sys.modules.get(self.module.__name__)
@@ -303,7 +372,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
          if self.subplugins:
              subplugs = [i.removeprefix(self.id)[1:] for i in self.subplugins]
              subplugs = (subplugs[:3] + ["..."]) if len(subplugs) > 3 else subplugs
-@@ -508,7 +516,7 @@
+@@ -508,7 +527,7 @@
                      log.plugin.error(f"failed to dispose sub-plugin <r>{subplug}</r> caused by {e!r}")
                      plugin_service.plugins.pop(subplug, None)
              self.subplugins.clear()
@@ -312,7 +381,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
              publish(PluginUnloaded(self.id))
          if not is_cleanup and not _was_staged and not replacing:
              for ref in plugin_service.references.pop(self.path):
-@@ -557,10 +565,10 @@
+@@ -557,10 +576,10 @@
              # 仅移除本事务新建子插件的归属；同 id 的旧子插件仍在运行，映射必须保留
              if self.id not in plugin_service.plugins:
                  plugin_service._subplugined.pop(self.id, None)
@@ -327,7 +396,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
          del self.module
          del self._inspect
          return tasks
-@@ -598,6 +606,8 @@
+@@ -598,6 +617,8 @@
          if func.__module__ != self.module.__name__:
              if func.__module__.startswith("arclet.entari"):
                  return
@@ -336,7 +405,7 @@ diff --git a/arclet/entari/plugin/model.py b/arclet/entari/plugin/model.py
              if "__plugin__" in func.__globals__ and func.__globals__["__plugin__"] is self:
                  return
              raise RegisterNotInPluginError(func, self.module, self.id)
-@@ -625,36 +635,44 @@
+@@ -625,36 +646,44 @@
              if kept.module_attr:
                  self.module.__dict__[kept.module_attr] = kept.obj
  
@@ -645,3 +714,34 @@ diff --git a/arclet/entari/config/schema/dataclass.py b/arclet/entari/config/sch
          if len(args) == 1:
              return self.get_field_schema(args[0], default)
          if len(args) == 2 and type(None) in args and default is not _MISSING:
+diff --git a/arclet/entari/scheduler.py b/arclet/entari/scheduler.py
+--- a/arclet/entari/scheduler.py
++++ b/arclet/entari/scheduler.py
+@@ -37,6 +37,7 @@
+ 
+     def start(self, queue: asyncio.Queue):
+         loop = asyncio.get_running_loop()
++        self.cancel()
+         self.handle = loop.call_later(self.supplier().total_seconds(), queue.put_nowait, self)
+ 
+     def cancel(self):
+@@ -63,8 +64,7 @@
+     async def fetch(self):
+         while True:
+             task = await self.queue.get()
+-            if not task.available:
+-                del self.tasks[task.sub.id]
++            if not task.available or self.tasks.get(task.sub.id) is not task:
+                 continue
+             task.start(self.queue)
+             if task.sub.available:
+@@ -101,6 +101,9 @@
+ 
+             def _dispose(_):
+                 task.available = False
++                task.cancel()
++                if self.tasks.get(sub.id) is task:
++                    del self.tasks[sub.id]
+ 
+             sub._attach_disposes(_dispose)
+ 

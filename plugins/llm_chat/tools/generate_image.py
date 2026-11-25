@@ -29,6 +29,7 @@ from ..core.tool_trace import record_tool_evidence
 from ..agent_attachments import store_agent_attachment
 from ..core.image_options import ImageSize, ImageQuality, ImageBackground, ImageComplexity, ImageOutputFormat
 from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current_media_requirements
+from ..core.image_origin import image_origin
 
 
 @dataclass(slots=True)
@@ -229,6 +230,7 @@ def register_generate_image(
             warn=runtime.warn,
             tool_name="generate_image",
             provenance=provenance,
+            origin=image_origin("generated", prompt=normalized_prompt),
             no_save=any(reference.no_save for reference in references),
             collection_allowed=all(reference.collection_allowed for reference in references),
         )

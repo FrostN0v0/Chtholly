@@ -11,9 +11,10 @@ from sqlalchemy.orm import defer
 
 from .models import AgentTurn, AgentEvent, ContextSession, SessionPersonaSnapshot
 from .agent_events import load_event_payload
-from .companion.models import CompanionMember, CompanionReview, CompanionContact
+from .companion.models import CompanionMember, CompanionContact
 from .companion_admin_queries import _native_link, _evidence_links
 from .companion_admin_projection import utc, json_object
+from .session_review_records import ReviewRecord, review_records, review_record
 
 
 def _recorded_pairs(state: object, proposal: object) -> set[tuple[str, int]]:
@@ -52,7 +53,7 @@ class CompanionActivity:
         self.db, self.source = db, source
         self.event_max, self.turn_max = event_max, turn_max
         self.reviews: dict[str, dict[str, object] | None] = {}
-        self.rows: dict[str, CompanionReview] = {}
+        self.rows: dict[str, ReviewRecord] = {}
         self.contacts: dict[str, CompanionContact] = {}
         self.native_reviews: dict[str, tuple[AgentTurn, ContextSession]] = {}
         self.native_contacts: dict[str, tuple[AgentTurn, ContextSession]] = {}
@@ -125,15 +126,13 @@ class CompanionActivity:
         missing_reviews = set(review_refs) - self.loaded_reviews
         self.loaded_reviews.update(missing_reviews)
         if missing_reviews:
-            reviews = (
-                await self.db.scalars(
-                    select(CompanionReview).where(
-                        CompanionReview.lease_token.in_(missing_reviews),
-                        CompanionReview.scope_id == self.source.scope_id,
-                    )
-                )
-            ).all()
+            candidates = review_records()
+            reviews = [review_record(row) for row in (await self.db.execute(select(candidates).where(
+                (candidates.c.lease_token.in_(missing_reviews) | candidates.c.committed_ref.in_(missing_reviews)),
+                candidates.c.scope_id == self.source.scope_id,
+            ))).all()]
             self.rows.update((row.lease_token, row) for row in reviews)
+            self.rows.update((row.committed_ref, row) for row in reviews if row.committed_ref)
             lease = func.json_extract(
                 case((func.json_valid(AgentEvent.payload_json) == 1, AgentEvent.payload_json), else_="{}"),
                 "$.lease_token",
@@ -148,7 +147,7 @@ class CompanionActivity:
                 .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
                 .join(ContextSession, ContextSession.id == AgentTurn.session_id)
                 .where(
-                    lease.in_(missing_reviews),
+                    lease.in_([row.lease_token for row in reviews]),
                     AgentEvent.event_type == "companion_reflection",
                     AgentEvent.status == "started",
                     AgentEvent.model_visible.is_(False),
@@ -170,6 +169,9 @@ class CompanionActivity:
                 )
             ).all()
             self.native_reviews.update((ref, (turn, session)) for ref, count, turn, session in rows if count == 1)
+            for review in reviews:
+                if review.committed_ref and review.lease_token in self.native_reviews:
+                    self.native_reviews[review.committed_ref] = self.native_reviews[review.lease_token]
         natives = [*self.native_reviews.values(), *self.native_contacts.values()]
         sessions = {self.source.id, *(session.id for _, session in natives)}
         missing_sessions = sessions - self.personas.keys()
@@ -283,14 +285,14 @@ class CompanionActivity:
         return stored is None or stored == (persona_key,)
 
     async def _prepare_legacy(self) -> None:
-        grouped: dict[str, list[tuple[CompanionReview, set[tuple[str, int]]]]] = {}
+        grouped: dict[str, list[tuple[ReviewRecord, set[tuple[str, int]]]]] = {}
         for ref, row in self.rows.items():
             if ref in self.legacy_links:
                 continue
             self.legacy_links[ref] = False
             native = self.native_reviews.get(ref)
             starts = self.starts.get(native[0].id, []) if native else []
-            if native is None or len(starts) != 1 or "source_session_ref" in starts[0]:
+            if not row.legacy or native is None or len(starts) != 1 or "source_session_ref" in starts[0]:
                 continue
             state = await self._private_payload(native[0].id, "companion_state")
             proposal = await self._private_payload(native[0].id, "companion_reflection", status="succeeded")
@@ -336,7 +338,7 @@ class CompanionActivity:
         if len(starts) != 1:
             return None
         start = starts[0]
-        if start.get("lease_token") != review_ref:
+        if start.get("lease_token") != row.lease_token:
             return None
         if "source_session_ref" in start:
             if start.get("source_session_ref") != self.source.session_ref or self.source.created_at > row.started_at:
@@ -353,7 +355,8 @@ class CompanionActivity:
             "reason": row.reason[:1000],
             "started_at": utc(row.started_at),
             "finished_at": utc(row.finished_at),
-            "committed": row.status == "completed" and row.committed_life_version is not None,
+            "committed": bool(row.committed),
+            "committed_ref": row.committed_ref,
             "native_turn": _native_link(native),
         }
         self.reviews[review_ref] = result
@@ -432,14 +435,14 @@ async def review_activity_sources_many(
         if review is None or native is None or native[0].id > turn_max:
             continue
         starts = reader.starts.get(native[0].id, [])
-        if len(starts) != 1 or starts[0].get("lease_token") != ref:
+        if len(starts) != 1 or starts[0].get("lease_token") != review.lease_token:
             continue
         start = starts[0]
         if "source_session_ref" in start:
             source_ref = start.get("source_session_ref")
             if isinstance(source_ref, str) and 1 <= len(source_ref) <= 200:
                 explicit.setdefault(source_ref, set()).add(ref)
-        else:
+        elif review.legacy:
             state = await reader._private_payload(native[0].id, "companion_state")
             proposal = await reader._private_payload(native[0].id, "companion_reflection", status="succeeded")
             pairs = _recorded_pairs(state, proposal.get("proposal") if proposal else None)

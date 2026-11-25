@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+
+os.environ["AGNO_TELEMETRY"] = "false"
 import sys
 import json
 import time
@@ -20,21 +22,20 @@ import httpx
 from creart import it
 from satori import At, Text, User, Event, Login, Quote, Channel, EventType, ChannelType
 from launart import Launart, Service
-import litellm
+from scripts.native_probe_transport import OpenAIWireTransport
 from sqlalchemy import select
 from satori.const import Api
 from satori.model import MessageObject
-from arclet.entari import Entari, Session, MessageChain
+from arclet.entari import Entari, Session, MessageChain, Ready
 from satori.client import Account, ApiInfo
-from arclet.letoderea import es
+from arclet.letoderea import Scope, es
 from arclet.entari.session import EntariProtocol
 from arclet.letoderea.utils import set_event_loop
 from arclet.entari.event.base import MessageCreatedEvent
 from arclet.entari.plugin.service import plugin_service
 from graia.amnesia.builtins.aiohttp import AiohttpClientService
 
-from utils.companion_core import LifeState, ContactProposal, ReflectionProposal
-from utils.relationship_core.models import AXIS_KEYS
+from utils.companion_core import ContactProposal, ReflectionProposal
 
 REJECTED_AMBIENT = "Please wait while we compare paint swatches"
 AMBIENT_SUPPLEMENT = "Probe extra detail"
@@ -43,17 +44,17 @@ FALLBACK_REPLY = "Fallback reply"
 
 
 def response(model, *, content=None, calls=()):
-    return litellm.ModelResponse(
-        model=model,
-        choices=[
+    return {
+        "model": model,
+        "choices": [
             {
                 "index": 0,
                 "finish_reason": "tool_calls" if calls else "stop",
                 "message": {"role": "assistant", "content": content, "tool_calls": list(calls) or None},
             }
         ],
-        usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
-    )
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
 
 
 def call(name, arguments, identifier):
@@ -199,25 +200,16 @@ async def probe(decision_requests):
                 "api_key": "synthetic-probe-key",
                 "base_url": "https://provider.invalid/v1",
                 "models": [
-                    {"name": f"openai/{name}-probe", "alias": name} for name in ("dialogue", "reflection", "evaluation")
+                    {"name": f"{name}-probe", "alias": name, "provider": "openai-compatible"}
+                    for name in ("dialogue", "reflection", "evaluation")
                 ],
             },
-            "llm_chat": {
-                "$filter": "channel.type is public",
-                "model": "dialogue",
-                "eval_model": "evaluation",
-                "companion_model": "reflection",
-                "companion_decision_api_key": "synthetic-decisions-probe-key",
-                "companion_speaking_threshold": 75,
-                "memory_enabled": False,
-                "image_tags_enabled": False,
-                "web_search_enabled": False,
-                "relationship_eval_debounce_seconds": 10,
-                "default_persona": "alpha",
-                "personas": {"alpha": {"name": "Alpha", "prompt": "Alpha enjoys friendly, concise conversation."}},
-            },
+            "llm_chat": {'$filter': "channel.type is public", 'chat': {'model': "dialogue"}, 'memory': {'extraction': {'model': "evaluation", 'debounce_seconds': 10}, 'enabled': False}, 'proactive_contact': {'review': {'model': "reflection"}}, 'participation': {'decision_api_key': "synthetic-decisions-probe-key", 'speaking_threshold': 75}, 'media': {'images': {'tagging': {'enabled': False}}}, 'web': {'enabled': False}, 'persona': {'default_persona': "alpha", 'personas': {"alpha": {"name": "Alpha", "prompt": "Alpha enjoys friendly, concise conversation."}}}},
         },
     }
+    if hold:
+        config["plugins"]["$prefix"][0]["plugins"].append("plugin_workshop")
+        config["plugins"]["plugin_workshop"] = {}
     phase = "normal"
     counts = Counter()
     requests = []
@@ -229,11 +221,10 @@ async def probe(decision_requests):
 
     async def completion(**payload):
         model = payload["model"]
-        if model == "openai/reflection-probe":
-            proposal = ReflectionProposal(life=LifeState(), decision_summary="No unsolicited contact is needed now.")
+        if model == "reflection-probe":
+            proposal = ReflectionProposal(decision_summary="No unsolicited contact is needed now.")
             if phase == "host":
                 proposal = ReflectionProposal(
-                    life=LifeState(),
                     contact=ContactProposal(
                         target="channel",
                         member_ref=None,
@@ -246,25 +237,31 @@ async def probe(decision_requests):
                     decision_summary="Offer a shared painting topic.",
                 )
             return response(model, content=proposal.model_dump_json())
-        if model == "openai/evaluation-probe":
+        if model == "evaluation-probe":
             episodes = json.loads(payload["messages"][-1]["content"])["episodes"]
             return response(
                 model,
                 content=json.dumps(
                     {
-                        "deltas": dict.fromkeys(AXIS_KEYS, 0),
-                        "description": "Observed a complete conversation.",
-                        "impression": "A conversation partner",
-                        "emotions": [],
                         "processed_turn_ids": [item["turn_id"] for item in episodes],
                         "profile_patches": [],
                         "memory_items": [],
                     }
                 ),
             )
-        assert model == "openai/dialogue-probe", model
+        assert model == "dialogue-probe", model
+        if not payload.get("tools"):
+            source = json.loads(payload["messages"][-1]["content"])
+            assert set(source) == {"participants", "events"}, source
+            assert isinstance(source["events"], list)
+            counts["handoff"] += 1
+            return response(model, content=json.dumps({
+                "topic": "A shared conversation",
+                "goals": [], "decisions": [], "constraints": [], "open_loops": [],
+                "confirmed_deliveries": [], "relevant_event_refs": [],
+            }))
         counts[phase] += 1
-        expected_calls = 2 if phase == "group" else 1
+        expected_calls = 3 if phase == "group" else 1
         assert counts[phase] <= expected_calls, (
             phase,
             [
@@ -279,9 +276,14 @@ async def probe(decision_requests):
         )
         requests.append((phase, payload))
         names = {item["function"]["name"] for item in payload.get("tools", [])}
-        assert ("companion_dialogue" in names) == (phase != "normal"), names
+        assert "finish_turn" in names, names
         if phase in {"normal", "private", "host"}:
             assert read_only_group_contexts(payload) == [], payload["messages"]
+        if phase == "group" and any(item["content"] == "Probe correction" for item in current_inputs(payload)):
+            return response(model, calls=[
+                call("send_msg", {"segments": [{"type": "text", "text": "Independent directed reply"}]}, "independent"),
+                call("finish_turn", {"outcome": "delivered", "continuation": "listen"}, "independent-finish"),
+            ])
         if phase == "group" and counts[phase] == 1:
             admitted = current_inputs(payload)
             assert {item["content"] for item in admitted} == {"Probe alpha", "Probe beta"}, admitted
@@ -309,12 +311,7 @@ async def probe(decision_requests):
             assert read_only_group_contexts(payload) == []
             return response(
                 model,
-                calls=[
-                    call("companion_dialogue", {"action": "end", "engaged_speakers": []}, "fallback-observe"),
-                    call(
-                        "finish_turn", {"outcome": "silent", "reason": "No useful contribution now."}, "fallback-silent"
-                    ),
-                ],
+                calls=[call("finish_turn", {"outcome": "silent", "reason": "No useful contribution now."}, "fallback-silent")],
             )
         text = {
             "normal": "Normal reply",
@@ -322,6 +319,7 @@ async def probe(decision_requests):
             "private": "Private reply",
             "host": "Shared painting idea",
             "followup": "Continuing the shared thought",
+            "member_followup": "Animation too, from the same actual member",
             "fallback_reply": "A response chosen by the main model",
         }[phase]
         if phase == "host":
@@ -346,16 +344,14 @@ async def probe(decision_requests):
                     "Probe alpha",
                     "Probe beta",
                     AMBIENT_SUPPLEMENT,
-                    "Probe correction",
                 }, inputs
-                assert len({item["speaker_id"] for item in inputs}) == 4
+                assert len({item["speaker_id"] for item in inputs}) == 3
                 contexts = read_only_group_contexts(payload)
                 assert len(contexts) == 2, contexts
                 assert all(context["read_only"] is True for context in contexts)
                 assert [len(context["history"]["messages"]) for context in contexts] == [1, 3], contexts
                 assert all(REJECTED_AMBIENT in json.dumps(context) for context in contexts)
                 assert AMBIENT_SUPPLEMENT not in json.dumps(contexts)
-                assert "Probe correction" not in json.dumps(contexts)
                 calls = [
                     call(
                         "send_msg",
@@ -370,31 +366,42 @@ async def probe(decision_requests):
                     )
                     for index, item in enumerate(inputs)
                 ]
-            calls.append(
-                call(
-                    "companion_dialogue",
-                    {
-                        "action": "end",
-                        "engaged_speakers": list(dict.fromkeys(item["speaker_id"] for item in inputs)),
-                    },
-                    f"control-{phase}",
-                )
-            )
         calls.append(
             call(
                 "finish_turn",
-                {"outcome": "delivered", "reason": "The intended response is confirmed."},
+                {"outcome": "delivered", "reason": "The intended response is confirmed.",
+                 "continuation": "listen" if phase == "group" else "end",
+                 **({"engaged_speakers": list(dict.fromkeys(item["speaker_id"] for item in current_inputs(payload)))}
+                    if phase == "group" else {})},
                 f"finish-{phase}",
             )
         )
         return response(model, calls=calls)
 
-    litellm.acompletion = completion
+    async def checked_completion(**payload):
+        try:
+            return await completion(**payload)
+        except Exception:
+            import traceback
+
+            traceback.print_exc()
+            raise
+
+    provider_wire = OpenAIWireTransport(checked_completion)
+    sdk_patch = patch("agno.models.openai.chat.AsyncOpenAIClient", provider_wire.client)
+    sdk_patch.start()
     Path("entari.json").write_text(json.dumps(config), encoding="utf-8")
     app = Entari.load("entari.json")
     manager = it(Launart)
     manager.add_component(AiohttpClientService())
     manager.add_component(app)
+    startup_ready = asyncio.Event()
+    ready_scope = Scope.of()
+
+    async def after_native_ready():
+        startup_ready.set()
+
+    ready_scope.register(after_native_ready, event=Ready, priority=2000)
     from entari_plugin_database import Base, service as database, get_session
 
     # The probe exercises an existing isolated schema, not concurrent first-start DDL.
@@ -441,6 +448,9 @@ async def probe(decision_requests):
 
     async def scenario():
         nonlocal phase, clock_module, original_datetime, clock_offset, steering_module
+        # Launart marks blocking before a service's initialization body runs;
+        # only the ordered Ready chain includes the completed product cutover.
+        await asyncio.wait_for(startup_ready.wait(), 30)
         await asyncio.wait_for(plugin_service.status.wait_for("blocking"), 30)
         await asyncio.wait_for(app.status.wait_for("blocking"), 30)
         companion = manager.get_component("llm_chat.companion.service")
@@ -453,8 +463,11 @@ async def probe(decision_requests):
         package = type(companion).__module__.rsplit(".", 2)[0]
         session_manager = importlib.import_module(f"{package}.session_manager")
         models = importlib.import_module(f"{package}.models")
+        async with get_session() as db:
+            for key in ("product_domains_v1", "scope_policy_v1"):
+                marker = await db.get(models.MigrationState, key)
+                assert marker is not None and marker.status == "completed", key
         store = importlib.import_module(f"{package}.companion.store")
-        personality = importlib.import_module(f"{package}.personality")
         steering_module = importlib.import_module(f"{package}.steering")
         clock_module = importlib.import_module(type(companion).__module__)
         original_datetime = clock_module.datetime
@@ -467,12 +480,16 @@ async def probe(decision_requests):
 
         # Replace only the external clock, not the registered service or its owner.
         clock_module.datetime = ProbeDateTime
+        policy_store = importlib.import_module(f"{package}.scope_policy_store")
 
-        async def enable(channel):
+        async def enable(channel, *, participation="ambient", proactive=False):
             native = Session(account, event(channel, "alpha", f"setup-{channel}", "Setup"))
             scope = await session_manager.get_or_create_scope(session_manager.scope_identity(native))
-            await personality.select_scope_persona(companion.config, scope.id, "alpha")
-            await store.set_mode(scope.id, "companion", persona_key="alpha", now=clock())
+            async with get_session() as db:
+                policy = await policy_store.ensure_scope_policy(db, scope, "alpha", now=clock())
+                await db.commit()
+            await policy_store.update_scope_policy(scope.id, expected_revision=policy.revision,
+                participation=participation, proactive_contact=proactive, persona_key="alpha", now=clock())
             return scope
 
         async def finish(scope):
@@ -484,6 +501,15 @@ async def probe(decision_requests):
         await es.publish(event("normal", "normal-user", "normal-directed", "Addressed input", directed=True))
         assert counts["normal"] == 1, (counts, wire)
         assert len(wire) == 1, (counts, wire)
+        async with get_session() as db:
+            normal_scope = await db.scalar(select(models.ChatScope).where(
+                models.ChatScope.platform == "test", models.ChatScope.account_id == "bot",
+                models.ChatScope.channel_id == "normal"))
+            assert normal_scope is not None
+            normal_policy = await policy_store.load_scope_policy(db, normal_scope.id)
+            assert normal_policy is not None
+            assert normal_policy.participation == "followup"
+            assert normal_policy.proactive_contact is False
 
         assert decision_requests == [], decision_requests
 
@@ -506,37 +532,42 @@ async def probe(decision_requests):
         await asyncio.wait_for(supplement_visible.wait(), 30)
         assert len(decision_requests) == 3, decision_requests
         assert [item["text"] for item in decision_requests[-1]["incoming"]["messages"]] == [AMBIENT_SUPPLEMENT]
-        await es.publish(event("group", "gamma", "group-c", "Probe correction", directed=True))
+        independent = es.publish(event("group", "gamma", "group-c", "Probe correction", directed=True))
+        await asyncio.wait_for(independent, 30)
         release.set()
         await finish(scope)
-        assert counts["group"] == 2, (counts, wire)
+        assert counts["group"] == 3, (counts, wire)
         assert len(wire) == 5, (counts, wire)
         assert len(decision_requests) == 3, "Directed steering must bypass Decisions"
         assert "Stale candidate" not in json.dumps(wire)
-        group_chains = [MessageChain.of(item["content"]) for item in wire[1:]]
+        group_chains = [MessageChain.of(item["content"]) for item in wire[1:] if "Companion reply" in item["content"]]
         assert {
             (tuple(item.id for item in chain.get(Quote)), tuple(item.id for item in chain.get(At)))
             for chain in group_chains
         } == {
             (("group-a",), ("alpha",)),
             (("group-b",), ("beta",)),
-            (("group-c",), ("gamma",)),
             (("group-d",), ("delta",)),
         }
 
+        phase = "member_followup"
+        await es.publish(event("group", "alpha", "member-followup", "Animation too?"))
+        assert counts["member_followup"] == 1, (counts, wire)
+        assert len(decision_requests) == 3, "Member continuation must not request a participation classifier"
         phase = "private"
         private_scope = await enable("private")
         await es.publish(event("private", "peer", "private-a", "Private input"))
         await finish(private_scope)
         assert counts["private"] == 1, (counts, wire)
-        assert len(wire) == 6, (counts, wire)
+        assert len(wire) == 7, (counts, wire)
         assert len(decision_requests) == 3, "Private companion input must bypass Decisions"
         assert wire[-1]["channel_id"] == "private"
         assert MessageChain.of(wire[-1]["content"]).extract_plain_text().strip()
         await companion.drain()
 
         phase = "host"
-        await store.set_mode(private_scope.id, "normal", persona_key="alpha", now=clock())
+        await enable("private", participation="followup", proactive=False)
+        await enable("group", proactive=True)
         host_scope = scope
         wake_at = (clock() + timedelta(minutes=6)).astimezone(ZoneInfo("Asia/Shanghai"))
         if wake_at.hour >= 23:
@@ -547,7 +578,7 @@ async def probe(decision_requests):
         await companion.claim_ready()
         await asyncio.wait_for(companion.drain(), 30)
         assert counts["host"] == 1, (counts, wire)
-        assert len(wire) == 7, wire
+        assert len(wire) == 8, wire
         assert len(decision_requests) == 3, "Autonomous reflection must bypass ambient speaking admission"
         contact = (await store.read_contact_history(host_scope.id, "alpha"))[0]
         assert contact["status"] == "delivered"
@@ -560,7 +591,7 @@ async def probe(decision_requests):
         await es.publish(event("group", "peer", "host-followup", "That painting idea sounds good"))
         await finish(host_scope)
         assert counts["followup"] == 1, (counts, wire)
-        assert len(wire) == 8, (counts, wire)
+        assert len(wire) == 9, (counts, wire)
         assert len(decision_requests) == 4, decision_requests
         async with get_session() as db:
             turns = list(
@@ -570,6 +601,8 @@ async def probe(decision_requests):
                 "normal-directed",
                 "group-a",
                 "private-a",
+                "group-c",
+                "member-followup",
                 "host-followup",
             }, turns
             assert all(turn.status == "completed" for turn in turns), [
@@ -582,10 +615,10 @@ async def probe(decision_requests):
             sources = [
                 json.loads(item.payload_json)["host_author"] for item in events if item.event_type == "user_input"
             ]
-            assert {item["source_message_id"] for item in sources} == {"group-a", "group-b", "group-d", "group-c"}, (
+            assert {item["source_message_id"] for item in sources} == {"group-a", "group-b", "group-d"}, (
                 sources
             )
-            assert len({item["user_id"] for item in sources}) == 4
+            assert len({item["user_id"] for item in sources}) == 3
             assert len([item for item in events if item.event_type == "assistant_output"]) == 1
         phase = "fallback_silent"
         fallback_scope = await enable("fallback")
@@ -593,14 +626,14 @@ async def probe(decision_requests):
         await finish(fallback_scope)
         assert counts["fallback_silent"] == 1, (counts, wire)
         assert len(decision_requests) == 5, decision_requests
-        assert len(wire) == 8, wire
+        assert len(wire) == 9, wire
 
         phase = "fallback_reply"
         await es.publish(event("fallback", "peer", "fallback-reply", FALLBACK_REPLY))
         await finish(fallback_scope)
         assert counts["fallback_reply"] == 1, (counts, wire)
         assert len(decision_requests) == 6, decision_requests
-        assert len(wire) == 9, wire
+        assert len(wire) == 10, wire
         assert wire[-1]["channel_id"] == "fallback"
         async with get_session() as db:
             fallback_turns = list(
@@ -619,9 +652,10 @@ async def probe(decision_requests):
         sys.stdout.write(
             json.dumps(
                 {
-                    "normal_addressed_only": True,
-                    "group_single_owner": True,
-                    "cross_member_steering": True,
+                    "new_scope_directed_entry": True,
+                    "ambient_scope_owner": True,
+                    "directed_member_independent": True,
+                    "member_followup_without_classifier": True,
                     "per_message_reply_targets": True,
                     "per_member_native_mentions": True,
                     "stale_candidate_sent": False,
@@ -677,6 +711,9 @@ async def probe(decision_requests):
     finally:
         account.connected.clear()
         await account.protocol.session.close()
+        await asyncio.gather(*ready_scope.dispose())
+        sdk_patch.stop()
+        await provider_wire.close()
     if failures:
         raise failures[0]
 

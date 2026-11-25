@@ -3,12 +3,11 @@ revision = 3
 requires-python = "==3.11.*"
 
 [manifest]
-constraints = [{ name = "agno", specifier = "<3" }]
-overrides = [{ name = "arclet-entari", extras = ["full", "pydantic"], path = "vendor/entari/arclet_entari-0.19.2+chtholly.2-py3-none-any.whl" }]
+overrides = [{ name = "arclet-entari", extras = ["full", "pydantic"], path = "vendor/entari/arclet_entari-0.19.2+chtholly.3-py3-none-any.whl" }]
 
 [[package]]
 name = "agno"
-version = "2.9.0"
+version = "3.1.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "agnoctl" },
@@ -22,15 +21,25 @@ dependencies = [
     { name = "rich" },
     { name = "typing-extensions" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/27/aa/6fe38af2242e805b4da1f608f02aaa4aebc97b0f4abd1e62f6128dff0ada/agno-2.9.0.tar.gz", hash = "sha256:7d9c134703e3c2798023cd57dcb9caa8e1174f6914813f9b130becfc3521a46f", size = 2650220, upload-time = "2026-08-13T12:09:13.379Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/7a/96661a830378223742d585636c8c964cbce375eb4de5362c7d89b78dff42/agno-3.1.8.tar.gz", hash = "sha256:6853f69871f0c2a82dfacceab1eb95bac6a804d26d0ff798bb190e1644b344ef", size = 4099193, upload-time = "2026-10-21T12:16:36.029Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c4/1b/da091bccb467c7ced634225f76b37e5d1da82d32734815264276658281a0/agno-2.9.0-py3-none-any.whl", hash = "sha256:7777674b3931b341fad4fcf02a61b185a08588c509101348facf87feb2144c0c", size = 3078965, upload-time = "2026-08-13T12:09:10.488Z" },
+    { url = "https://files.pythonhosted.org/packages/59/e0/1ea88decee53d4bf185a3140e680254dc728ad9291fdac953bb72b374f83/agno-3.1.8-py3-none-any.whl", hash = "sha256:d72eeffa312dd58e2c91c5a51ef2ad8030e32ea07b65c4d3dc6685fc8a6153cf", size = 4647608, upload-time = "2026-10-21T12:16:32.881Z" },
 ]
 
 [package.optional-dependencies]
+anthropic = [
+    { name = "anthropic" },
+]
+google = [
+    { name = "google-genai" },
+    { name = "pydantic" },
+]
+openai = [
+    { name = "openai" },
+]
 sqlite = [
     { name = "aiosqlite" },
-    { name = "sqlalchemy" },
+    { name = "sqlalchemy", extra = ["asyncio"] },
 ]
 
 [[package]]
@@ -157,6 +166,25 @@ wheels = [
 ]
 
 [[package]]
+name = "anthropic"
+version = "2.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "docstring-parser" },
+    { name = "httpx2" },
+    { name = "jiter" },
+    { name = "opentelemetry-api" },
+    { name = "pydantic" },
+    { name = "sniffio" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/4a/a8/0e50326e4c408f4b4ee3aae4c3bbd60012570b88bc5887effc8542509068/anthropic-2.6.0.tar.gz", hash = "sha256:a38d8698258a4cb33a9bc9d2f0ced1d96b71010870e5ed703807d21021a0da24", size = 1958763, upload-time = "2026-11-05T18:59:09.557Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/38/0b/705a05ab68558914e725cf1143d7e409fa3bb596c35bca1eceab42402abe/anthropic-2.6.0-py3-none-any.whl", hash = "sha256:4325cdf9346fa29183674b6ee6289ebad5b2b0a935758f7350fa504032da1d9b", size = 2445307, upload-time = "2026-11-05T18:59:11.474Z" },
+]
+
+[[package]]
 name = "anyio"
 version = "4.15.1"
 source = { registry = "https://pypi.org/simple" }
@@ -207,8 +235,8 @@ wheels = [
 
 [[package]]
 name = "arclet-entari"
-version = "0.19.2+chtholly.2"
-source = { path = "vendor/entari/arclet_entari-0.19.2+chtholly.2-py3-none-any.whl" }
+version = "0.19.2+chtholly.3"
+source = { path = "vendor/entari/arclet_entari-0.19.2+chtholly.3-py3-none-any.whl" }
 dependencies = [
     { name = "arclet-alconna" },
     { name = "arclet-alconna-tools" },
@@ -219,7 +247,7 @@ dependencies = [
     { name = "simpleeval" },
 ]
 wheels = [
-    { filename = "arclet_entari-0.19.2+chtholly.2-py3-none-any.whl", hash = "sha256:038003ce0d541522f5a8b46fe868ede23ea094685f70375f037a34fc1b7587f8" },
+    { filename = "arclet_entari-0.19.2+chtholly.3-py3-none-any.whl", hash = "sha256:7713947f5a32cb834faca89c90c73cf39df815297441b3b984a720e7e727662b" },
 ]
 
 [package.optional-dependencies]
@@ -361,6 +389,7 @@ name = "chtholly"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "agno", extra = ["anthropic", "google"] },
     { name = "aiohttp" },
     { name = "arclet-entari", extra = ["full", "pydantic"] },
     { name = "entari-plugin-browser", extra = ["jinja2"] },
@@ -374,6 +403,8 @@ dependencies = [
     { name = "exa-py" },
     { name = "httpx", extra = ["http2"] },
     { name = "jsonschema" },
+    { name = "launart" },
+    { name = "litellm" },
     { name = "markdown" },
     { name = "openai" },
     { name = "orjson" },
@@ -399,19 +430,22 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agno", extras = ["anthropic", "google"], specifier = "==3.1.8" },
     { name = "aiohttp", specifier = ">=3.14.3" },
-    { name = "arclet-entari", extras = ["full"], path = "vendor/entari/arclet_entari-0.19.2+chtholly.2-py3-none-any.whl" },
+    { name = "arclet-entari", extras = ["full"], path = "vendor/entari/arclet_entari-0.19.2+chtholly.3-py3-none-any.whl" },
     { name = "entari-plugin-browser", extras = ["jinja2"], specifier = ">=0.6.1" },
     { name = "entari-plugin-database", specifier = ">=0.4.2" },
     { name = "entari-plugin-htmlrender", extras = ["playwright"], path = "vendor/htmlrender/entari_plugin_htmlrender-0.1.0+chtholly.1-py3-none-any.whl" },
-    { name = "entari-plugin-llm", path = "vendor/llm/entari_plugin_llm-0.2.2+chtholly.3-py3-none-any.whl" },
+    { name = "entari-plugin-llm", path = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.1-py3-none-any.whl" },
     { name = "entari-plugin-permission", path = "vendor/permission/entari_plugin_permission-0.2.0+chtholly.1-py3-none-any.whl" },
     { name = "entari-plugin-server", path = "vendor/server/entari_plugin_server-0.8.0+chtholly.1-py3-none-any.whl" },
     { name = "entari-plugin-user", specifier = ">=0.2.0" },
-    { name = "entari-plugin-webui", path = "vendor/webui/entari_plugin_webui-1.1.1+chtholly.1-py3-none-any.whl" },
+    { name = "entari-plugin-webui", path = "vendor/webui/entari_plugin_webui-1.1.1+chtholly.4-py3-none-any.whl" },
     { name = "exa-py", specifier = ">=2.16.2" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27.2" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
+    { name = "launart", path = "vendor/launart/launart-0.8.2+chtholly.1-py3-none-any.whl" },
+    { name = "litellm", specifier = "==1.96.2" },
     { name = "markdown", specifier = ">=3.10" },
     { name = "openai", specifier = ">=2.54.0,<3" },
     { name = "orjson", specifier = ">=3.11.9" },
@@ -661,28 +695,38 @@ provides-extras = ["all", "filehost", "pillow", "playwright", "prometheus", "sen
 
 [[package]]
 name = "entari-plugin-llm"
-version = "0.2.2+chtholly.3"
-source = { path = "vendor/llm/entari_plugin_llm-0.2.2+chtholly.3-py3-none-any.whl" }
+version = "0.5.0rc4+chtholly.1"
+source = { path = "vendor/llm/entari_plugin_llm-0.5.0rc4+chtholly.1-py3-none-any.whl" }
 dependencies = [
-    { name = "agno", extra = ["sqlite"] },
+    { name = "agno", extra = ["openai", "sqlite"] },
     { name = "arclet-entari", extra = ["full", "pydantic"] },
     { name = "docstring-parser" },
-    { name = "litellm" },
+    { name = "entari-plugin-user" },
 ]
 wheels = [
-    { filename = "entari_plugin_llm-0.2.2+chtholly.3-py3-none-any.whl", hash = "sha256:15fd11829db14e6dcfaf19b5a1e54c83e96f6b20c04dfe10b63374fc04c6876c" },
+    { filename = "entari_plugin_llm-0.5.0rc4+chtholly.1-py3-none-any.whl", hash = "sha256:09ff81b0dca33141aaa035df92a482983a0b135344b821a9bacd6aad496bcc31" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "agno", extras = ["sqlite"], specifier = ">=2.7.2" },
-    { name = "arclet-entari", extras = ["cron", "dotenv", "reload", "yaml"], specifier = ">=0.19.0rc1" },
+    { name = "agno", extras = ["anthropic"], marker = "extra == 'anthropic'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["aws-bedrock"], marker = "extra == 'aws-bedrock'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["cerebras"], marker = "extra == 'cerebras'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["cohere"], marker = "extra == 'cohere'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["google"], marker = "extra == 'google'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["groq"], marker = "extra == 'groq'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["mistral"], marker = "extra == 'mistral'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["ollama"], marker = "extra == 'ollama'", specifier = ">=3.1.0" },
+    { name = "agno", extras = ["openai", "sqlite"], specifier = ">=3.1.8" },
+    { name = "arclet-entari", specifier = ">=0.19.2" },
     { name = "docstring-parser", specifier = ">=0.17.0" },
     { name = "entari-plugin-browser", marker = "extra == 'browser'", specifier = ">=0.5.4" },
-    { name = "litellm", specifier = ">=1.84.0" },
-    { name = "litellm", extras = ["google"], marker = "extra == 'google'", specifier = ">=1.84.0" },
+    { name = "entari-plugin-user", specifier = ">=0.2.0" },
+    { name = "genai-prices", marker = "extra == 'pricing'", specifier = ">=0.1.13" },
+    { name = "litellm", marker = "extra == 'litellm'", specifier = ">=1.103.2" },
+    { name = "mcp", marker = "extra == 'litellm'", specifier = ">=2.2.0,<3" },
 ]
-provides-extras = ["browser", "google"]
+provides-extras = ["browser", "google", "anthropic", "aws-bedrock", "mistral", "cohere", "groq", "ollama", "cerebras", "pricing", "litellm"]
 
 [[package]]
 name = "entari-plugin-permission"
@@ -742,8 +786,8 @@ wheels = [
 
 [[package]]
 name = "entari-plugin-webui"
-version = "1.1.1+chtholly.1"
-source = { path = "vendor/webui/entari_plugin_webui-1.1.1+chtholly.1-py3-none-any.whl" }
+version = "1.1.1+chtholly.4"
+source = { path = "vendor/webui/entari_plugin_webui-1.1.1+chtholly.4-py3-none-any.whl" }
 dependencies = [
     { name = "ansi2html" },
     { name = "arclet-entari", extra = ["full", "pydantic"] },
@@ -752,7 +796,7 @@ dependencies = [
     { name = "fastapi" },
 ]
 wheels = [
-    { filename = "entari_plugin_webui-1.1.1+chtholly.1-py3-none-any.whl", hash = "sha256:f27df4f1047c605765148a62e5b171c909be80a8a270d51d2c3f818a37db2773" },
+    { filename = "entari_plugin_webui-1.1.1+chtholly.4-py3-none-any.whl", hash = "sha256:18a3e2cd3b80e8eb0cb0ecf4d7636c1f34a7c90bb6af6c5e72cdc80098b1e1ae" },
 ]
 
 [package.metadata]
@@ -898,6 +942,45 @@ wheels = [
 ]
 
 [[package]]
+name = "google-auth"
+version = "2.62.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "cryptography" },
+    { name = "pyasn1-modules" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c4/38/d79ab09dcfc1e1638d887c8f65657619d3ebc454165c558ef79355971ce3/google_auth-2.62.1.tar.gz", hash = "sha256:3c8e1ce2553784ae17fd220e6f88df3281d86ab98019278f436d06dffab17a9e", size = 398519, upload-time = "2026-11-03T03:06:03.008Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/14/dd/2e11f0976ecb3ce48ef3f324837460e9ea50071fa4eb01f1e49df87d3cee/google_auth-2.62.1-py3-none-any.whl", hash = "sha256:015399a5abde39033c69404cc1c079e6d4c2de2993e164c9f4eac6e5376ad72b", size = 267975, upload-time = "2026-11-03T03:06:01.422Z" },
+]
+
+[package.optional-dependencies]
+requests = [
+    { name = "requests" },
+]
+
+[[package]]
+name = "google-genai"
+version = "2.34.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio" },
+    { name = "distro" },
+    { name = "google-auth", extra = ["requests"] },
+    { name = "httpx" },
+    { name = "pydantic" },
+    { name = "requests" },
+    { name = "sniffio" },
+    { name = "tenacity" },
+    { name = "typing-extensions" },
+    { name = "websockets" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/22/89/4621aee9cb183efa5b8a187f0e315c49fddcfb8cd7f238b4a3bf4946dcd0/google_genai-2.34.0.tar.gz", hash = "sha256:8e182cf3f73384167b96861cf0aef5102b5070f2db1ea11002879e913806ef37", size = 791853, upload-time = "2026-10-29T06:43:23.706Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2e/42/c24db865d9231b1c672ea26242a4dcf340e200bb1a9823dce4aa9c4c07a4/google_genai-2.34.0-py3-none-any.whl", hash = "sha256:a4cb02aebc4c357f863d2938132f0e3f7967fc5e00b8a4078673f68aad340665", size = 1258155, upload-time = "2026-10-29T06:43:21.121Z" },
+]
+
+[[package]]
 name = "graia-amnesia"
 version = "0.11.6"
 source = { registry = "https://pypi.org/simple" }
@@ -1026,6 +1109,19 @@ wheels = [
 ]
 
 [[package]]
+name = "httpcore2"
+version = "2.16.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h11" },
+    { name = "truststore" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c0/61/afa9d6b7452f9eca73f73d45324eb0bb52f098fd5e6049bf6b8263be9b4e/httpcore2-2.16.0.tar.gz", hash = "sha256:c72cd0413563b17e1cd8354677dff887466f8ec2551679759e93126534428643", size = 69886, upload-time = "2026-10-21T07:09:45.31Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/af/c2/ce417c397afa5181f0e3c6ff01a4d01639414e1adef08730d97571297151/httpcore2-2.16.0-py3-none-any.whl", hash = "sha256:5c4358319f2602d984ad93182c9fee5160f22e9da7babdda870a5e7c4e2dc34f", size = 85070, upload-time = "2026-10-21T07:09:42.802Z" },
+]
+
+[[package]]
 name = "httpx"
 version = "0.28.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1043,6 +1139,22 @@ wheels = [
 [package.optional-dependencies]
 http2 = [
     { name = "h2" },
+]
+
+[[package]]
+name = "httpx2"
+version = "2.16.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "anyio", marker = "sys_platform != 'emscripten'" },
+    { name = "httpcore2", marker = "sys_platform != 'emscripten'" },
+    { name = "idna" },
+    { name = "truststore", marker = "sys_platform != 'emscripten'" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/43/73/5ca2cedf5e4e50423d1c258877865a6b62793633b561c58499f8aeb33b7e/httpx2-2.16.0.tar.gz", hash = "sha256:0d54c98128e8f2ff7fbbde0fca8c359e5f032edeaaaac443cdb7f31f685bcd7f", size = 103116, upload-time = "2026-10-21T07:09:46.348Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/7b/3d/2e4bc4fd1ef9770871669adb348d612a6e4786b303a23f9935b81c48dd60/httpx2-2.16.0-py3-none-any.whl", hash = "sha256:fd2c5d7909e8d86fe92d53020c310ca0e4e431b838c207c5754b9bbf0308d49a", size = 97880, upload-time = "2026-10-21T07:09:44.01Z" },
 ]
 
 [[package]]
@@ -1171,17 +1283,25 @@ wheels = [
 
 [[package]]
 name = "launart"
-version = "0.8.2"
-source = { registry = "https://pypi.org/simple" }
+version = "0.8.2+chtholly.1"
+source = { path = "vendor/launart/launart-0.8.2+chtholly.1-py3-none-any.whl" }
 dependencies = [
     { name = "creart" },
     { name = "loguru" },
     { name = "statv" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/cf/0f/2aa5f2fedf9650ab07bd9f9fd714ca403481fb1db33972def1bc98780d35/launart-0.8.2.tar.gz", hash = "sha256:b1ba35d79a7cb6e3cb09195ef3b7cdf47ecaefb7838020607a0c371e188cc96c", size = 14077, upload-time = "2023-11-12T14:32:08.994Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4c/b9/387b759164a13152a96e060ccf18b596f83025981ac84dc68efa0ef5cac6/launart-0.8.2-py3-none-any.whl", hash = "sha256:081bcfdeb6db747cd96e479dae23c3c918ad4d570c4078a8adffcf81aeecea0c", size = 12838, upload-time = "2023-11-12T14:31:59.134Z" },
+    { filename = "launart-0.8.2+chtholly.1-py3-none-any.whl", hash = "sha256:4af0d4380dd9b627ccb44825c4cc1950be39c19488b7974a40815690706f82fe" },
 ]
+
+[package.metadata]
+requires-dist = [
+    { name = "creart", specifier = ">=0.3.0" },
+    { name = "graia-saya", marker = "extra == 'saya'", specifier = ">=0.0.16" },
+    { name = "loguru", specifier = ">=0.6.0" },
+    { name = "statv", specifier = ">=0.2.2" },
+]
+provides-extras = ["saya"]
 
 [[package]]
 name = "linkify-it-py"
@@ -1421,6 +1541,18 @@ wheels = [
 ]
 
 [[package]]
+name = "opentelemetry-api"
+version = "1.45.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/19/14/cf3a6b6448849656e1e5f4e2101f3988dc6789724050096aba1bc5ccf592/opentelemetry_api-1.45.2.tar.gz", hash = "sha256:d7b0008e21e5fd61cbe7a7f34ca3b6905a78ab677d9bc395e299359c75cda6b4", size = 73277, upload-time = "2026-10-29T17:29:37.888Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a9/2d/610db864d7513158cebb8f36cc88e67e73bd6c7aa1905ef18d89e1281c81/opentelemetry_api-1.45.2-py3-none-any.whl", hash = "sha256:2cbd737377e710ee740d261c94e93fa0f08e6d037c18f17513cc0a2d94479a34", size = 60335, upload-time = "2026-10-29T17:29:06.955Z" },
+]
+
+[[package]]
 name = "orjson"
 version = "3.12.0"
 source = { registry = "https://pypi.org/simple" }
@@ -1563,6 +1695,27 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/04/78/0acd37ca84ce3ddffaa92ef0f571e073faa6d8ff1f0559ab1272188ea2be/psutil-7.2.2-cp36-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:b58fabe35e80b264a4e3bb23e6b96f9e45a3df7fb7eed419ac0e5947c61e47cc", size = 148266, upload-time = "2026-01-28T18:15:31.597Z" },
     { url = "https://files.pythonhosted.org/packages/b4/90/e2159492b5426be0c1fef7acba807a03511f97c5f86b3caeda6ad92351a7/psutil-7.2.2-cp37-abi3-win_amd64.whl", hash = "sha256:eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988", size = 137737, upload-time = "2026-01-28T18:15:33.849Z" },
     { url = "https://files.pythonhosted.org/packages/8c/c7/7bb2e321574b10df20cbde462a94e2b71d05f9bbda251ef27d104668306a/psutil-7.2.2-cp37-abi3-win_arm64.whl", hash = "sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee", size = 134617, upload-time = "2026-01-28T18:15:36.514Z" },
+]
+
+[[package]]
+name = "pyasn1"
+version = "0.6.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/7e/3c0da41061a2021cac7cd524fd57092adbe5b515e8bf9005702e366802e2/pyasn1-0.6.5.tar.gz", hash = "sha256:6b11616a6bcf3a40e635f082bb232fa57b5e0dd7f517bd7ddd69ec3794508a47", size = 155152, upload-time = "2026-10-27T06:32:49.125Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/19/1f/3eefd5c84c35cae44549ce1c7f7e58f7945b34f5a6bce07a135438522073/pyasn1-0.6.5-py3-none-any.whl", hash = "sha256:4017b0fce125096b8573b39c989fdb1a4b19cf761e683398184550fea0e66587", size = 84807, upload-time = "2026-10-27T06:32:48.045Z" },
+]
+
+[[package]]
+name = "pyasn1-modules"
+version = "0.4.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyasn1" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e9/e6/78ebbb10a8c8e4b61a59249394a4a594c1a7af95593dc933a349c8d00964/pyasn1_modules-0.4.2.tar.gz", hash = "sha256:677091de870a80aae844b1ca6134f54652fa2c8c5a52aa396440ac3106e941e6", size = 307892, upload-time = "2025-03-28T02:41:22.17Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/47/8d/d529b5d697919ba8c11ad626e835d4039be708a35b0d22de83a269a6682c/pyasn1_modules-0.4.2-py3-none-any.whl", hash = "sha256:29253a9207ce32b64c3ac6600edc75368f98473906e8fd1043bd6b5b1de2c14a", size = 181259, upload-time = "2025-03-28T02:41:19.028Z" },
 ]
 
 [[package]]
@@ -2119,6 +2272,15 @@ wheels = [
 ]
 
 [[package]]
+name = "tenacity"
+version = "9.1.4"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/47/c6/ee486fd809e357697ee8a44d3d69222b344920433d3b6666ccd9b374630c/tenacity-9.1.4.tar.gz", hash = "sha256:adb31d4c263f2bd041081ab33b498309a57c77f9acf2db65aadf0898179cf93a", size = 49413, upload-time = "2026-02-07T10:45:33.841Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/d7/c1/eb8f9debc45d3b7918a32ab756658a0904732f75e555402972246b0b8e71/tenacity-9.1.4-py3-none-any.whl", hash = "sha256:6095a360c919085f28c6527de529e76a06ad89b23659fa881ae0649b867a9d55", size = 28926, upload-time = "2026-02-07T10:45:32.24Z" },
+]
+
+[[package]]
 name = "tiktoken"
 version = "0.14.0"
 source = { registry = "https://pypi.org/simple" }
@@ -2183,6 +2345,15 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/21/3b/6c24bec5be5e743ffd99576daa5cc077722fc7d5bbc00bd133fa0c698dc6/tqdm-4.70.0.tar.gz", hash = "sha256:55b0b0dbd97462d06ebee91e4dac24ed4d4702be82b24f07e6c1d27e08cea220", size = 795438, upload-time = "2026-07-27T11:33:15.271Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f9/1c/01bfd571a64e7f270e6bab5e33777debe0edc56759233ce84f27dec92d14/tqdm-4.70.0-py3-none-any.whl", hash = "sha256:7f585706bfddbdebf89daac705b2dfcc16890130727d3197ca62c732b4310953", size = 80184, upload-time = "2026-07-27T11:33:13.167Z" },
+]
+
+[[package]]
+name = "truststore"
+version = "0.10.5"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ee/9f/c5201d42a484c061e528825fc8e2d565f5abd50a4ced6fb7d29c4ec99b2b/truststore-0.10.5.tar.gz", hash = "sha256:30d36967ccaded5cbb38d602c433f53600036c79d502f4533a49b60a03bbefcd", size = 28091, upload-time = "2026-10-12T22:27:31.808Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/51/e9/3a7820be2bb0fe53b6bc9c3be26d3d1158004e4c3ab953aa6840b955b1e9/truststore-0.10.5-py3-none-any.whl", hash = "sha256:9aaaedaefaf06d8b206278cf8b5012bc897f485a874503501e12d776df78951c", size = 19017, upload-time = "2026-10-12T22:27:30.377Z" },
 ]
 
 [[package]]

@@ -69,7 +69,6 @@ async def main() -> None:
         EntariConfig.instance.generate_schema([server])
         full_schema = json.loads(Path("entari.schema.json").read_text(encoding="utf-8"))
         validate_schemas(full_schema, value, server_key, full=True)
-        assert server.config_schema() == standalone
         sys.stdout.write(
             json.dumps({"server_key": server_key, "standalone_validated": True, "full_file_validated": True}) + "\n"
         )

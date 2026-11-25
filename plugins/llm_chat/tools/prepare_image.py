@@ -18,6 +18,7 @@ from ..models import ImageTag
 from ..core.types import JSONType
 from ._registration import register_tool
 from ..core.delivery import DeliveryError
+from ..core.image_origin import image_origin
 from ._image_catalog import (
     ImageCatalog,
     find_image_row,
@@ -168,6 +169,7 @@ def register_prepare_image(
                 history_marker=f"[发送了表情包: {image_tag_history_hint(row.tags)}]",
                 on_confirm=on_confirm,
                 metadata={"catalog_key": sha256(row.file_path.encode("utf-8")).hexdigest()},
+                origin=image_origin("original"),
             )
             entries.append(entry)
         if paths_provided:

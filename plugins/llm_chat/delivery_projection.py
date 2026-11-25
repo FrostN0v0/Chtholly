@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import field, dataclass
-from collections.abc import Callable, Sequence
+from collections.abc import Mapping, Callable, Sequence
 
 from satori import At, Text, Element
 from arclet.entari import Session
 
+from .core.image_origin import ImageOrigin
 from .core.model_audit import sanitize_audit_value
 from .agent_attachments import MAX_EVENT_ATTACHMENTS
 
@@ -38,9 +39,18 @@ class _Message:
 class _Projection:
     """Snapshot only actual sent elements; resource attributes never enter JSON."""
 
-    def __init__(self, session: Session, reply_sequence: Callable[[str], int | None] | None = None):
+    def __init__(
+        self,
+        session: Session,
+        reply_sequence: Callable[[str], int | None] | None = None,
+        prepared_images: Mapping[int, tuple[ImageOrigin | None, bool, str]] | None = None,
+    ):
         self.session = session
         self.reply_sequence = reply_sequence
+        self.prepared_images = prepared_images or {}
+        self.protected_image_sources = {
+            source for _, no_save, source in self.prepared_images.values() if no_save and source
+        }
         user = getattr(session.account.self_info, "user", None)
         name = (getattr(user, "nick", None) or getattr(user, "name", None)) if user is not None else None
         self.message = _Message(
@@ -48,6 +58,7 @@ class _Projection:
             role="assistant",
         )
         self.images: list[tuple[int, str]] = []
+        self.image_origins: dict[int, ImageOrigin] = {}
         self.media: list[dict[str, object]] = []
         self.remaining = _MAX_TEXT_CHARS
         self.nodes = 0
@@ -103,9 +114,15 @@ class _Projection:
                 index = self.image_count
                 self.text(f"[图片 {index}]", target)
                 target.image_indexes.append(index)
-                source = getattr(element, "src", None)
-                if len(self.images) < MAX_EVENT_ATTACHMENTS and isinstance(source, str):
+                source = element._attrs.get("src", getattr(element, "src", None))
+                origin, no_save, prepared_source = self.prepared_images.get(id(element), (None, False, ""))
+                if no_save or (isinstance(source, str) and source in self.protected_image_sources):
+                    self.media.append({"kind": "image", "label": f"图片 {index}", "capture_status": "redacted"})
+                    self._incomplete(target)
+                elif len(self.images) < MAX_EVENT_ATTACHMENTS and isinstance(source, str):
                     self.images.append((index, source))
+                    if origin is not None and source == prepared_source:
+                        self.image_origins[index] = origin
                 else:
                     self.media.append({"kind": "image", "label": f"图片 {index}", "capture_status": "omitted"})
                     self._incomplete(target)

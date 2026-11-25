@@ -8,9 +8,10 @@ Regenerate the stylesheet after editing templates:
 """
 
 import time
+import json
 import hashlib
 from pathlib import Path
-from dataclasses import field
+from dataclasses import field, asdict
 from collections.abc import Mapping, Sequence
 
 from arclet.entari import Image, Session, MessageChain, BasicConfModel, command, metadata, local_data, plugin_config
@@ -51,11 +52,12 @@ def _cache_file(digest: str) -> Path:
 
 
 def _digest(grouped: Mapping[str, Sequence[MenuEntry]]) -> str:
-    parts = [f"{config.title}|{config.columns}|{config.show_hidden}"]
-    for category, entries in grouped.items():
-        for e in entries:
-            parts.append(f"{category}/{e.icon}/{e.name}/{e.version}/{','.join(e.commands)}")
-    return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+    displayed = {
+        "title": config.title, "columns": config.columns, "show_hidden": config.show_hidden,
+        "groups": {category: [asdict(entry) for entry in entries] for category, entries in grouped.items()},
+    }
+    payload = json.dumps(displayed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def _plain_fallback(grouped: Mapping[str, Sequence[MenuEntry]]) -> str:

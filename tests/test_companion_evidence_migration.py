@@ -13,7 +13,7 @@ if not hasattr(EntariConfig, "instance"):
 
 from sqlalchemy.ext.asyncio import create_async_engine
 
-from plugins.llm_chat.relationships.schema import migrate_evidence_identity
+from plugins.llm_chat.legacy_evidence_schema import migrate_evidence_identity
 from plugins.llm_chat.companion.evidence_schema import migrate_companion_evidence
 
 

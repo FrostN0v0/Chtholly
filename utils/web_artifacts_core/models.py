@@ -18,7 +18,6 @@ _HARD_MAX_ACTIVE_PER_OWNER: Final = 10
 _HARD_MAX_ACTIVE_GLOBAL: Final = 200
 _HARD_MAX_TOTAL_BYTES: Final = 2 * 1024**3
 _HARD_MAX_PER_TURN: Final = 3
-_HARD_MAX_TTL_HOURS: Final = 168
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +58,6 @@ class ArtifactLimits:
     max_active_global: int = 200
     max_total_bytes: int = 2 * 1024**3
     max_per_turn: int = 3
-    max_ttl_hours: int = 168
 
     def __post_init__(self) -> None:
         bounds = {
@@ -72,7 +70,6 @@ class ArtifactLimits:
             "max_active_global": (self.max_active_global, 1, _HARD_MAX_ACTIVE_GLOBAL),
             "max_total_bytes": (self.max_total_bytes, 1, _HARD_MAX_TOTAL_BYTES),
             "max_per_turn": (self.max_per_turn, 1, _HARD_MAX_PER_TURN),
-            "max_ttl_hours": (self.max_ttl_hours, 1, _HARD_MAX_TTL_HOURS),
         }
         for name, (value, lower, upper) in bounds.items():
             if isinstance(value, bool) or not isinstance(value, int):
@@ -114,8 +111,6 @@ class Artifact:
             value = getattr(self, name)
             if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
                 raise ValueError(f"{name} must be a finite number")
-        if self.expires_at < self.created_at:
-            raise ValueError("expires_at must not precede created_at")
         if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
             raise ValueError("version must be a positive integer")
         if isinstance(self.source_bytes, bool) or not isinstance(self.source_bytes, int) or self.source_bytes < 0:

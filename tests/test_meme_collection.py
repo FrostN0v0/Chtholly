@@ -9,6 +9,7 @@ from types import ModuleType, SimpleNamespace
 import base64
 from typing import Any, cast
 import asyncio
+import importlib
 from pathlib import Path
 from datetime import datetime
 from tempfile import TemporaryDirectory
@@ -20,6 +21,7 @@ from importlib.machinery import ModuleSpec
 
 import pytest
 import litellm
+from scripts.native_probe_transport import OpenAIWireTransport
 from sqlalchemy import func, select
 from arclet.entari import Image, Session, MessageChain
 from arclet.entari.const import ITEM_SESSION
@@ -35,7 +37,7 @@ from arclet.letoderea import Contexts
 from agno.models.response import ToolExecution
 from agno.run.requirement import RunRequirement
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-import entari_plugin_llm.service as llm_service_module
+from plugins.llm_chat.product_runtime import create_run_options, run_product_tools
 from arclet.entari.plugin.model import Plugin, current_plugin
 
 import plugins as _PLUGINS
@@ -50,12 +52,12 @@ if not hasattr(EntariConfig, "instance"):
     )
 
 from entari_plugin_database import Base
+from entari_plugin_llm.config import ScopedModel
 
 from plugins.llm_chat import (
     generation as generation_module,
     image_tags as image_tags_module,
     meme_store as meme_store_module,
-    agno_compat as agno_compat_module,
     agent_events as agent_events_module,
 )
 from plugins.llm_chat.tools import tag_image as tag_image_tool_module
@@ -81,7 +83,8 @@ from plugins.llm_chat.image_inputs import (
 from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
 from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
 from plugins.llm_chat.prepared_media import prepared_media_scope
-from plugins.llm_chat.core.tool_trace import ToolTraceRecorder, llm_chat_tool_trace_scope
+from companion_helpers import product_tool_scope
+from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
 from plugins.llm_chat.image_resources import blobs, store as resource_store
 from plugins.llm_chat.runtime_context import llm_chat_context_scope
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
@@ -796,7 +799,6 @@ async def _temporary_plugin(module_path: Path) -> AsyncIterator[_RuntimeHarness]
         setattr(module, "__plugin__", plugin)
         token = current_plugin.set(plugin)
         harness = _RuntimeHarness(plugin=plugin, module=module)
-        agno_compat_module.install_agno_tool_bridge()
         spec.loader.exec_module(module)
         yield harness
     finally:
@@ -926,10 +928,10 @@ async def test_tag_image_scope_indexing_privacy_and_background_completion(
         with (
             llm_chat_delivery_scope(DeliveryState()),
             agent_access_scope(meme_env.access),
-            llm_chat_tool_trace_scope(recorder),
+            product_tool_scope(recorder),
             llm_chat_context_scope(context),
         ):
-            assert await llm_service_module.run_llm_tools(RunOutput(requirements=[requirement])) is True
+            assert await run_product_tools(RunOutput(requirements=[requirement]), create_run_options().executors) is True
         pending = json.loads(requirement.external_execution_result)
         assert pending["ok"], pending
         assert pending["data"]["status"] == "pending"
@@ -1033,18 +1035,14 @@ def _install_completion_script(
             return outcome()
         return outcome
 
-    monkeypatch.setattr(llm_service_module.litellm, "acompletion", scripted_acompletion)
-    monkeypatch.setattr(
-        llm_service_module,
-        "get_model_config",
-        lambda _model=None: SimpleNamespace(
-            name="test-model",
-            prompt="",
-            base_url="https://llm.invalid/v1",
-            api_key="fake-llm-key",
-            extra={},
-        ),
+    wire = OpenAIWireTransport(scripted_acompletion)
+    monkeypatch.setattr("agno.models.openai.chat.AsyncOpenAIClient", wire.client)
+    model = ScopedModel(
+        name="test-model", provider="openai-compatible", vision=True,
+        prompt="", base_url="https://llm.invalid/v1", api_key="fake-llm-key", extra={"max_retries": 0},
     )
+    for module_name in ("entari_plugin_llm.service", "utils.llm_model_core.snapshot"):
+        monkeypatch.setattr(importlib.import_module(module_name), "get_model_config", lambda *_args, **_kwargs: model)
     return payloads
 
 
@@ -1059,10 +1057,7 @@ async def test_collection_recovers_from_moderation_empty_choices_without_replayi
     payloads = _install_completion_script(
         monkeypatch,
         [
-            RuntimeError(
-                "litellm.InternalServerError: LiteLLM: provider returned a response with no 'choices'. "
-                "Raw keys: ['id', 'choices', 'moderation', 'usage']"
-            ),
+            {"model": "test-model", "choices": [], "moderation": {"blocked": True}},
             lambda: _model_response(
                 tool_calls=[_tool_call("tag-recovery", "tag_image", {"image_ref": current_image_inputs().input_ref(1)})]
             ),
@@ -1084,7 +1079,7 @@ async def test_collection_recovers_from_moderation_empty_choices_without_replayi
     current_content = [
         {"type": "text", "text": '{"speaker":"Alice","content":"collect this image"}'},
         {"type": "text", "text": "[Image: reusable reaction]"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_PIXELS"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_PNG_BYTES).decode("ascii")}},
     ]
 
     async with (
@@ -1124,7 +1119,7 @@ async def test_collection_recovers_from_moderation_empty_choices_without_replayi
     assert "collect this image" in recovery_payload
     assert "[Image: reusable reaction]" in recovery_payload
     assert "image_url" not in recovery_payload
-    assert "SECRET_PIXELS" not in recovery_payload
+    assert base64.b64encode(_PNG_BYTES).decode("ascii") not in recovery_payload
     assert "RISKY_HISTORY_CONTEXT" not in recovery_payload
     assert "RISKY_PROFILE_CONTEXT" not in recovery_payload
     assert "RISKY_MEMORY_CONTEXT" not in recovery_payload

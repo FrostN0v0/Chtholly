@@ -1,0 +1,1071 @@
+--- a/entari_plugin_llm/_jsondata.py
++++ b/entari_plugin_llm/_jsondata.py
+@@ -1,4 +1,6 @@
+ import json
++import os
++import tempfile
+ from dataclasses import asdict, dataclass, field
+ from pathlib import Path
+ from typing import Any
+@@ -59,13 +61,13 @@
+ 
+ def _load_data() -> dict[str, Any]:
+     path = _state_path()
+-    if not path.exists():
+-        return {}
+     try:
+         data = json.loads(path.read_text(encoding="utf-8"))
+-    except (OSError, json.JSONDecodeError):
++    except FileNotFoundError:
+         return {}
+-    return data if isinstance(data, dict) else {}
++    if not isinstance(data, dict):
++        raise ValueError(f"LLM state must be a JSON object: {path}")
++    return data
+ 
+ 
+ def _read_state(channel: str) -> LLMState:
+@@ -85,9 +87,48 @@
+     path.parent.mkdir(parents=True, exist_ok=True)
+     data = _load_data()
+     if any(key in data for key in ("default_model", "current_sessions", "session_models")):
+-        data = {"$default": LLMState.from_dict(data).to_dict()}
+-    data[channel] = state.to_dict()
+-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
++        data = {"$default": data}
++    current = data.get(channel)
++    if not isinstance(current, dict):
++        current = data.get("$default")
++    current = dict(current) if isinstance(current, dict) else {}
++    previous = LLMState.from_dict(current).to_dict()
++    for key, value in state.to_dict().items():
++        if value == previous[key]:
++            continue
++        if isinstance(value, dict) and isinstance(current.get(key), dict):
++            merged = dict(current[key])
++            for removed in previous[key].keys() - value.keys():
++                merged.pop(removed, None)
++            for item_key, item_value in value.items():
++                if previous[key].get(item_key) == item_value:
++                    continue
++                if isinstance(item_value, dict) and isinstance(merged.get(item_key), dict):
++                    merged[item_key] = {**merged[item_key], **item_value}
++                else:
++                    merged[item_key] = item_value
++            current[key] = merged
++        else:
++            current[key] = value
++    data[channel] = current
++    serialized = json.dumps(data, ensure_ascii=False, indent=2)
++    temporary: Path | None = None
++    try:
++        with tempfile.NamedTemporaryFile(
++            mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
++        ) as stream:
++            temporary = Path(stream.name)
++            stream.write(serialized)
++            stream.flush()
++            os.fsync(stream.fileno())
++        try:
++            os.chmod(temporary, path.stat().st_mode)
++        except FileNotFoundError:
++            pass
++        os.replace(temporary, path)
++    finally:
++        if temporary is not None:
++            temporary.unlink(missing_ok=True)
+ 
+ 
+ def get_default_model(channel: str = "$default") -> str | None:
+@@ -129,4 +170,4 @@
+ def clear_session_model(session_id: str) -> None:
+     state = _read_state("$default")
+     if state.session_models.pop(session_id, None) is not None:
+-        _write_state(state, "$default")
++        _write_state(state, "$default")
+\ No newline at end of file
+--- a/entari_plugin_llm/event.py
++++ b/entari_plugin_llm/event.py
+@@ -96,5 +96,4 @@
+     if event.session:
+         context[ITEM_ACCOUNT] = event.session.account
+         context[ITEM_SESSION] = event.session
+-    if event.llm_session:
+-        context["$llm_session"] = event.llm_session
++    context["$llm_session"] = event.llm_session
+\ No newline at end of file
+--- a/entari_plugin_llm/model_factory.py
++++ b/entari_plugin_llm/model_factory.py
+@@ -752,6 +752,16 @@
+         return names
+ 
+ 
++def _configuration_values(value: Any) -> dict[str, Any]:
++    if value is None:
++        return {}
++    if isinstance(value, dict):
++        return dict(value)
++    if hasattr(value, "model_fields_set") and hasattr(value, "model_copy"):
++        return {key: getattr(value, key) for key in value.model_fields_set}
++    raise TypeError(f"Expected a configuration mapping or SDK model, got {type(value).__name__}")
++
++
+ def _split_extra(
+     model_class: type[Model],
+     extra: dict[str, Any],
+@@ -759,32 +769,34 @@
+ ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+     constructor: dict[str, Any] = {}
+     api_params: dict[str, Any] = {}
+-    nested_request_params = extra.get("request_params")
+-    merged_request_params: dict[str, Any] = (
+-        dict(nested_request_params) if isinstance(nested_request_params, dict) else {}
+-    )
+-
++    nested = extra.get("request_params")
++    merged = dict(nested) if isinstance(nested, dict) else {}
++    merged.update({key: value for key, value in extra.items() if key != "request_params"})
++    merged.update(request_params or {})
+     init_fields = _init_field_names(model_class)
+-    for key, value in extra.items():
+-        if key == "request_params" or key in _RESERVED_EXTRA_KEYS or value is None:
++    if request_params:
++        overridden = set(request_params)
++        if overridden & {"max_tokens", "max_completion_tokens", "max_output_tokens"}:
++            overridden.update({"max_tokens", "max_completion_tokens", "max_output_tokens"})
++            for key in {"max_tokens", "max_completion_tokens", "max_output_tokens"} - request_params.keys():
++                merged.pop(key, None)
++        for envelope in ("extra_body", "client_params", "generation_config", "generative_model_kwargs"):
++            value = merged.get(envelope)
++            if isinstance(value, dict):
++                merged[envelope] = {key: item for key, item in value.items() if key not in overridden}
++    if "max_tokens" not in init_fields and "max_output_tokens" in init_fields and "max_tokens" in merged:
++        merged.setdefault("max_output_tokens", merged.pop("max_tokens"))
++    for key, value in merged.items():
++        if key in _RESERVED_EXTRA_KEYS or value is None:
+             continue
++        # Split only after all precedence layers have been merged. Otherwise
++        # nested API parameters can overwrite the explicit constructor value
++        # when the provider assembles its outbound body.
+         if key in init_fields:
+             constructor[key] = value
+         else:
+             api_params[key] = value
+-
+-    for key, value in (request_params or {}).items():
+-        if key in _RESERVED_EXTRA_KEYS or value is None:
+-            continue
+-        # Per-call parameters win over ``extra``.  Prefer the adapter's
+-        # constructor field when one exists; otherwise forward as request params.
+-        if key in init_fields:
+-            constructor[key] = value
+-        else:
+-            api_params[key] = value
+-    merged_request_params.update(api_params)
+-    merged_request_params = {key: value for key, value in merged_request_params.items() if value is not None}
+-    return constructor, merged_request_params or None
++    return constructor, api_params or None
+ 
+ 
+ def _drop_unsupported_params(
+@@ -858,6 +870,74 @@
+     return kwargs
+ 
+ 
++_GOOGLE_CONFIG_FIELDS = {
++    "safety_settings", "temperature", "top_p", "top_k", "max_output_tokens", "stop_sequences",
++    "logprobs", "presence_penalty", "frequency_penalty", "seed", "response_modalities",
++    "speech_config", "cached_content", "thinking_budget", "include_thoughts", "thinking_level",
++}
++_GOOGLE_OUTPUT_ALIASES = {"max_tokens": "max_output_tokens", "max_completion_tokens": "max_output_tokens"}
++
++
++def _google_config_values(value: Any) -> dict[str, Any]:
++    return {_GOOGLE_OUTPUT_ALIASES.get(key, key): item for key, item in _configuration_values(value).items()}
++
++
++def _merge_google_config(
++    constructor: dict[str, Any], api_params: dict[str, Any], explicit: dict[str, Any] | None
++) -> None:
++    """Fold SDK config into Agno's native assembly, with call controls last.
++
++    Keeping ``request_params.config`` would replace the entire dynamically built
++    config, including the current system instruction, tools and output schema.
++    """
++    config = _google_config_values(constructor.pop("generation_config", None))
++    config.update(_google_config_values(constructor.pop("generative_model_kwargs", None)))
++    config.update({key: constructor[key] for key in _GOOGLE_CONFIG_FIELDS if key in constructor})
++    config.update(_google_config_values(api_params.pop("config", None)))
++    if explicit:
++        for envelope in ("generation_config", "generative_model_kwargs", "config"):
++            config.update(_google_config_values(explicit.get(envelope)))
++        for key, value in _google_config_values(explicit).items():
++            if key in _GOOGLE_CONFIG_FIELDS or key in config:
++                config[key] = value
++    for key in _GOOGLE_CONFIG_FIELDS:
++        if key in config:
++            constructor[key] = config.pop(key)
++    if config:
++        constructor["generation_config"] = config
++
++
++def _google_http_controls(
++    value: Any, max_retries: int | None, timeout: float | None, explicit: dict[str, Any] | None
++) -> Any:
++    from google.genai.types import HttpOptions, HttpRetryOptions
++
++    options = HttpOptions.model_validate(value or {})
++    updates: dict[str, Any] = {}
++    if max_retries is not None:
++        retry = options.retry_options or HttpRetryOptions()
++        updates["retry_options"] = retry.model_copy(update={"attempts": max_retries + 1})
++    if timeout is not None:
++        updates["timeout"] = int(timeout * 1000)
++    if explicit and options.extra_body:
++        controls = {}
++        for envelope in ("generation_config", "generative_model_kwargs", "config"):
++            controls.update(_google_config_values(explicit.get(envelope)))
++        controls.update(_google_config_values(explicit))
++        shadowed = set(controls) & _GOOGLE_CONFIG_FIELDS
++        shadowed.update(
++            key.split("_")[0] + "".join(part.title() for part in key.split("_")[1:])
++            for key in tuple(shadowed)
++        )
++        body = dict(options.extra_body)
++        for envelope in ("generation_config", "generationConfig"):
++            config = body.get(envelope)
++            if isinstance(config, dict):
++                body[envelope] = {key: item for key, item in config.items() if key not in shadowed}
++        updates["extra_body"] = body
++    return options.model_copy(update=updates)
++
++
+ def _instantiate_native(
+     spec: ProviderSpec,
+     model_id: str,
+@@ -868,6 +948,29 @@
+     kwargs = _connection_kwargs(spec, model_id, model_class, model_config)
+     constructor_extra, api_params = _split_extra(model_class, model_config.extra, request_params)
+     constructor_extra, api_params = _drop_unsupported_params(spec, model_id, constructor_extra, api_params)
++    if spec.agno_key == "google":
++        api_params = api_params or {}
++        _merge_google_config(constructor_extra, api_params, request_params)
++    max_retries = api_params.get("max_retries") if api_params else None
++    timeout = constructor_extra.get("timeout")
++    if spec.agno_key == "anthropic" and max_retries is not None:
++        api_params.pop("max_retries")
++        client_params = dict(constructor_extra.get("client_params") or kwargs.get("client_params") or {})
++        client_params["max_retries"] = max_retries
++        constructor_extra["client_params"] = client_params
++    elif spec.agno_key == "google" and (max_retries is not None or timeout is not None or request_params):
++        if api_params:
++            api_params.pop("max_retries", None)
++        client_params = dict(constructor_extra.get("client_params") or kwargs.get("client_params") or {})
++        client_params["http_options"] = _google_http_controls(
++            client_params.get("http_options"), max_retries, timeout, request_params
++        )
++        generation_config = constructor_extra.get("generation_config")
++        if generation_config is not None and generation_config.get("http_options") is not None:
++            generation_config["http_options"] = _google_http_controls(
++                generation_config["http_options"], max_retries, timeout, request_params
++            )
++        constructor_extra["client_params"] = client_params
+     kwargs.update(constructor_extra)
+     if api_params:
+         kwargs["request_params"] = api_params
+@@ -925,9 +1028,57 @@
+     )
+ 
+ 
++_TOOL_FLAGS = {"search", "grounding", "url_context", "vertexai_search", "parallel_search", "code_execution", "enable_search"}
++_TOOL_OPTIONS = _TOOL_FLAGS | {
++    "tools", "functions", "tool_choice", "function_call", "parallel_tool_calls",
++    "tool_config", "function_calling_config", "builtin_tools", "built_in_tools",
++    "mcp_servers", "skills", "file_search_store_names", "search_parameters",
++    "web_search_options", "computer", "browser", "retrieval", "function_declarations",
++}
++_REQUEST_CONTAINERS = {
++    "request_params", "extra_body", "generation_config", "generative_model_kwargs", "config", "container",
++    "client_params", "http_options", "generationConfig", "httpOptions",
++}
++
++
++def _without_tool_options(value: Any) -> Any:
++    """Strip only request envelopes, never user content or response schemas."""
++    if isinstance(value, dict):
++        return {
++            key: _without_tool_options(item) if key in _REQUEST_CONTAINERS else item
++            for key, item in value.items()
++            if key not in _TOOL_OPTIONS
++        }
++    # Provider SDK configuration objects (for example GenerateContentConfig)
++    # expose public field access and copy APIs without rebuilding credentials.
++    if hasattr(value, "model_fields_set") and hasattr(value, "model_copy"):
++        updates = {}
++        for key in value.model_fields_set:
++            if key in _TOOL_OPTIONS:
++                updates[key] = False if key in _TOOL_FLAGS else None
++            elif key in _REQUEST_CONTAINERS:
++                updates[key] = _without_tool_options(getattr(value, key))
++        return value.model_copy(update=updates)
++    return value
++
++
++def disable_model_tools(model: Model) -> Model:
++    """Enforce strict no-tools on this model instance, including native tools."""
++    for key in _TOOL_OPTIONS:
++        if hasattr(model, key):
++            setattr(model, key, False if key in _TOOL_FLAGS else None)
++    for key in _REQUEST_CONTAINERS:
++        value = getattr(model, key, None)
++        if value is not None:
++            setattr(model, key, _without_tool_options(value))
++    return model
++
++
+ def create_model(
+     model_config: ModelConfigLike,
+     request_params: dict[str, Any] | None = None,
++    *,
++    strict_no_tools: bool = False,
+ ) -> Model:
+     """Create an Agno model for ``model_config``.
+ 
+@@ -939,18 +1090,28 @@
+     spec, model_id = resolve_provider(model_config)
+ 
+     if spec.kind == "litellm":
+-        return _instantiate_litellm(spec, model_id, model_config, request_params)
+-
+-    try:
+-        return _instantiate_native(spec, model_id, model_config, request_params)
+-    except (ImportError, ModuleNotFoundError) as error:
+-        from ._litellm import is_litellm_available
+-
+-        if is_litellm_available():
++        model = _instantiate_litellm(spec, model_id, model_config, request_params)
++    else:
++        try:
++            model = _instantiate_native(spec, model_id, model_config, request_params)
++        except (ImportError, ModuleNotFoundError) as error:
++            from ._litellm import is_litellm_available
++
++            if not is_litellm_available():
++                raise ModelBackendError(_missing_dependency_message(spec, error)) from error
+             logger.warning(
+                 "Native %s adapter is unavailable (%s); falling back to LiteLLM.",
+                 spec.display,
+                 error,
+             )
+-            return _instantiate_litellm(spec, model_id, model_config, request_params)
+-        raise ModelBackendError(_missing_dependency_message(spec, error)) from error
++            model = _instantiate_litellm(spec, model_id, model_config, request_params)
++    nested = model_config.extra.get("request_params")
++    max_retries = nested.get("max_retries") if isinstance(nested, dict) else None
++    if "max_retries" in model_config.extra:
++        max_retries = model_config.extra["max_retries"]
++    if request_params is not None and "max_retries" in request_params:
++        max_retries = request_params["max_retries"]
++    if max_retries == 0:
++        model.retries = 0
++        model.retry_with_guidance = False
++    return disable_model_tools(model) if strict_no_tools else model
+\ No newline at end of file
+--- a/entari_plugin_llm/response.py
++++ b/entari_plugin_llm/response.py
+@@ -3,7 +3,9 @@
+ from collections.abc import AsyncIterator
+ from typing import Any, Generic, TypeVar, cast
+ 
++from agno.media import Image
+ from agno.run.agent import RunOutput
++from agno.run.base import RunStatus
+ 
+ TOutput = TypeVar("TOutput")
+ 
+@@ -72,6 +74,17 @@
+         return []
+ 
+     @property
++    def images(self) -> list[Image]:
++        """Native response images; callers decide how to prepare and deliver them."""
++        if self._run_output is not None:
++            return self._run_output.images or []
++        return []
++
++    @property
++    def status(self) -> RunStatus | None:
++        return self._run_output.status if self._run_output is not None else None
++
++    @property
+     def metrics(self) -> Any:
+         if self._run_output is not None:
+             return self._run_output.metrics
+@@ -103,4 +116,4 @@
+         *,
+         stopped: bool = False,
+     ) -> "GenericResponse[Any]":
+-        return cls(stream=stream, stopped=stopped)
++        return cls(stream=stream, stopped=stopped)
+\ No newline at end of file
+--- a/entari_plugin_llm/runtime.py
++++ b/entari_plugin_llm/runtime.py
+@@ -4,21 +4,109 @@
+ 
+ import asyncio
+ import json
+-from collections.abc import Callable
++from collections.abc import Awaitable, Callable
++from dataclasses import dataclass
+ from typing import Any
+ 
+ from agno.exceptions import AgentRunException
++from agno.models.base import Model
+ from agno.run.agent import RunOutput
+ from agno.run.requirement import RunRequirement
+-from agno.tools import Function
++from agno.tools import Function, Toolkit
+ from arclet.entari import Session
+ from arclet.letoderea.context import Contexts, generate_contexts
+-from arclet.letoderea.exceptions import ExitState, _ExitException
++from arclet.letoderea.exceptions import ExitState, InnerHandlerException, _ExitException
+ 
+-from .event import LLMToolEvent
++from .config import ScopedModel
++from .event import LLMToolEvent, tools_pub
+ from .sessions import SessionInfo
++from .skills import SkillSelection
+ 
+ ToolExecutors = dict[str, tuple[Callable, Function]]
++ToolRunner = Callable[[RunOutput, ToolExecutors, SessionInfo | None, Session | None, Contexts | None], Awaitable[bool]]
++
++
++@dataclass(frozen=True)
++class RunOptions:
++    """Explicit per-run integration state; never forwarded to a provider."""
++
++    model_config: ScopedModel | None = None
++    tools: list[Function | Toolkit] | None = None
++    executors: ToolExecutors | None = None
++    session: Session | None = None
++    ctx: Contexts | None = None
++    run_tools: ToolRunner | None = None
++    configure_model: Callable[[Model], Model] | None = None
++    skills: list[SkillSelection] | None = None
++    document_skills: bool = False
++    tool_hooks: list[Callable] | None = None
++    tool_call_limit: int | None = None
++    strict_no_tools: bool = False
++
++
++@dataclass(frozen=True)
++class RequirementResult:
++    result: Any = None
++    error: Exception | None = None
++    stop: bool = False
++
++
++async def execute_requirement(
++    requirement: RunRequirement,
++    executors: ToolExecutors,
++    *,
++    llm_session: SessionInfo | None = None,
++    session: Session | None = None,
++    ctx: Contexts | None = None,
++) -> RequirementResult:
++    """Resolve one real external requirement once, preserving cancellation."""
++    if not requirement.needs_external_execution:
++        raise ValueError("Requirement does not need external execution")
++    execution = requirement.tool_execution
++    tool_name = execution.tool_name if execution is not None else None
++    if not tool_name or tool_name not in executors:
++        error = LookupError(f"Tool {tool_name} not found")
++        if execution is not None:
++            execution.tool_call_error = True
++        requirement.set_external_execution_result(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
++        return RequirementResult(error=error)
++
++    execute, function = executors[tool_name]
++    tool_args = execution.tool_args or {}
++    context = Contexts(ctx) if ctx is not None else Contexts()
++    context.update(tool_args)
++    try:
++        context = await generate_contexts(
++            LLMToolEvent(session=session, llm_session=llm_session),
++            supplier=tools_pub.supplier,
++            inherit_ctx=context,
++        )
++        result = await execute(context, tool_args)
++    except _ExitException as exit_result:
++        result = exit_result
++    except Exception as error:
++        if isinstance(error, InnerHandlerException) and error.args and isinstance(error.args[0], Exception):
++            error = error.args[0]
++        execution.tool_call_error = True
++        stop = bool(function.stop_after_tool_call) or (isinstance(error, AgentRunException) and error.stop_execution)
++        execution.stop_after_tool_call = stop
++        requirement.set_external_execution_result(json.dumps({"ok": False, "error": repr(error)}, ensure_ascii=False))
++        return RequirementResult(error=error, stop=stop)
++
++    stop = bool(function.stop_after_tool_call) or isinstance(result, _ExitException)
++    error = result if isinstance(result, AgentRunException) else None
++    if error is not None:
++        execution.tool_call_error = True
++        stop = stop or error.stop_execution
++    execution.stop_after_tool_call = stop
++    try:
++        serialized = _serialize_result(result)
++    except Exception as error:
++        execution.tool_call_error = True
++        requirement.set_external_execution_result(json.dumps({"ok": False, "error": repr(error)}, ensure_ascii=False))
++        return RequirementResult(error=error, stop=stop)
++    requirement.set_external_execution_result(serialized)
++    return RequirementResult(result=result, error=error, stop=stop)
+ 
+ 
+ async def run_llm_tools(
+@@ -29,42 +117,23 @@
+     ctx: Contexts | None = None,
+ ) -> bool:
+     """Execute paused Entari tools and return whether the Agent should continue."""
+-    stops: list[object] = []
+-    requirements: list[RunRequirement] = [
+-        requirement for requirement in response.active_requirements if requirement.needs_external_execution
++    requirements = [requirement for requirement in response.active_requirements if requirement.needs_external_execution]
++    if not requirements:
++        return False
++    tasks = [
++        asyncio.create_task(
++            execute_requirement(requirement, executors, llm_session=llm_session, session=session, ctx=ctx)
++        )
++        for requirement in requirements
+     ]
+-
+-    async def execute_one(requirement: RunRequirement, context: Contexts) -> None:
+-        execution = requirement.tool_execution
+-        if not execution:
+-            requirement.set_external_execution_result("No tool execution found")
+-            return
+-
+-        tool_name = execution.tool_name
+-        if not tool_name or tool_name not in executors:
+-            requirement.set_external_execution_result(f"Tool {tool_name} not found")
+-            return
+-
+-        tool_args = execution.tool_args or {}
+-        context.update(tool_args)
+-        execute, function = executors[tool_name]
+-        try:
+-            result = await execute(context, tool_args)
+-            requirement.set_external_execution_result(_serialize_result(result))
+-        except Exception as error:
+-            requirement.set_external_execution_result(
+-                json.dumps({"ok": False, "error": repr(error)}, ensure_ascii=False)
+-            )
+-
+-        if function.stop_after_tool_call:
+-            stops.append(requirement)
+-
+-    tool_context = await generate_contexts(
+-        LLMToolEvent(session=session, llm_session=llm_session),
+-        inherit_ctx=ctx,
+-    )
+-    await asyncio.gather(*(execute_one(requirement, tool_context.copy()) for requirement in requirements))
+-    return not stops
++    try:
++        results = await asyncio.gather(*tasks)
++    except BaseException:
++        for task in tasks:
++            task.cancel()
++        await asyncio.gather(*tasks, return_exceptions=True)
++        raise
++    return not any(result.stop for result in results)
+ 
+ 
+ def _serialize_result(result: Any) -> str:
+@@ -72,7 +141,7 @@
+         data = "已结束对话" if result is ExitState.stop else "Tool requested to stop the agent run"
+         return json.dumps({"ok": True, "data": data}, ensure_ascii=False)
+     if isinstance(result, _ExitException):
+-        if result.args[1]:
++        if len(result.args) > 1 and result.args[1]:
+             return json.dumps(
+                 {"ok": False, "error": f"Tool requested to stop the agent run with message: {result.args[1]}"},
+                 ensure_ascii=False,
+@@ -82,4 +151,4 @@
+         return json.dumps({"ok": False, "error": f"AgentRunException: {result}"}, ensure_ascii=False)
+     if isinstance(result, (str, int, float, bool, list, dict, type(None))):
+         return json.dumps({"ok": True, "data": result}, ensure_ascii=False)
+-    return json.dumps({"ok": True, "data": str(result)}, ensure_ascii=False)
++    return json.dumps({"ok": True, "data": str(result)}, ensure_ascii=False)
+\ No newline at end of file
+--- a/entari_plugin_llm/service.py
++++ b/entari_plugin_llm/service.py
+@@ -1,3 +1,4 @@
++import asyncio
+ import time
+ from collections.abc import AsyncGenerator, AsyncIterator
+ from contextlib import aclosing
+@@ -8,6 +9,7 @@
+ from agno.models.message import Message
+ from agno.run.agent import RunErrorEvent, RunOutput, RunOutputEvent
+ from agno.run.base import RunStatus
++from agno.tools import Function
+ from arclet.entari import Session, add_service, local_data
+ from arclet.letoderea import Contexts
+ from launart import Launart, Service
+@@ -18,10 +20,10 @@
+ from .history import strip_history_media
+ from .image_memory import remember_image
+ from .memory import build_memory_manager
+-from .model_factory import create_model
++from .model_factory import create_model, disable_model_tools
+ from .pricing import resolve_metrics_cost
+ from .response import GenericResponse
+-from .runtime import ToolExecutors, run_llm_tools
++from .runtime import RunOptions, ToolExecutors, ToolRunner, run_llm_tools
+ from .sessions import AgnoSessionStore, SessionInfo
+ from .skills import apply_skills, resolve_selections
+ from .tools import get_agno_tools
+@@ -70,6 +72,7 @@
+         output: type[TOutput],
+         ignore_user_prompt: bool = False,
+         use_tools: bool = True,
++        runtime: RunOptions | None = None,
+         **kwargs: Any,
+     ) -> GenericResponse[TOutput]: ...
+ 
+@@ -85,6 +88,7 @@
+         output: Literal["json_object"] | dict[str, Any],
+         ignore_user_prompt: bool = False,
+         use_tools: bool = True,
++        runtime: RunOptions | None = None,
+         **kwargs: Any,
+     ) -> GenericResponse[Any]: ...
+ 
+@@ -100,6 +104,7 @@
+         output: None = None,
+         ignore_user_prompt: bool = False,
+         use_tools: bool = True,
++        runtime: RunOptions | None = None,
+         **kwargs: Any,
+     ) -> GenericResponse[None]: ...
+ 
+@@ -114,6 +119,7 @@
+         output: OutputType | None = None,
+         ignore_user_prompt: bool = False,
+         use_tools: bool = True,
++        runtime: RunOptions | None = None,
+         **kwargs: Any,
+     ) -> GenericResponse[Any]:
+         """Generate a stateless LLM response through an Agno Agent."""
+@@ -130,6 +136,7 @@
+             ignore_user_prompt=ignore_user_prompt,
+             use_tools=use_tools,
+             request_params=kwargs,
++            runtime=runtime,
+         )
+ 
+     async def _generate_for_session(
+@@ -143,6 +150,7 @@
+         session: Session | None = None,
+         extra_instructions: list[str] | None = None,
+         allow_silent: bool = False,
++        runtime: RunOptions | None = None,
+     ) -> GenericResponse[None]:
+         """Generate a persisted response for Entari's chat session manager."""
+         return await self._run_agent(
+@@ -159,6 +167,7 @@
+             session=session,
+             extra_instructions=extra_instructions,
+             allow_silent=allow_silent,
++            runtime=runtime,
+         )
+ 
+     async def _run_agent(
+@@ -178,15 +187,28 @@
+         extra_instructions: list[str] | None = None,
+         allow_silent: bool = False,
+         use_tools: bool = True,
++        runtime: RunOptions | None = None,
+     ) -> GenericResponse[Any]:
+         if output is not None and stream:
+             raise ValueError("output is not supported when stream=True")
+ 
+-        model_config = get_model_config(model)
+-        if use_tools:
++        explicit_runtime = runtime is not None
++        runtime = runtime or RunOptions()
++        session = runtime.session if runtime.session is not None else session
++        ctx = runtime.ctx if runtime.ctx is not None else ctx
++        model_config = runtime.model_config if runtime.model_config is not None else get_model_config(model)
++        tool_runner = runtime.run_tools or run_llm_tools
++        if runtime.strict_no_tools or not use_tools:
++            tools, executors = [], {}
++        elif runtime.tools is not None:
++            tools, executors = list(runtime.tools), dict(runtime.executors or {})
++            external = {tool.name: tool for tool in tools if isinstance(tool, Function) and tool.external_execution}
++            if external.keys() != executors.keys() or any(executors[name][1] is not tool for name, tool in external.items()):
++                raise ValueError("RunOptions.tools and executors must describe the same external functions")
++        elif runtime.executors is not None:
++            raise ValueError("RunOptions.executors requires an explicit tools list")
++        else:
+             tools, executors = get_agno_tools(exclude=None if allow_silent else {"no_reply"})
+-        else:
+-            tools, executors = [], {}
+ 
+         if system is not None:
+             instructions = system
+@@ -206,10 +228,16 @@
+             )
+             instructions = f"{instructions}\n\n{variable_instructions}" if instructions else variable_instructions
+ 
+-        instructions, agent_skills = apply_skills(instructions, resolve_selections(model_config, _conf.skills))
+-
+-        model_request_params = request_params or None
+-        agno_model = create_model(model_config, request_params=model_request_params)
++        selections = [] if runtime.strict_no_tools else runtime.skills
++        if selections is None:
++            selections = resolve_selections(model_config, _conf.skills)
++        instructions, agent_skills = apply_skills(instructions, selections, document_only=runtime.document_skills)
++
++        agno_model = create_model(model_config, request_params=request_params or None, strict_no_tools=runtime.strict_no_tools)
++        if runtime.configure_model is not None:
++            agno_model = runtime.configure_model(agno_model)
++        if runtime.strict_no_tools:
++            agno_model = disable_model_tools(agno_model)
+ 
+         agent_kwargs: dict[str, Any] = {
+             "id": self.id,
+@@ -218,6 +246,12 @@
+             "tools": tools,
+             "markdown": False,
+         }
++        if explicit_runtime:
++            agent_kwargs["telemetry"] = False
++        if runtime.tool_hooks is not None:
++            agent_kwargs["tool_hooks"] = runtime.tool_hooks
++        if runtime.tool_call_limit is not None:
++            agent_kwargs["tool_call_limit"] = runtime.tool_call_limit
+         if agent_skills is not None:
+             agent_kwargs["skills"] = agent_skills
+         if output is not None:
+@@ -236,7 +270,7 @@
+             if _conf.max_tool_calls_from_history is not None:
+                 agent_kwargs["max_tool_calls_from_history"] = _conf.max_tool_calls_from_history
+ 
+-            memory_manager = build_memory_manager(self._db, _conf.memory)
++            memory_manager = None if runtime.strict_no_tools else build_memory_manager(self._db, _conf.memory)
+             if memory_manager is not None:
+                 agent_kwargs["memory_manager"] = memory_manager
+                 if _conf.memory.mode == "agentic":
+@@ -244,18 +278,22 @@
+                 else:
+                     agent_kwargs["update_memory_on_run"] = True
+ 
+-        if _conf.strip_history_media:
++        # Stateless runs keep pixels through external-tool pauses; their media
++        # is never written to the upstream session database.
++        if llm_session is not None and _conf.strip_history_media:
+             agent_kwargs["store_media"] = False
+             agent_kwargs["pre_hooks"] = [strip_history_media]
+ 
+         agent = Agent(**agent_kwargs)
+         if stream:
+             return GenericResponse.from_stream(
+-                self._stream_agent(agent, message, executors, llm_session, session, ctx, model_config)
++                self._stream_agent(agent, message, executors, llm_session, session, ctx, model_config, tool_runner)
+             )
+ 
+         response = await agent.arun(message)
+-        while await self._should_continue(response, executors, llm_session, session, ctx, model_config):
++        while await self._should_continue(
++            response, executors, llm_session, session, ctx, model_config, tool_runner, agno_model.tool_message_role
++        ):
+             response = await agent.acontinue_run(run_response=response, requirements=response.requirements)
+         return GenericResponse.from_run_output(
+             response, structured=output is not None, stopped=response.is_paused or response.is_cancelled
+@@ -269,13 +307,45 @@
+         session: Session | None,
+         ctx: Contexts | None,
+         model_config: ScopedModel,
++        tool_runner: ToolRunner = run_llm_tools,
++        tool_message_role: str = "tool",
+     ) -> bool:
++        if response.is_cancelled:
++            raise asyncio.CancelledError(str(response.content or "Agno agent run cancelled"))
+         if response.status is RunStatus.error:
+             raise RuntimeError(str(response.content or "Agno agent run failed"))
+         self._track_usage(response, model_config)
+         if not response.is_paused:
+             return False
+-        return await run_llm_tools(response, executors, llm_session, session, ctx)
++        should_continue = await tool_runner(response, executors, llm_session, session, ctx)
++        if not should_continue:
++            self._settle_tool_messages(response, tool_message_role)
++        return should_continue
++
++    @staticmethod
++    def _settle_tool_messages(response: RunOutput, role: str) -> None:
++        """Expose resolved tool outcomes even when policy forbids another model call."""
++        messages = response.messages
++        if messages is None:
++            messages = response.messages = []
++        recorded = {message.tool_call_id for message in messages if message.tool_call_id}
++        for requirement in response.requirements or []:
++            execution = requirement.tool_execution
++            if requirement.external_execution_result is None or execution is None:
++                continue
++            if execution.tool_call_id and execution.tool_call_id in recorded:
++                continue
++            messages.append(Message(
++                role=role,
++                content=requirement.external_execution_result,
++                tool_call_id=execution.tool_call_id,
++                tool_name=execution.tool_name,
++                tool_args=execution.tool_args,
++                tool_call_error=execution.tool_call_error,
++                stop_after_tool_call=execution.stop_after_tool_call,
++            ))
++            if execution.tool_call_id:
++                recorded.add(execution.tool_call_id)
+ 
+     def _track_usage(self, response: RunOutput, model_config: ScopedModel) -> None:
+         """Accumulate tokens and cost from Agno's native ``RunOutput.metrics``.
+@@ -324,6 +394,7 @@
+         session: Session | None,
+         ctx: Contexts | None,
+         model_config: ScopedModel,
++        tool_runner: ToolRunner = run_llm_tools,
+     ) -> AsyncIterator[RunOutputEvent | RunOutput]:
+         stream = cast(
+             AsyncGenerator[RunOutputEvent | RunOutput, None],
+@@ -345,7 +416,9 @@
+                 raise RuntimeError(str(error.content or "Agno agent run failed"))
+             if response is None:
+                 raise RuntimeError("Agno stream ended without a run output")
+-            if not await self._should_continue(response, executors, llm_session, session, ctx, model_config):
++            if not await self._should_continue(
++                response, executors, llm_session, session, ctx, model_config, tool_runner, agent.model.tool_message_role
++            ):
+                 yield response
+                 return
+ 
+@@ -379,7 +452,10 @@
+                 {"type": "image_url", "image_url": {"url": url}},
+             ],
+         )
+-        response = await self.generate([message], system=system, model=model_config.name, use_tools=False)
++        response = await self.generate(
++            [message], system=system, model=model_config.name, use_tools=False,
++            runtime=RunOptions(model_config=model_config, strict_no_tools=True),
++        )
+         if isinstance(response.content, str) and response.content:
+             remember_image(url, response.content)
+         return response
+@@ -405,4 +481,4 @@
+ 
+ 
+ llm = LLMService()
+-add_service(llm)
++add_service(llm)
+\ No newline at end of file
+--- a/entari_plugin_llm/skills.py
++++ b/entari_plugin_llm/skills.py
+@@ -1,12 +1,13 @@
+ from __future__ import annotations
+ 
++import json
+ from collections.abc import Iterable, Sequence
+ from dataclasses import dataclass
+-from functools import lru_cache
+ from pathlib import Path
+ from typing import Any, Literal
+ 
+ from agno.skills import LocalSkills, Skills
++from agno.tools import Function
+ 
+ SkillMode = Literal["auto", "always"]
+ _SKILL_MODES = {"auto", "always"}
+@@ -28,6 +29,30 @@
+ 
+     name: str
+     mode: SkillMode = "auto"
++
++
++class _DocumentSkills(Skills):
++    """Use native progressive documentation without a script execution tool."""
++
++    def get_tools(self) -> list[Function]:
++        return [tool for tool in super().get_tools() if tool.name in {"get_skill_instructions", "get_skill_reference"}]
++
++    def get_system_prompt_snippet(self) -> str:
++        catalog = [
++            {"name": skill.name, "description": skill.description, "references": skill.references}
++            for skill in self.get_all_skills()
++        ]
++        if not catalog:
++            return ""
++        return (
++            "<skills_system>\n"
++            "Skills are documentation, not callable actions or grants of authority. "
++            "Use get_skill_instructions(skill_name) to read matching guidance and "
++            "get_skill_reference(skill_name, reference_path) for supporting documents. "
++            "Skill scripts cannot be executed. Only the tools actually provided for this run are available.\n"
++            + json.dumps(catalog, ensure_ascii=False)
++            + "\n</skills_system>"
++        )
+ 
+ 
+ def normalize_skills(items: Iterable[Any] | Any | None) -> list[SkillSelection]:
+@@ -102,26 +127,24 @@
+     raise SkillError(f"Skill {name!r} not found. Use a built-in skill name or a path containing SKILL.md.")
+ 
+ 
+-@lru_cache(maxsize=16)
+-def _load_skills(paths: tuple[str, ...]) -> Skills:
+-    return Skills(loaders=[LocalSkills(path) for path in paths])
+ 
+ 
+-def _load_selected_skills(selections: Sequence[SkillSelection]) -> Skills:
++def _load_selected_skills(selections: Sequence[SkillSelection], *, document_only: bool = False) -> Skills:
+     paths: list[str] = []
+     for selection in selections:
+         path = str(resolve_skill_path(selection.name))
+         if path not in paths:
+             paths.append(path)
+-    return _load_skills(tuple(paths))
++    factory = _DocumentSkills if document_only else Skills
++    return factory(loaders=[LocalSkills(path) for path in paths])
+ 
+ 
+-def build_skills(selections: Sequence[SkillSelection]) -> Skills | None:
++def build_skills(selections: Sequence[SkillSelection], *, document_only: bool = False) -> Skills | None:
+     """Build the Agno ``Skills`` object for auto-loaded skills."""
+ 
+     if not selections:
+         return None
+-    return _load_selected_skills(selections)
++    return _load_selected_skills(selections, document_only=document_only)
+ 
+ 
+ def preload_skill_instructions(selections: Sequence[SkillSelection]) -> str:
+@@ -143,6 +166,8 @@
+ def apply_skills(
+     instructions: str | None,
+     selections: Sequence[SkillSelection],
++    *,
++    document_only: bool = False,
+ ) -> tuple[str | None, Skills | None]:
+     """Apply skill selections to an agent's instructions and tools."""
+ 
+@@ -151,7 +176,7 @@
+         instructions = f"{instructions}\n\n{preload}" if instructions else preload
+ 
+     auto = [selection for selection in selections if selection.mode == "auto"]
+-    return instructions, build_skills(auto)
++    return instructions, build_skills(auto, document_only=document_only)
+ 
+ 
+ __all__ = [
+@@ -164,4 +189,4 @@
+     "preload_skill_instructions",
+     "resolve_selections",
+     "resolve_skill_path",
+-]
++]
+\ No newline at end of file
+--- a/entari_plugin_llm/tools.py
++++ b/entari_plugin_llm/tools.py
+@@ -6,6 +6,7 @@
+ handles DI and lifecycle.
+ """
+ 
++import asyncio
+ import importlib
+ import inspect
+ from collections.abc import Awaitable, Callable, Iterable
+@@ -262,7 +263,9 @@
+             )
+ 
+         def dispose_tool(sub: Subscriber):
+-            available_functions.pop(sub.id, None)
++            current = available_functions.get(sub.id)
++            if current is not None and current.subscriber is sub:
++                available_functions.pop(sub.id, None)
+ 
+         subscriber._attach_disposes(dispose_tool)
+         available_functions[subscriber.id] = RegisteredTool(subscriber, function, plugin_id, plg)  # type: ignore
+@@ -317,11 +320,16 @@
+     return True
+ 
+ 
+-def get_agno_tools(exclude: set[str] | None = None) -> tuple[list[Toolkit | Function], ToolExecutors]:
++def get_agno_tools(
++    exclude: set[str] | None = None,
++    *,
++    registered: Iterable[RegisteredTool] | None = None,
++    include_configured: bool = True,
++) -> tuple[list[Toolkit | Function], ToolExecutors]:
+     excluded = exclude or set()
+     tools: list[Toolkit | Function] = []
+     tool_owners: dict[str, str] = {}
+-    for path, toolkit_type in agno_tool_types.items():
++    for path, toolkit_type in (agno_tool_types.items() if include_configured else ()):
+         config = _conf.tools[path]
+         options = {key: value for key, value in config.items() if not key.startswith("$")}
+ 
+@@ -349,17 +357,20 @@
+         tools.append(toolkit)
+ 
+     guards = {}
+-    for path, config in _conf.tools.items():
++    for path, config in (_conf.tools.items() if include_configured else ()):
+         if not path.startswith(("$", "agno.")):
+             plg = plugin.find_plugin(path)
+             guards[plg.id if plg else path] = make_call_guard(path, config.get("$call_limit"))
+ 
+     executors: dict[str, tuple[Callable, Function]] = {}
+-    for registered in available_functions.values():
+-        if registered.owner is not None and not registered.owner.is_available:
++    selected = tuple(available_functions.values()) if registered is None else tuple(registered)
++    for registered in selected:
++        if available_functions.get(registered.subscriber.id) is not registered:
++            continue
++        if not registered.subscriber.available or (registered.owner is not None and not registered.owner.is_available):
+             continue
+         # A removed tool configuration must not unload a plugin used elsewhere.
+-        if registered.plugin_id in _configured_tool_plugins and registered.plugin_id not in guards:
++        if include_configured and registered.plugin_id in _configured_tool_plugins and registered.plugin_id not in guards:
+             continue
+ 
+         name = registered.function.name
+@@ -372,12 +383,24 @@
+         fn = registered.function.model_copy()
+         guard = guards.get(registered.plugin_id)
+ 
+-        async def execute(context, tool_args, sub=registered.subscriber, check=guard, tool_name=name):
++        async def execute(context, tool_args, binding=registered, check=guard, tool_name=name):
++            if available_functions.get(binding.subscriber.id) is not binding:
++                raise AgentRunException(f"Tool {tool_name} registration changed; start a new run")
++            if not binding.subscriber.available or (binding.owner is not None and not binding.owner.is_available):
++                raise AgentRunException(f"Tool {tool_name} owner is no longer active")
+             if check is not None:
+                 check()
+             logger.debug(f"Calling tool: {tool_name} with args: {tool_args}")
+-            return await sub.handle(context, inner=True)
++            task = asyncio.current_task()
++            tracked = task is not None and task not in binding.subscriber._tasks
++            if tracked:
++                binding.subscriber._tasks.add(task)
++            try:
++                return await binding.subscriber.handle(context, inner=True)
++            finally:
++                if tracked:
++                    binding.subscriber._tasks.discard(task)
+ 
+         executors[name] = (execute, fn)
+         tools.append(fn)
+-    return tools, executors
++    return tools, executors
+\ No newline at end of file

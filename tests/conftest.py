@@ -1,5 +1,11 @@
 """Keep Entari effect cleanup on each test's active asyncio loop."""
 
+import os
+
+# This entire test process is offline; Agno otherwise phones its telemetry API
+# independently of the model SDK transport, even on successful mock responses.
+os.environ["AGNO_TELEMETRY"] = "false"
+
 from typing import cast
 import asyncio
 from collections.abc import AsyncIterator

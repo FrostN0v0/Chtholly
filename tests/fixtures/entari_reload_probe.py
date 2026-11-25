@@ -27,6 +27,8 @@ SCENARIOS = (
     "subtree",
     "replacement",
     "service",
+    "service-waiters",
+    "scheduler",
     "fragments",
     "bindings",
     "niche",
@@ -417,9 +419,11 @@ async def service_reload(app) -> None:
         await asyncio.wait_for(current.status.wait_for("blocking"), 10)
         assert await asyncio.wait_for(current.ask("recovered"), 5) == "v2:recovered"
         await assert_behavior({"probe": "v2"})
+        launch = manager.tasks["probe.echo"]
+        launch.cancel()
+        await asyncio.gather(launch, return_exceptions=True)
         write_plugin("reload_service.py", service_source("v3"))
-        assert await reload_plugin("reload_service")
-        await asyncio.wait_for(current.closed.wait(), 5)
+        assert await asyncio.wait_for(reload_plugin("reload_service"), 5)
         previous = current
         current = cast(EchoService, manager.get_component("probe.echo"))
         assert current is not previous
@@ -438,6 +442,76 @@ async def service_reload(app) -> None:
         await assert_behavior({"probe": None})
     finally:
         await stop_manager(manager, running)
+
+
+async def service_waiter_cancellation() -> None:
+    from arclet.entari.plugin.service import ServiceWaiters
+
+    waiters = ServiceWaiters()
+    interrupted = asyncio.create_task(waiters.wait_for("probe.ready"))
+    surviving = asyncio.create_task(waiters.wait_for("probe.ready"))
+    next_generation = None
+    try:
+        await asyncio.sleep(0)
+        interrupted.cancel()
+        await asyncio.gather(interrupted, return_exceptions=True)
+        assert not surviving.done(), "One caller cancelled another caller's readiness wait"
+        waiters.assign("probe.ready")
+        await asyncio.wait_for(surviving, 2)
+        waiters.assign("probe.ready")
+        waiters.clear("probe.ready")
+        next_generation = asyncio.create_task(waiters.wait_for("probe.ready"))
+        await asyncio.sleep(0)
+        assert not next_generation.done(), "Retired readiness leaked into the next generation"
+        waiters.assign("probe.ready")
+        await asyncio.wait_for(next_generation, 2)
+    finally:
+        tasks = [task for task in (interrupted, surviving, next_generation) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def scheduler_retirement() -> None:
+    from datetime import timedelta
+
+    from arclet.entari.scheduler import Scheduler
+
+    scheduler = Scheduler()
+    obsolete_fired = asyncio.Event()
+    current_fired = asyncio.Event()
+    deadlines = iter((timedelta(seconds=-1), timedelta(days=1)))
+
+    async def obsolete():
+        obsolete_fired.set()
+
+    async def current():
+        current_fired.set()
+
+    obsolete_sub = scheduler.schedule(lambda: next(deadlines, timedelta(days=1)))(obsolete)
+    retired = scheduler.tasks[obsolete_sub.id]
+    retired.start(scheduler.queue)
+    fetch = asyncio.create_task(scheduler.fetch())
+    current_sub = None
+    try:
+        advanced = asyncio.Event()
+        asyncio.get_running_loop().call_later(0, advanced.set)
+        await advanced.wait()
+        await asyncio.sleep(0)
+        assert not obsolete_fired.is_set(), "Rescheduling left the obsolete deadline active"
+        obsolete_sub.dispose()
+        scheduler.queue.put_nowait(retired)
+        scheduler.queue.put_nowait(retired)
+        current_sub = scheduler.schedule(lambda: timedelta(days=1))(current)
+        scheduler.queue.put_nowait(scheduler.tasks[current_sub.id])
+        await asyncio.wait_for(current_fired.wait(), 2)
+        assert not obsolete_fired.is_set(), "A retired subscriber executed a queued timer"
+    finally:
+        fetch.cancel()
+        await asyncio.gather(fetch, return_exceptions=True)
+        obsolete_sub.dispose()
+        if current_sub is not None:
+            current_sub.dispose()
 
 
 async def subtree_reload() -> None:
@@ -986,6 +1060,10 @@ async def run(scenario: str, config_path: Path) -> None:
         await replacement()
     elif scenario == "service":
         await service_reload(app)
+    elif scenario == "service-waiters":
+        await service_waiter_cancellation()
+    elif scenario == "scheduler":
+        await scheduler_retirement()
     elif scenario == "fragments":
         await fragment_reload()
     elif scenario == "bindings":

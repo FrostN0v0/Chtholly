@@ -6,14 +6,9 @@ import os
 import sys
 from copy import deepcopy
 import json
-from types import SimpleNamespace
-from typing import Any
 import asyncio
-from hashlib import sha256
 from pathlib import Path
-from functools import partial
 from contextlib import contextmanager
-from dataclasses import field
 
 import pytest
 
@@ -68,7 +63,7 @@ def respond():
 """
 
 
-def bootstrap(*, yaml_comments: bool = False):
+def bootstrap(*, yaml_comments: bool = False, external: bool = False):
     from arclet.entari import Entari
 
     config = {
@@ -89,12 +84,17 @@ def bootstrap(*, yaml_comments: bool = False):
             "workshop_echo": {"message": "workshop-stable"},
             "workshop_idle": {"$optional": True},
             "llm": {"$optional": True},
-            "llm_chat": {"$optional": True, "companion_daily_contacts": 1},
+            "llm_chat": {"$optional": True, "proactive_contact": {"daily_limit": 1}},
             "webui_sso": {"$optional": True},
             "webui_config_apply": {"$optional": True},
             "plugins.webui_config_apply": {},
         },
     }
+    if external:
+        directory = Path("plugin-config")
+        directory.mkdir()
+        (directory / "probe.json").write_text(json.dumps(config["plugins"].pop("probe")), encoding="utf-8")
+        config["plugins"]["$files"] = [str(directory.resolve())]
     config_path = Path("entari.yml" if yaml_comments else "entari.json")
     if yaml_comments:
         from io import StringIO
@@ -139,170 +139,125 @@ notes: | # Keep the multiline documentation
 
 @contextmanager
 def model_environment():
-    from arclet.entari import BasicConfModel
-    from arclet.entari.config import EntariConfig, config_model_validate
+    from arclet.entari.config import EntariConfig
+    from entari_plugin_webui.services import config_service
+    from utils.webui_config_core.native_save import install_save_guard
+    from plugins.webui_config_apply.saving import ConfigSaver
 
-    from plugins.webui_config_apply import saving
-    from plugins.webui_config_apply.model_reload import ModelReloadBindings, prepare_model_reload
-
-    class Model(BasicConfModel):
-        name: str
-        alias: str | None = None
-        api_key: str | None = None
-        base_url: str = "https://api.openai.com/v1"
-        prompt: str = ""
-        extra: dict[str, Any] = field(default_factory=dict)
-
-    class Config(BasicConfModel):
-        api_key: str | None = None
-        base_url: str = "https://api.openai.com/v1"
-        prompt: str = ""
-        models: list[Model] = field(default_factory=list)
-        tools: dict[str, dict[str, Any]] = field(default_factory=dict)
-
-    # ModelReload resolves annotations through the defining module, not this scope.
-    globals()["Model"] = Model
-    path = Path("entari.yml").resolve()
+    path = Path("models.yml").resolve()
     path.write_text(
         'basic:\n  log:\n    level: "info"\nplugins:\n'
         '  llm:\n    models:\n      - name: "old-model"\n'
         '  other:\n    title: "quoted"\n    notes: |\n      first line\n      second line\n    ratio: 0.5\n',
         encoding="utf-8",
     )
-    with pytest.MonkeyPatch.context() as monkeypatch:
-        monkeypatch.setattr(EntariConfig, "instance", EntariConfig.instance)
-        monkeypatch.setattr(EntariConfig, "_inited", False)
-        config = EntariConfig(path, env_vars={})
-        runtime = config_model_validate(Config, {"models": [{"name": "old-model"}]})
-        plug = SimpleNamespace(config=config.plugin["llm"], _is_disposed=False)
-        state_path = Path("state.json").resolve()
-        state_path.write_text(json.dumps({"$default": {"default_model": "old-model"}}), encoding="utf-8")
-        bindings = ModelReloadBindings("llm", plug, runtime, Config, config_model_validate, state_path)
-        monkeypatch.setattr(saving, "prepare_model_reload", partial(prepare_model_reload, bindings=bindings))
-        saver = saving.ConfigSaver(sha256(path.read_bytes()).hexdigest(), restart_available=lambda: False)
-        yield SimpleNamespace(saver=saver, path=path, state_path=state_path, runtime=runtime, monkeypatch=monkeypatch)
+    with pytest.MonkeyPatch.context() as patch:
+        config = EntariConfig(path, env_vars={}, register_instance=False)
+        patch.setattr(EntariConfig, "instance", config)
+        dispose_save = install_save_guard()
+        dispose_etag = config_service.install_etag_provider(lambda cfg: capture_config_set(cfg.path).digest)
+        try:
+            saver = ConfigSaver(capture_config_set(path).digest, restart_available=lambda: False)
+            yield saver, path, patch
+        finally:
+            dispose_etag()
+            dispose_save()
 
 
 async def model_case(case: str, value: object) -> None:
     from arclet.entari.config import EntariConfig
-    from arclet.entari.config.model import ApplyReport
     from entari_plugin_webui.services.config_service import get_etag
+    from utils.webui_config_core import ConfigValidationError
+    from utils.webui_config_core import file_set
+    from plugins.webui_config_apply.saving import SaveError
 
-    from utils.webui_config_core import ConfigValidationError, validate_candidate
-    from plugins.webui_config_apply import saving
-
-    with model_environment() as env:
+    with model_environment() as (saver, path, patch):
+        original = path.read_bytes()
+        inode = path.stat().st_ino
+        running = saver.running_sha256
         if case == "model-save":
-            original_inode = env.path.stat().st_ino
-            report = await env.saver.save_section(
-                "plugins:llm",
-                {"models": [{"name": "new-model"}]},
-                if_match=get_etag(),
-            )
-            assert isinstance(report, ApplyReport)
-            assert report.ok
-            assert report.applied
-            assert not report.errors
-            assert report.changed_plugins == ["llm"]
-            assert env.saver.application_mode == "hot_reload"
-            assert env.saver.last_application["result"] == "applied"
-            assert env.saver.running_sha256 == sha256(env.path.read_bytes()).hexdigest()
-            assert env.path.stat().st_ino == original_inode
-            assert json.loads(env.state_path.read_text())["$default"]["default_model"] == "new-model"
-            assert env.runtime.models[0].name == "new-model"
-            unchanged = env.path.read_bytes()
-            repeated = await env.saver.save_section(
-                "plugins:llm",
-                {"models": [{"name": "new-model"}]},
-                if_match=get_etag(),
-            )
-            assert repeated.ok
-            assert not repeated.applied
-            assert not repeated.errors
-            assert env.path.read_bytes() == unchanged
-            assert env.runtime.models[0].name == "new-model"
+            report = await saver.save_section("plugins:llm", {"models": [{"name": "new-model"}]}, if_match=get_etag())
+            assert report.ok and not report.applied and report.ignored
+            assert saver.application_mode == "restart"
+            assert saver.last_application["result"] == "manual_restart"
+            assert saver.running_sha256 == running
+            assert capture_config_set(path).effective["plugins"]["llm"]["models"][0]["name"] == "new-model"
+            assert b'notes: |' in path.read_bytes()
+            assert path.stat().st_ino == inode
             return
+        if case == "shutdown-stale":
+            newer = original.replace(b"old-model", b"external-model")
+            path.write_bytes(newer)
+            with pytest.raises(file_set.ConfigSetConflict):
+                EntariConfig.instance.save()
+            assert path.read_bytes() == newer
+            return
+        if case in {"apply-cancel", "apply-error"}:
+            from plugins.webui_config_apply import saving
 
-        original = env.path.read_bytes()
-        inode = env.path.stat().st_ino
-        running = env.saver.running_sha256
-        if case == "state-rollback":
-            env.state_path.write_bytes(b"{unreadable-state")
-            with pytest.raises(ConfigValidationError) as caught:
-                await env.saver.save_section(
-                    "plugins:llm",
-                    {"models": [{"name": "new-model"}]},
-                    if_match=get_etag(),
-                )
-            assert caught.value.code == "model_state_failed"
-            assert "unreadable-state" not in str(caught.value)
-            assert env.state_path.read_bytes() == b"{unreadable-state"
-        elif case == "close-rollback":
-            state = env.state_path.read_bytes()
-            original_open = Path.open
-            fail_close = True
+            entered = asyncio.Event()
 
-            @contextmanager
-            def closing_failure(stream):
-                with stream:
-                    yield stream
-                raise OSError("fixture close failure")
+            async def interrupted_apply(*_args, **_kwargs):
+                entered.set()
+                if case == "apply-error":
+                    raise RuntimeError("isolated native apply failure")
+                await asyncio.Future()
 
-            def open_file(path, mode="r", *args, **kwargs):
-                nonlocal fail_close
-                stream = original_open(path, mode, *args, **kwargs)
-                if path == env.path and mode == "r+b" and fail_close:
-                    fail_close = False
-                    return closing_failure(stream)
-                return stream
+            patch.setattr(saving, "post", interrupted_apply)
+            desired = deepcopy(EntariConfig.instance.plugin["other"])
+            desired["title"] = "saved-candidate"
+            task = asyncio.create_task(saver.save_section("plugins:other", desired, if_match=get_etag()))
+            await asyncio.wait_for(entered.wait(), 10)
+            if case == "apply-cancel":
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            else:
+                with pytest.raises(SaveError):
+                    await task
+            saved = path.read_bytes()
+            assert saved != original
+            assert capture_config_set(path).effective["plugins"]["other"]["title"] == "saved-candidate"
+            assert EntariConfig.instance.plugin["other"]["title"] == "quoted"
+            assert saver.running_sha256 is None
+            with pytest.raises(file_set.ConfigSetConflict):
+                EntariConfig.instance.save()
+            assert path.read_bytes() == saved
+            return
+        if case == "write-rollback":
+            original_write = file_set._write_inplace
+            fail = True
 
-            env.monkeypatch.setattr(Path, "open", open_file)
-            with pytest.raises(saving.SaveError):
-                await env.saver.save_section(
-                    "plugins:llm",
-                    {"models": [{"name": "new-model"}]},
-                    if_match=get_etag(),
-                )
-            assert fail_close is False
-            assert env.state_path.read_bytes() == state
+            def failed_write(*args, **kwargs):
+                nonlocal fail
+                result = original_write(*args, **kwargs)
+                if fail:
+                    fail = False
+                    raise OSError("isolated write failure")
+                return result
+
+            patch.setattr(file_set, "_write_inplace", failed_write)
+            with pytest.raises(SaveError):
+                await saver.save_section("plugins:llm", {"models": [{"name": "new-model"}]}, if_match=get_etag())
         elif case == "invalid-budget":
-            with pytest.raises(ConfigValidationError) as caught:
-                await env.saver.save_section(
-                    "plugins:llm_chat",
-                    {"companion_daily_contacts": value},
-                    if_match=get_etag(),
-                )
-            assert caught.value.path == "config.plugins.llm_chat.companion_daily_contacts"
-            assert "llm_chat" not in EntariConfig.instance.plugin
+            with pytest.raises(ConfigValidationError):
+                await saver.save_section("plugins:llm_chat", {"proactive_contact": {"daily_limit": value}}, if_match=get_etag())
         elif case == "operator-budget":
-            env.saver.restart_available = lambda: True
-            chosen = {
-                "companion_daily_contacts": 96,
-                "companion_daily_reflections": 48,
-                "companion_reflection_interval_minutes": 15,
-            }
+            chosen = {"proactive_contact": {"daily_limit": 96, "review": {"daily_limit": 48, "interval_minutes": 15}}}
             desired = deepcopy(EntariConfig.instance.plugin)
             desired["llm_chat"] = chosen
-            # No llm_chat plugin is loaded here: a foundational entry deliberately
-            # makes this a restart save instead of attempting an unrelated import.
             desired["server"] = {"host": "127.0.0.1", "port": 0}
-            report = await env.saver.save_section("plugins", desired, if_match=get_etag())
-            assert report.ok
-            assert not report.applied
-            assert report.ignored
-            assert validate_candidate(env.path.read_bytes(), {})["plugins"]["llm_chat"] == chosen
-            assert env.saver.application_mode == "restart"
-            assert env.saver.last_application["result"] == "pending"
-            assert env.saver.last_application["mode"] == "restart"
-            assert env.saver.running_sha256 == running
-            assert env.runtime.models[0].name == "old-model"
+            report = await saver.save_section("plugins", desired, if_match=get_etag())
+            assert report.ok and not report.applied
+            assert saver.last_application["result"] == "manual_restart"
+            assert saver.running_sha256 == running
+            assert capture_config_set(path).effective["plugins"]["llm_chat"] == chosen
             return
         else:
             raise AssertionError(f"Unknown model scenario: {case}")
-        assert env.path.read_bytes() == original
-        assert env.path.stat().st_ino == inode
-        assert env.saver.running_sha256 == running
-        assert env.runtime.models[0].name == "old-model"
+        assert path.read_bytes() == original
+        assert path.stat().st_ino == inode
+        assert saver.running_sha256 == running
 
 
 async def native_case(case: str) -> None:
@@ -319,7 +274,7 @@ async def native_case(case: str) -> None:
     path = EntariConfig.instance.path
     initial = path.read_bytes()
     initial_inode = path.stat().st_ino
-    initial_digest = sha256(initial).hexdigest()
+    initial_digest = capture_config_set(path).digest
     set_local_mode(False)
     cookie = _session_store.create(ip="isolated protected-save consumer")
     dispose = install_api(app, initial_digest)
@@ -374,14 +329,61 @@ async def native_case(case: str) -> None:
                 stale = await save("plugins:probe", {"message": "stale"}, headers={"If-Match": etag})
                 assert stale.status_code == 409, stale.text
                 assert await command.execute("protected_save_probe") == "accepted|1"
+            elif case in {"native-external", "native-external-shutdown", "native-external-read"}:
+                external_path = path.parent / "plugin-config" / "probe.json"
+                previous = config_service.get_etag()
+                response = await save("plugins:probe", {"message": "external-saved"})
+                assert response.status_code == 200, response.text
+                assert response.json()["apply"]["ok"], response.text
+                assert path.read_bytes() == initial
+                assert json.loads(external_path.read_bytes())["message"] == "external-saved"
+                assert await command.execute("protected_save_probe") == "external-saved|1"
+                assert config_service.get_etag() != previous
+                response = await save("plugins:probe", {"message": "stale"}, headers={"If-Match": previous})
+                assert response.status_code == 409, response.text
+                current = await status()
+                assert current["saved_sha256"] == capture_config_set(path).digest
+                assert current["in_sync"] is True
+                if case == "native-external-read":
+                    external_path.write_text(json.dumps({"message": "third-party", "retries": 7}), encoding="utf-8")
+                    assert config_service.get_section("plugins:probe")["message"] == "external-saved"
+                    response = await client.get("/api/config/plugins:probe")
+                    assert response.status_code == 200, response.text
+                    view = response.json()
+                    assert view["data"] == {"message": "third-party", "retries": 7}
+                    assert view["defaults"]["retries"] == 7
+                    assert view["etag"] == capture_config_set(path).digest
+                    view["data"]["message"] = "after-read"
+                    response = await save("plugins:probe", view["data"], headers={"If-Match": view["etag"]})
+                    assert response.status_code == 200, response.text
+                    assert await command.execute("protected_save_probe") == "after-read|7"
+                    assert json.loads(external_path.read_bytes()) == {"message": "after-read", "retries": 7}
+                    assert path.read_bytes() == initial
+                if case == "native-external-shutdown":
+                    from utils.webui_config_core.file_set import ConfigSetConflict
+                    from utils.webui_config_core.native_save import install_save_guard
+
+                    release_guard = install_save_guard()
+                    try:
+                        release_guard()  # Cleanup precedes Entari's final instance.save.
+                        newer = external_path.read_bytes().replace(b"external-saved", b"third-party")
+                        external_path.write_bytes(newer)
+                        with pytest.raises(ConfigSetConflict):
+                            EntariConfig.instance.save()
+                        assert external_path.read_bytes() == newer
+                        assert path.read_bytes() == initial
+                    finally:
+                        release_guard()
             elif case == "native-bool-number":
                 before = config_service.get_section("plugins:llm_chat")
-                assert type(before["companion_daily_contacts"]) is int
-                assert before["companion_daily_contacts"] == 1
-                response = await save("plugins:llm_chat", {**before, "companion_daily_contacts": True})
+                assert type(before["proactive_contact"]["daily_limit"]) is int
+                assert before["proactive_contact"]["daily_limit"] == 1
+                response = await save("plugins:llm_chat", {**before, "proactive_contact": {"daily_limit": True}})
                 assert response.status_code == 400, response.text
+                assert response.json()["config_path"] == "config.plugins.llm_chat.proactive_contact.daily_limit"
+                assert os.environ["NATIVE_SAVE_KEY"] not in response.text
                 await unchanged()
-                assert type(config_service.get_section("plugins:llm_chat")["companion_daily_contacts"]) is int
+                assert type(config_service.get_section("plugins:llm_chat")["proactive_contact"]["daily_limit"]) is int
             elif case == "native-yaml-comments":
                 from ruamel.yaml import YAML
 
@@ -479,7 +481,7 @@ async def native_case(case: str) -> None:
                     assert during["last_application"]["result"] == "applying", during
                     assert during["last_application"]["mode"] == "hot_reload", during
                     assert during["running_sha256"] == initial_digest
-                    assert during["saved_sha256"] == sha256(path.read_bytes()).hexdigest()
+                    assert during["saved_sha256"] == capture_config_set(path).digest
                     assert during["last_application"]["candidate_sha256"] == during["saved_sha256"]
                     assert during["in_sync"] is False
                     assert await command.execute("protected_save_probe") == "initial|1"
@@ -499,7 +501,7 @@ async def native_case(case: str) -> None:
                 current = await status()
                 assert current["last_application"]["result"] == "applied"
                 assert current["in_sync"] is True
-                assert current["running_sha256"] == sha256(path.read_bytes()).hexdigest()
+                assert current["running_sha256"] == capture_config_set(path).digest
             elif case == "native-partial-candidate":
                 original_plugins = json.loads(initial.decode("utf-8"))["plugins"]
                 desired = deepcopy(original_plugins)
@@ -526,20 +528,20 @@ async def native_case(case: str) -> None:
                 assert current["last_application"]["mode"] == "hot_reload"
                 assert current["running_sha256"] is None
                 assert current["in_sync"] is False
-                assert current["saved_sha256"] == sha256(candidate).hexdigest()
+                assert current["saved_sha256"] == capture_config_set(path).digest
                 assert current["last_application"]["candidate_sha256"] == current["saved_sha256"]
                 assert current["available"] is False
                 restored = await save("plugins", original_plugins)
-                assert restored.status_code == 503, restored.text
-                assert restored.json()["code"] == "helper_unavailable", restored.text
-                assert path.read_bytes() == candidate
+                assert restored.status_code == 200, restored.text
+                assert restored.json()["apply"]["applied"] is False
+                assert json.loads(path.read_bytes())["plugins"]["probe"]["message"] == "initial"
                 assert path.stat().st_ino == initial_inode
                 assert await command.execute("disposable_save_probe") == "partial-accepted"
                 assert await command.execute("protected_save_probe") == "initial|1"
                 current = await status()
                 assert current["running_sha256"] is None
                 assert current["in_sync"] is False
-                assert current["last_application"]["result"] == "failed"
+                assert current["last_application"]["result"] == "manual_restart"
             elif case == "native-failed-candidate":
                 response = await save("probe", {"message": "reject"}, plugin_route=True)
                 assert response.status_code == 200, response.text
@@ -556,7 +558,7 @@ async def native_case(case: str) -> None:
                 current = await status()
                 assert current["last_application"]["result"] == "failed"
                 assert current["running_sha256"] == initial_digest
-                assert current["saved_sha256"] == sha256(path.read_bytes()).hexdigest() != initial_digest
+                assert current["saved_sha256"] == capture_config_set(path).digest != initial_digest
                 assert current["last_application"]["candidate_sha256"] == current["saved_sha256"]
                 assert current["in_sync"] is False
             elif case == "native-protected-lifecycle":
@@ -665,7 +667,7 @@ async def main() -> None:
     manager = it(Launart)
     running = None
     try:
-        app = bootstrap(yaml_comments=case == "native-yaml-comments")
+        app = bootstrap(yaml_comments=case == "native-yaml-comments", external=case.startswith("native-external"))
         manager.add_component(AiohttpClientService())
         # add_component invokes Entari.ensure_manager, which loads every
         # configured plugin in native order and installs the plugin manager.
@@ -708,4 +710,5 @@ async def main() -> None:
 
 if __name__ == "__main__":
     sys.path.insert(0, sys.argv[1])
+    from utils.webui_config_core.file_set import capture_config_set
     asyncio.run(main())

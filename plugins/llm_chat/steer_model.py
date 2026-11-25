@@ -8,8 +8,11 @@ from collections.abc import Callable, Awaitable
 
 from agno.models.message import Message
 
+from utils.llm_model_core.messages import normalize_model_messages
+
 from .steering import SteeringState, current_steering
 from .context_builder import estimate_tokens
+from .core.model_messages import project_model_messages
 from .core.tool_trace import current_tool_trace, current_tool_execution_ref
 from .model_audit_runtime import current_model_audit
 from .native_image_delivery import discard_pending_native_images
@@ -30,20 +33,16 @@ def steer_request_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
     return parameters
 
 
-async def apply_model_steering(
-    messages: list[Message],
-    *,
-    format_messages: Callable[[list[Message]], list[dict[str, Any]]] | None = None,
-) -> None:
+async def apply_model_steering(messages: list[Message]) -> None:
     state = _request_steering()
     if state is None:
         return
     token = _APPLYING.set(True)
     try:
-        if state.on_request is not None and format_messages is not None:
-            state.on_request(format_messages(messages))
+        if state.on_request is not None:
+            state.on_request(project_model_messages(messages))
         additions = await state.drain()
-        messages.extend(Message.model_validate(message) for message in additions)
+        messages.extend(normalize_model_messages(additions))
         if additions:
             recorder = current_model_audit()
             if recorder is not None:
@@ -61,16 +60,15 @@ async def invoke_with_steering(
     invoke: Callable[..., Awaitable[Any]],
     messages: list[Message],
     *args: Any,
-    format_messages: Callable[[list[Message]], list[dict[str, Any]]],
     **kwargs: Any,
 ) -> Any:
     state = _request_steering()
     if state is None:
         return await invoke(messages, *args, **kwargs)
     while True:
-        await apply_model_steering(messages, format_messages=format_messages)
+        await apply_model_steering(messages)
         if state.applied_revision > 1 and state.request_input_budget > 0:
-            tokens = estimate_tokens(state.request_model_name, format_messages(messages))
+            tokens = estimate_tokens(state.request_model_name, project_model_messages(messages))
             if tokens > state.request_input_budget:
                 recorder = current_model_audit()
                 if recorder is not None:
@@ -97,7 +95,7 @@ async def invoke_with_steering(
         if state.on_request is not None:
             # Companion overflow returns only unapplied sources. Keep this exact
             # candidate if no fitting correction changed the model transcript.
-            await apply_model_steering(messages, format_messages=format_messages)
+            await apply_model_steering(messages)
             if state.application_revision == revision:
                 return response
         # Nothing from this candidate has crossed the external-tool boundary.

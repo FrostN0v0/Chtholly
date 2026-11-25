@@ -22,7 +22,7 @@ def register_read_web_page(
         data = await runtime.get_client().extract(
             url,
             focus=focus,
-            max_chars=runtime.config.web_page_max_chars,
+            max_chars=runtime.config.web.page_max_chars,
         )
         runtime.log_info(f"read_web_page returned {len(data['content'])} characters")
         return data

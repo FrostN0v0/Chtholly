@@ -73,6 +73,7 @@ def collect_inputs(root: Path) -> tuple[dict[str, bytes], str, str]:
     }
     lock_text = lock.decode("utf-8")
     for directory, distribution in (
+        ("launart", "launart"),
         ("webui", "entari_plugin_webui"),
         ("htmlrender", "entari_plugin_htmlrender"),
         ("llm", "entari_plugin_llm"),

@@ -1,0 +1,34 @@
+--- a/src/entari_plugin_webui/services/config_service.py
++++ b/src/entari_plugin_webui/services/config_service.py
+@@ -31,6 +31,7 @@
+ from .schema_presentation import present_schema
+ 
+ _save_lock = asyncio.Lock()
++_etag_providers: list[tuple[object, Callable[[EntariConfig], str]]] = []
+ 
+ 
+ def _unwrap(obj: Any) -> Any:
+@@ -148,7 +149,23 @@
+ 
+ 
++def install_etag_provider(provider: Callable[[EntariConfig], str]) -> Callable[[], None]:
++    """Register an owned source identity without restoring an unloaded predecessor."""
++    registration = (object(), provider)
++    _etag_providers.append(registration)
++
++    def dispose() -> None:
++        for index, current in enumerate(_etag_providers):
++            if current is registration:
++                del _etag_providers[index]
++                return
++
++    return dispose
++
++
+ def compute_etag(cfg: EntariConfig) -> str:
++    if _etag_providers:
++        return _etag_providers[-1][1](cfg)
+     digest = hashlib.sha256()
+     for path in [Path(cfg.path).resolve(), *_extra_files(cfg)]:
+         _hash_path(digest, path)
+     return digest.hexdigest()

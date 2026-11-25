@@ -16,7 +16,7 @@ from utils.companion_core.speech import SpeechGateResult
 from utils.companion_core.dialogue import ambient_deadline
 
 from . import dialogue_store
-from .types import ModeSnapshot
+from .types import ScopePolicySnapshot
 from ..models import ChatScope
 from ..conversation_journal.store import record_admission
 from ..conversation_journal.runtime import admission_sources
@@ -24,7 +24,7 @@ from ..conversation_journal.runtime import admission_sources
 if TYPE_CHECKING:
     from .dialogue_manager import DialogueInput, _Owner
 
-SpeechGate = Callable[[ChatScope, ModeSnapshot, tuple["DialogueInput", ...]], Awaitable[SpeechGateResult]]
+SpeechGate = Callable[[ChatScope, ScopePolicySnapshot, tuple["DialogueInput", ...]], Awaitable[SpeechGateResult]]
 _LOGGER = log.wrapper("[llm_chat.companion.speech]")
 
 
@@ -94,8 +94,6 @@ class DialogueAdmission:
         if not pending:
             return None
         due = ambient_deadline(pending[0].received_at, pending[-1].received_at)
-        if owner.task is None and owner.schedule is not None and owner.schedule.not_before is not None:
-            due = max(due, owner.schedule.not_before)
         return due
 
     def start(self, owner: _Owner) -> None:
@@ -125,7 +123,7 @@ class DialogueAdmission:
     async def _evaluate(self, owner: _Owner, inputs: tuple[DialogueInput, ...], revision: int) -> None:
         task = asyncio.current_task()
         try:
-            if not await dialogue_store.valid(owner.mode, session_factory=self._factory):
+            if not await dialogue_store.valid(owner.policy, session_factory=self._factory):
                 owner.stopped = True
                 return
             if not self._current(owner) or owner.admission.revision != revision:
@@ -137,14 +135,14 @@ class DialogueAdmission:
             if not self._current(owner) or owner.admission.revision != revision:
                 return
             try:
-                result = await self._gate(owner.scope, owner.mode, inputs)
+                result = await self._gate(owner.scope, owner.policy, inputs)
                 if not isinstance(result, SpeechGateResult):
                     raise TypeError("Speech gate did not return an admission result")
             except Exception:
                 result = SpeechGateResult("unavailable", None, self._threshold)
             if not self._current(owner) or owner.admission.revision != revision:
                 return
-            valid = await dialogue_store.valid(owner.mode, session_factory=self._factory)
+            valid = await dialogue_store.valid(owner.policy, session_factory=self._factory)
             if not valid:
                 owner.stopped = True
                 return
@@ -155,7 +153,7 @@ class DialogueAdmission:
                 return
             await record_admission(
                 owner.scope,
-                owner.mode,
+                owner.policy,
                 inputs,
                 result,
                 started_at=started_at,
@@ -163,7 +161,7 @@ class DialogueAdmission:
                 source_versions=source_versions,
                 **({"session_factory": self._factory} if self._factory is not None else {}),
             )
-            if not await dialogue_store.valid(owner.mode, session_factory=self._factory):
+            if not await dialogue_store.valid(owner.policy, session_factory=self._factory):
                 owner.stopped = True
                 return
             if not self._current(owner) or owner.admission.revision != revision:

@@ -22,15 +22,17 @@
           row.root.dataset.focusKey = `session:${session.session_ref}`; row.root.dataset.recordKey = session.session_ref;
           const heading = node("div", "item-heading");
           row.title = node("strong"); row.status = node("span", "badge"); heading.append(row.title, row.status);
-          row.time = node("p", "muted"); row.count = node("span", "muted");
+          row.time = node("p", "muted"); row.count = node("span", "muted session-snippet");
           row.root.append(heading, row.time, row.count); entries.set(session.session_ref, row);
         }
         row.item = session;
         const selected = session.session_ref === data.session?.session_ref;
         row.root.classList.toggle("is-active", selected); row.root.setAttribute("aria-current", String(selected));
         const update = (target, value) => { if (target.textContent !== value) target.textContent = value; };
-        update(row.title, `#${session.sequence} · ${personaName(session.persona)}`);
-        update(row.status, label(session.status)); update(row.time, date(session.created_at)); update(row.count, `${session.turn_count ?? "?"} 轮对话`);
+        update(row.title, session.title || `会话 #${session.sequence}`);
+        update(row.status, label(session.status));
+        update(row.time, `${personaName(session.persona)} · ${date(session.created_at)}`);
+        update(row.count, session.match ? `${session.match.speaker || "发言人未记录"} · ${date(session.match.created_at)} · ${session.match.content}` : `${session.turn_count ?? "?"} 轮对话`);
         const expected = previous ? previous.nextElementSibling : target.firstElementChild;
         if (row.root !== expected) target.insertBefore(row.root, expected);
         previous = row.root;

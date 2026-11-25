@@ -19,6 +19,8 @@ import pytest
         "subtree",
         "replacement",
         "service",
+        "service-waiters",
+        "scheduler",
         "fragments",
         "bindings",
         "niche",

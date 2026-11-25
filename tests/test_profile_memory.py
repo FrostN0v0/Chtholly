@@ -756,3 +756,15 @@ class TestSelectRelevantMemories:
         )
 
         assert [memory.id for memory in selected] == [5, 4, 3]
+
+
+def test_memory_retrieval_keeps_plans_distinct_from_occurred_events():
+    plan = _memory(1, text="The member talked about taking an exam.", embedding=[1.0, 0.0])
+    occurred = _memory(2, text="The member talked about taking an exam.", embedding=[1.0, 0.0])
+    plan.provenance["temporal_kind"] = "plan"
+    occurred.provenance["temporal_kind"] = "occurred"
+    selected = select_relevant_memories(
+        [1.0, 0.0], [plan, occurred], min_importance=0.6, min_similarity=0.35,
+        dedup_similarity=0.86, limit=3,
+    )
+    assert {item.provenance["temporal_kind"] for item in selected} == {"plan", "occurred"}

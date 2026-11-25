@@ -243,7 +243,6 @@ async def get_recent_messages(
     participant_ref: str = "",
     config: ChannelPerceptionConfig | None = None,
 ) -> tuple[list[MessageView], str]:
-    bounded_limit = min(50, max(1, int(limit)))
     filters = list(_readable_filters(scope, config))
     if participant_ref:
         filters.append(AmbientMessage.participant_ref == participant_ref)
@@ -269,14 +268,14 @@ async def get_recent_messages(
         rows = list(
             (
                 await session.execute(
-                    select(AmbientMessage).where(*filters).order_by(AmbientMessage.id.desc()).limit(bounded_limit + 1)
+                    select(AmbientMessage).where(*filters).order_by(AmbientMessage.id.desc()).limit(limit + 1)
                 )
             )
             .scalars()
             .all()
         )
-        has_more = len(rows) > bounded_limit
-        selected = list(reversed(rows[:bounded_limit]))
+        has_more = len(rows) > limit
+        selected = list(reversed(rows[:limit]))
         views = await _message_views(session, scope, selected, config)
     next_cursor = str(selected[0].id) if has_more and selected else ""
     return views, next_cursor

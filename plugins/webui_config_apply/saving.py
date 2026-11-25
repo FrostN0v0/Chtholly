@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from copy import deepcopy
 from typing import Any
-from hashlib import sha256
 from collections.abc import Mapping, Callable
 
 from arclet.letoderea import post
@@ -12,13 +11,15 @@ from arclet.entari.config.file import EntariConfig
 from arclet.entari.config.model import ApplyError, ApplyReport
 from arclet.entari.event.config import ConfigModify
 
-from utils.webui_config_core import ConfigValidationError, validate_candidate
+from utils.webui_config_core import ConfigValidationError, validate_config
+from utils.webui_config_core.file_set import (
+    ConfigSetError, ConfigSetRecoveryError, capture_config_set,
+)
 from utils.webui_config_core.validation import same_config
 
 from .staging import stage_config
-from .serializer import canonical_plugins
-from .persistence import persist_candidate
-from .model_reload import prepare_model_reload
+from utils.webui_config_core.native_source import canonical_plugins, clone_saved_config
+from .persistence import persist_candidate, publish_candidate
 
 _RESTART_PLUGINS = frozenset(
     {
@@ -100,12 +101,14 @@ class ConfigSaver:
         self.application_mode = "restart"
         self.last_application: dict[str, object] = {"result": "applied" if running_sha256 else "unverified"}
         live = EntariConfig.instance
-        content = live.path.read_bytes()
-        self._running_source = (
-            _source(validate_candidate(content, live.env_vars))
-            if sha256(content).hexdigest() == running_sha256
-            else None
-        )
+        snapshot = capture_config_set(live.path, env_vars=live.env_vars)
+        validate_config(snapshot.effective, live.env_vars)
+        self._running_source = _source(snapshot.effective) if snapshot.digest == running_sha256 else None
+        if self._running_source is None:
+            self.last_application = {
+                "result": "pending" if self.restart_available() else "manual_restart",
+                "candidate_sha256": snapshot.digest, "mode": "restart",
+            }
 
     async def save_section(
         self,
@@ -123,68 +126,57 @@ class ConfigSaver:
 
         async with self.lock:
             live = EntariConfig.instance
-            current_etag = config_service.compute_etag(live)
+            snapshot = capture_config_set(live.path, env_vars=live.env_vars)
+            current_etag = snapshot.digest
             if check_etag and if_match is None:
                 raise ConfigPreconditionRequired(message="If-Match header is required", etag=current_etag)
             if check_etag and if_match != current_etag:
                 raise ConfigConflict(
                     message="Configuration changed since it was loaded",
                     etag=current_etag,
-                    data=config_service.get_section(section),
+                    data=config_service.read_section(clone_saved_config(live, snapshot), section),
                 )
-            staged = stage_config(live, section, value, mutate=mutate)
-            digest = sha256(staged.content).hexdigest()
-            candidate = _source(staged.source)
-            original = _source(validate_candidate(staged.snapshots[live.path][0], live.env_vars))
+            staged = stage_config(live, section, value, mutate=mutate, snapshot=snapshot)
+            digest = staged.candidate.digest
+            candidate = _source(staged.candidate.effective)
+            original = _source(staged.before.effective)
             before = self._running_source
             if any(key.lstrip("~?").startswith("workshop_") for key in _changed_plugins(original, candidate)):
                 raise SaveError(
                     "Workshop plugins must be managed through workshop tools", code="workshop_managed", status=403
                 )
             unchanged = digest == self.running_sha256 or same_config(candidate, before)
-            model_reload = None
-            if not unchanged and before is not None and not staged.config.plugin_extra_files:
-                model_reload = prepare_model_reload(before, candidate, live.env_vars)
-            native = not unchanged and model_reload is None and _native_allowed(before, candidate)
-            mode = "unchanged" if unchanged else "hot_reload" if native or model_reload is not None else "restart"
-            if mode == "restart":
-                if mutate:
-                    raise SaveError(
-                        "This core plugin requires a managed configuration restart",
-                        code="managed_restart_required",
-                        status=409,
-                    )
-                if not self.restart_available():
-                    raise SaveError(
-                        "This configuration change requires the managed restart helper",
-                        code="helper_unavailable",
-                        status=503,
-                    )
-            if not staged.changed and not create and unchanged:
+            native = not unchanged and _native_allowed(before, candidate)
+            mode = "unchanged" if unchanged else "hot_reload" if native else "restart"
+            if mode == "restart" and mutate:
+                raise SaveError(
+                    "This lifecycle operation requires a managed process restart",
+                    code="managed_restart_required", status=409,
+                )
+            if staged.candidate.digest == staged.before.digest and not create and unchanged:
                 return ApplyReport(ok=True, applied=False)
             self.application_mode = mode
             self.last_application = {"result": "applying", "candidate_sha256": digest, "mode": mode}
             report = ApplyReport(ok=True, applied=mode != "restart" and not unchanged)
             if mode == "restart":
-                report.ignored = "Configuration saved; managed process restart is required"
-            try:
-                with persist_candidate(live, staged.config, staged.snapshots, staged.changed, publish=not native):
-                    if model_reload is not None:
-                        model_reload.apply()
-                        report.changed_plugins = [model_reload.config_key]
-                    elif native:
-                        applied = await post(ConfigModify(live.path, source=source), validate=True)
-                        if applied is None:
-                            raise SaveError(
-                                "The native configuration applier is unavailable",
-                                code="config_handler_missing",
-                                status=503,
-                            )
-                        report = _sanitize_report(applied.value)
-            except BaseException as exc:
-                recovery_failed = native or (
-                    isinstance(exc, ConfigValidationError) and exc.code == "config_rollback_failed"
+                report.ignored = (
+                    "Configuration saved; managed process restart is required"
+                    if self.restart_available() else
+                    "Configuration saved; manually restart the process to apply it"
                 )
+            try:
+                committed = persist_candidate(live, staged.config, staged.before, staged.candidate, publish=not native)
+                if native:
+                    applied = await post(ConfigModify(live.path, source=source), validate=True)
+                    if applied is None:
+                        raise SaveError(
+                            "The native configuration applier is unavailable",
+                            code="config_handler_missing", status=503,
+                        )
+                    report = _sanitize_report(applied.value)
+                    publish_candidate(live, staged.config, committed)
+            except BaseException as exc:
+                recovery_failed = native or isinstance(exc, ConfigSetRecoveryError)
                 self.last_application = {
                     "result": "rollback_failed" if recovery_failed else "rejected",
                     "candidate_sha256": digest,
@@ -193,7 +185,7 @@ class ConfigSaver:
                 if recovery_failed:
                     self.running_sha256 = None
                     self._running_source = None
-                if not isinstance(exc, Exception) or isinstance(exc, (ConfigValidationError, SaveError)):
+                if not isinstance(exc, Exception) or isinstance(exc, (ConfigValidationError, ConfigSetError, SaveError)):
                     raise
                 raise SaveError(
                     "Configuration application failed; inspect the managed application status",
@@ -211,7 +203,7 @@ class ConfigSaver:
                     self.running_sha256 = None
                     self._running_source = None
             self.last_application = {
-                "result": "pending" if mode == "restart" else "applied" if report.ok else "failed",
+                "result": ("pending" if self.restart_available() else "manual_restart") if mode == "restart" else "applied" if report.ok else "failed",
                 "candidate_sha256": digest,
                 "mode": mode,
             }

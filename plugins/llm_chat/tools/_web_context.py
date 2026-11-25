@@ -29,7 +29,7 @@ class WebClientFactory(Protocol):
 
 @dataclass
 class WebToolContext:
-    """Shared normalized limits and lazy Exa client for both web tools."""
+    """Shared administrator limits and lazy Exa client for both web tools."""
 
     config: LLMChatConfig
     limits: WebAccessLimits
@@ -47,17 +47,17 @@ def build_web_tool_context(
     """Build enabled web-tool dependencies without opening a client eagerly."""
 
     limits = normalize_web_access_limits(
-        config.web_search_max_calls_per_generation,
-        config.web_page_max_calls_per_generation,
-        config.web_total_max_calls_per_generation,
+        config.web.search_max_calls_per_generation,
+        config.web.page_max_calls_per_generation,
+        config.web.total_max_calls_per_generation,
     )
-    if not config.web_search_enabled:
+    if not config.web.enabled:
         log_info("web search tools disabled by configuration")
         return None
 
-    api_key = (config.exa_api_key or "").strip()
+    api_key = (config.web.exa.api_key or "").strip()
     if not api_key or "${{" in api_key or "}}" in api_key:
-        log_warning("web search tools disabled: exa_api_key is required")
+        log_warning("web search tools disabled: web.exa.api_key is required")
         return None
 
     client: ExaWebClient | None = None
@@ -67,14 +67,14 @@ def build_web_tool_context(
         if client is None:
             client = client_factory(
                 api_key,
-                timeout=config.web_search_timeout,
-                search_type=config.exa_search_type,
-                category=config.exa_search_category,
-                include_domains=config.exa_include_domains,
-                exclude_domains=config.exa_exclude_domains,
-                start_published_date=config.exa_start_published_date,
-                end_published_date=config.exa_end_published_date,
-                max_page_chars=config.web_page_max_chars,
+                timeout=config.web.search_timeout,
+                search_type=config.web.exa.search_type,
+                category=config.web.exa.search_category,
+                include_domains=config.web.exa.include_domains,
+                exclude_domains=config.web.exa.exclude_domains,
+                start_published_date=config.web.exa.start_published_date,
+                end_published_date=config.web.exa.end_published_date,
+                max_page_chars=config.web.page_max_chars,
             )
         return client
 

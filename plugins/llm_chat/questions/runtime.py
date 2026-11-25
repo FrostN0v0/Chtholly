@@ -10,13 +10,16 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from satori import Image, Quote, Author, Message
-import litellm
 from sqlalchemy import or_, select
 from arclet.entari import MessageChain
 from entari_plugin_database import get_session
 from arclet.entari.event.base import MessageDeletedEvent, MessageUpdatedEvent
 
+from utils.llm_model_core.completion import strict_completion
+
 from . import store
+# Native teardown releases module proxies before awaiting asynchronous disposers.
+from .store import changed as question_changed, transaction as question_transaction, question_store_initialized
 from .models import QuestionTask, QuestionAnswer, PendingQuestion
 from ..models import ChatScope
 from ..identity import ChatIdentity
@@ -110,11 +113,9 @@ async def _semantic_answer(config, session, question, text: str, *, has_image: b
     try:
         from entari_plugin_llm.config import get_model_config
 
-        model = get_model_config(getattr(config, "model", None), session.channel.id)
-        response = await litellm.acompletion(
-            model=model.name,
-            base_url=model.base_url,
-            api_key=model.api_key,
+        model = get_model_config(config.chat.model, session.channel.id)
+        content = await strict_completion(
+            model,
             messages=[
                 {
                     "role": "system",
@@ -144,29 +145,9 @@ async def _semantic_answer(config, session, question, text: str, *, has_image: b
                 },
             ],
             timeout=8.0,
-            max_retries=0,
             max_tokens=384,
-            parallel_tool_calls=False,
-            **{
-                key: value
-                for key, value in model.extra.items()
-                if key
-                not in {
-                    "tools",
-                    "tool_choice",
-                    "functions",
-                    "function_call",
-                    "parallel_tool_calls",
-                    "response_format",
-                    "timeout",
-                    "max_retries",
-                    "max_tokens",
-                    "max_completion_tokens",
-                    "messages",
-                }
-            },
         )
-        value = json.loads(response.choices[0].message.content or "")
+        value = json.loads(content)
         confidence = value.get("confidence")
         if not (
             value.get("is_answer") is True
@@ -227,7 +208,7 @@ async def associate_question_input(
     session, identity: ChatIdentity, *, eligible: bool, directed: bool, config, session_factory=None
 ) -> QuestionInputResult:
     """Call once for actual eligible native human input, before ordinary task admission."""
-    if not eligible or not getattr(config, "ask_enabled", True):
+    if not eligible or not config.chat.questions.enabled:
         return QuestionInputResult()
     message_id = str(getattr(getattr(session.event, "message", None), "id", "") or "")
     native_user = str(session.user.id)
@@ -400,9 +381,9 @@ async def _resume(question_ref: str, message_id: str, factory) -> QuestionResume
 
 async def close_question_runtime(*, session_factory=None) -> None:
     """Call after generation tasks settle on unload. Open questions stay recoverable."""
-    if session_factory is None and not store.question_store_initialized():
+    if session_factory is None and not question_store_initialized():
         return
-    async with store.transaction(session_factory) as db:
+    async with question_transaction(session_factory) as db:
         rows = (
             await db.scalars(
                 select(PendingQuestion).where(PendingQuestion.status.in_(("intent", "sending", "resuming")))
@@ -414,7 +395,7 @@ async def close_question_runtime(*, session_factory=None) -> None:
             if task is not None:
                 task.status = "unknown"
                 task.revision += 1
-            await store.changed(db, row)
+            await question_changed(db, row)
 
 
 async def invalidate_question_input(event, *, deleted: bool = False, session_factory=None) -> int:

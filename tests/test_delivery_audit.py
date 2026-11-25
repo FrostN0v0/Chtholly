@@ -8,9 +8,11 @@ import base64
 import asyncio
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 
 import pytest
+from sqlalchemy import select
 from satori import (
     At,
     File,
@@ -36,17 +38,30 @@ from satori.client import Account, ApiInfo
 from satori.element import Custom
 from arclet.entari.config import EntariConfig
 from arclet.entari.session import COMPONENTS, EntariProtocol
+from arclet.entari.event.api import SendResponse
 
 if not hasattr(EntariConfig, "instance"):
     setattr(
         EntariConfig, "instance", EntariConfig.load(Path(__file__).resolve().parents[1] / "entari.full.example.yml")
     )
 
-from plugins.llm_chat import delivery_audit, context_builder, session_inspection
+from plugins.llm_chat import delivery_audit, context_builder, session_manager, session_inspection
 from plugins.llm_chat.models import AgentTurn, AgentEvent
 from plugins.llm_chat.core.tool_trace import llm_chat_tool_execution_scope
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 from plugins.llm_chat.agent_attachments import store_agent_attachment, resolve_agent_attachment
+from plugins.llm_chat.session_manager import ScopeIdentity
+from plugins.llm_chat.conversation_journal import store as journal_store, runtime as journal_runtime
+from plugins.llm_chat.conversation_journal.models import JournalMessageVersion
+from plugins.llm_chat.conversation_journal.projection import project as project_journal_message
+from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
+from plugins.llm_chat.core.image_origin import MAX_ORIGIN_PROMPT, image_origin
+from plugins.llm_chat.prepared_media import prepare_media, prepared_media_scope
+from plugins.llm_chat.tools.generate_image import ImageGenerationToolContext, register_generate_image
+from plugins.llm_chat.tools.prepare_external_media import ExternalImageToolContext, register_prepare_external_media
+from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
+
+pytest_plugins = ["companion_helpers"]
 
 _PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
 
@@ -67,7 +82,7 @@ def _session(account, message_id="incoming-1", channel="group-1", user="actor-1"
 async def transport(monkeypatch):
     login = Login(sn=0, platform="onebot", adapter="onebot", user=User("audit-bot"))
     account = Account(login, ApiInfo(), [], EntariProtocol)
-    state = SimpleNamespace(outcome="success", wire=[], gate=None, entered=asyncio.Event())
+    state = SimpleNamespace(outcome="success", wire=[], gate=None, entered=asyncio.Event(), receipt_body=str)
 
     async def call_api(action, params):
         if action == Api.CHANNEL_GET:
@@ -81,7 +96,7 @@ async def transport(monkeypatch):
             raise RuntimeError("transport refused message")
         if state.outcome == "empty":
             return []
-        return [{"id": f"sent-{len(state.wire)}", "content": params["content"]}]
+        return [{"id": f"sent-{len(state.wire)}", "content": state.receipt_body(params["content"])}]
 
     monkeypatch.setattr(account.protocol, "call_api", call_api)
     dispose = delivery_audit.install_delivery_audit()
@@ -103,6 +118,12 @@ def _event_rows(recorder, turn_id=1):
         values["payload_json"] = json.dumps(values.pop("payload"))
         rows.append(AgentEvent(turn_id=turn_id, event_ref=f"event-{turn_id}-{event.sequence}", **values))
     return rows
+
+
+def _forwarded_tree(message):
+    for child in message["forwarded_messages"]:
+        yield child
+        yield from _forwarded_tree(child)
 
 
 @pytest.mark.asyncio
@@ -344,6 +365,7 @@ async def test_pending_audit_never_blocks_sender_or_swallows_generation_cancella
 @pytest.mark.asyncio
 async def test_projection_keeps_forward_order_and_never_labels_quote_images_as_sent(transport, tmp_path):
     recorder = AgentTurnRecorder()
+    warnings = []
     payload = MessageChain(
         [
             Quote("quoted-id", content=[Image.of(raw=_PNG), Text("quoted content")]),
@@ -372,15 +394,16 @@ async def test_projection_keeps_forward_order_and_never_labels_quote_images_as_s
             Video.of(url="internal:private-video"),
         ]
     )
-    with delivery_audit.delivery_audit_scope(transport.session, lambda _: None, attachment_root=tmp_path) as audit:
+    with delivery_audit.delivery_audit_scope(transport.session, warnings.append, attachment_root=tmp_path) as audit:
         audit.bind(recorder)
         await transport.session.send(payload)
         await audit.drain()
-    event = _deliveries(recorder)[0]
+    assert warnings == []
+    (event,) = _deliveries(recorder)
     message = event.payload["message"]
     assert event.payload["content"] == "[语音][文件][视频]"
     assert message["reply_to"]["content"] == "[引用图片未记录]quoted content"
-    first, second = message["forwarded_messages"]
+    first, second = [child for child in _forwarded_tree(message) if child["content"]]
     assert (first["speaker"], first["role"], first["content"]) == ("Bob", "participant", "first child@Alice")
     text = second["content"]
     assert text.startswith("second child")
@@ -388,16 +411,20 @@ async def test_projection_keeps_forward_order_and_never_labels_quote_images_as_s
     assert "https://example.org/guide" in text
     assert "https://example.com/private?token=[REDACTED]" in text
     assert message["image_indexes"] == []
+    assert first["image_indexes"] == []
     assert message["reply_to"]["image_indexes"] == []
     assert second["image_indexes"] == [1]
-    output = session_inspection.project_outputs(_event_rows(recorder))[0]["message"]
+    projected = session_inspection.project_outputs(_event_rows(recorder))
+    (output,) = [row["message"] for row in projected]
     assert output["images"] == []
     assert output["reply_to"]["images"] == []
-    assert output["forwarded_messages"][1]["images"][0]["index"] == 1
-    assert len(event.payload["attachments"]) == 1
-    assert event.payload["attachments"][0]["index"] == 1
+    owners = [(child["content"], image["index"]) for child in _forwarded_tree(output) for image in child["images"]]
+    assert owners == [(second["content"], 1)]
+    (attachment,) = event.payload["attachments"]
+    assert attachment["index"] == 1
+    assert resolve_agent_attachment(attachment["attachment_ref"], attachment["mime"], root=tmp_path).read_bytes() == _PNG
     assert {item["kind"] for item in event.payload["media"]} == {"audio", "file", "video"}
-    serialized = json.dumps(event.payload)
+    serialized = json.dumps({"delivery": event.payload, "outputs": projected})
     assert all(
         secret not in serialized
         for secret in (
@@ -413,6 +440,7 @@ async def test_projection_keeps_forward_order_and_never_labels_quote_images_as_s
             "base64",
         )
     )
+    assert "sent-1" not in json.dumps(projected)
 
 
 @pytest.mark.asyncio
@@ -647,14 +675,26 @@ async def test_native_unknown_quote_never_guesses_root_or_nearby_author(transpor
 
 @pytest.mark.asyncio
 async def test_native_nested_forward_keeps_authors_roles_order_and_actual_media_ownership(
-    transport, tmp_path, monkeypatch
+    transport, tmp_path, monkeypatch, companion_db
 ):
     async def forbidden_download(*_args, **_kwargs):
         raise AssertionError("admin structure capture must not download quote or forward archives")
 
+    await journal_store.initialize_journal_store(session_factory=companion_db.factory)
+    await session_manager.get_or_create_scope(
+        ScopeIdentity(
+            transport.account.platform,
+            transport.account.self_id,
+            transport.session.channel.id,
+            transport.session.channel.id,
+            "Delivery audit group",
+        )
+    )
+
     monkeypatch.setattr(Session, "download", forbidden_download)
     monkeypatch.setattr(delivery_audit, "_fetch_public_direct_image", forbidden_download)
     recorder = AgentTurnRecorder()
+    warnings = []
     chain = MessageChain(
         [
             Text("own outer body"),
@@ -702,32 +742,57 @@ async def test_native_nested_forward_keeps_authors_roles_order_and_actual_media_
             Image.of(raw=_PNG),
         ]
     )
-    with delivery_audit.delivery_audit_scope(transport.session, lambda _: None, attachment_root=tmp_path) as audit:
+    with delivery_audit.delivery_audit_scope(transport.session, warnings.append, attachment_root=tmp_path) as audit:
         audit.bind(recorder)
-        await transport.session.send(chain)
+        receipts = await transport.session.send(chain)
         await audit.drain()
-    delivery = _deliveries(recorder)[0]
+    assert warnings == []
+    (delivery,) = _deliveries(recorder)
     assert [image["index"] for image in delivery.payload["attachments"]] == [1, 2, 3]
-    output = session_inspection.project_outputs(_event_rows(recorder))[0]["message"]
+    await journal_runtime.observe_receipts(
+        SendResponse(
+            transport.account,
+            transport.session.channel.id,
+            MessageChain("aggregate body is not an individual receipt"),
+            receipts,
+            transport.session,
+        ),
+        session_factory=companion_db.factory,
+    )
+    async with companion_db.factory() as db:
+        (version,) = (await db.scalars(select(JournalMessageVersion))).all()
+    assert version.fingerprint == delivery.payload["native_message_fingerprints"][receipts[0].id]
+    assert version.fingerprint == project_journal_message(chain.content).fingerprint
+    assert version.content == "own outer body[Reply]first[Audio]second[Image]third[Image][File][Image]"
+    assert version.image_count == 3
+    assert version.content_available is True
+    projected = session_inspection.project_outputs(_event_rows(recorder))
+    (output,) = [row["message"] for row in projected]
     assert output["content"] == "own outer body[图片 3]"
     assert [image["index"] for image in output["images"]] == [3]
-    first, second, opaque = output["forwarded_messages"]
-    assert (first["speaker"], first["role"], first["content"]) == ("Bob", "participant", "first[语音]")
-    assert (second["speaker"], second["role"], second["content"]) == ("Sent Bot", "assistant", "second[图片 1]")
-    assert [image["index"] for image in second["images"]] == [1]
-    nested = second["forwarded_messages"][0]["forwarded_messages"][0]
-    assert (nested["speaker"], nested["role"], nested["content"]) == ("Carol", "participant", "third[图片 2][文件]")
-    assert [image["index"] for image in nested["images"]] == [2]
-    assert opaque["content"] == "[合并转发内容未记录]"
+    forwarded = list(_forwarded_tree(output))
+    first, second, nested = [child for child in forwarded if child["speaker"] is not None]
+    assert [(child["speaker"], child["role"], child["content"]) for child in (first, second, nested)] == [
+        ("Bob", "participant", "first[语音]"),
+        ("Sent Bot", "assistant", "second[图片 1]"),
+        ("Carol", "participant", "third[图片 2][文件]"),
+    ]
+    assert first["images"] == []
+    assert [(child["speaker"], image["index"]) for child in forwarded for image in child["images"]] == [
+        ("Sent Bot", 1),
+        ("Carol", 2),
+    ]
+    (opaque,) = [child for child in forwarded if child["content"] == "[合并转发内容未记录]"]
+    assert opaque["images"] == []
     assert output["reply_to"]["content"] == "inline original[引用图片未记录]"
     assert output["reply_to"]["speaker"] == "Quoted"
     assert output["reply_to"]["images"] == []
-    for image in output["images"] + second["images"] + nested["images"]:
+    for image in output["images"] + [image for child in forwarded for image in child["images"]]:
         assert image["event_ref"] == output["event_ref"]
         assert f"/events/{output['event_ref']}/attachments/output_" in image["url"]
     assert all(not event.model_visible for event in recorder.events)
     assert {media["kind"] for media in delivery.payload["media"]} == {"audio", "file"}
-    serialized = json.dumps(delivery.payload)
+    serialized = json.dumps({"delivery": delivery.payload, "outputs": projected, "journal_content": version.content})
     assert all(
         secret not in serialized
         for secret in (
@@ -741,7 +806,7 @@ async def test_native_nested_forward_keeps_authors_roles_order_and_actual_media_
             "base64",
         )
     )
-    assert len(transport.state.wire) == 1
+    assert "sent-1" not in json.dumps(projected)
 
 
 @pytest.mark.parametrize(
@@ -796,6 +861,123 @@ def test_old_confirmed_delivery_missing_structure_stays_explicitly_unrecorded():
     assert output["content"] == "old flattened content"
     assert output["message"]["reply_to"] is None
     assert output["message"]["forwarded_messages"] == output["message"]["images"] == []
+
+
+class _OriginToolDispatcher:
+    plugin = SimpleNamespace(module=SimpleNamespace(__name__=__name__))
+
+    def __call__(self, function):
+        return function
+
+
+async def _no_origin_mention(_session, _ref):
+    raise AssertionError("The message has no mention")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("same_pixels", [False, True])
+async def test_confirmed_image_origins_follow_elements_and_only_unambiguous_receipt_slots(
+    transport, tmp_path, monkeypatch, same_pixels,
+):
+    from plugins.llm_chat.tools import prepare_external_media as external
+
+    recorder = AgentTurnRecorder()
+    dispatcher = _OriginToolDispatcher()
+    web_data = _PNG if same_pixels else _PNG + b"web output"
+    fetched = []
+
+    class Client:
+        def __init__(self, *, connector, **_kwargs):
+            self.connector = connector
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            await self.connector.close()
+
+        @asynccontextmanager
+        async def get(self, url, **_kwargs):
+            fetched.append(url)
+            if len(fetched) == 1:
+                yield SimpleNamespace(status=302, headers={"Location": "https://cdn.example.org/private-image.png"})
+            else:
+                async def chunks(_size):
+                    yield web_data
+
+                yield SimpleNamespace(status=200, content_length=len(web_data),
+                                      content=SimpleNamespace(iter_chunked=chunks))
+
+    monkeypatch.setattr(external, "ClientSession", Client)
+    actual_prompt = "Watercolor mountains and birds in morning light. " * 20
+    actual_prompt = actual_prompt.strip()
+
+    async def generate(**request):
+        assert request["prompt"] == actual_prompt
+        return {"data": [{"b64_json": base64.b64encode(_PNG).decode()}]}
+
+    model = SimpleNamespace(name="private-provider-model", api_key="private-provider-key", base_url=None, extra={})
+    generate_image = register_generate_image(dispatcher, ImageGenerationToolContext(
+        lambda _: model, generate, generate, pytest.fail, 1.0, "auto", "png", 90,
+    ))
+    prepare_web = register_prepare_external_media(dispatcher, ExternalImageToolContext(pytest.fail))
+    send = register_send_msg(dispatcher, SendMsgToolContext(_no_origin_mention))
+    # Platform echoes the two images in a different order from their request.
+    transport.state.receipt_body = lambda body: str(MessageChain(reversed(MessageChain.of(body).content)))
+    session = transport.session
+    async with prepared_media_scope():
+        with delivery_audit.delivery_audit_scope(session, pytest.fail, attachment_root=tmp_path) as audit:
+            audit.bind(recorder)
+            with llm_chat_delivery_scope(DeliveryState()):
+                generated = await generate_image(session, f"  {actual_prompt} ")
+                web = await prepare_web(session, "https://example.org/image.png")
+                assert not _deliveries(recorder)
+                await send(session, [{"type": "media", "media_ref": item["media_ref"]} for item in (web, generated)])
+            await audit.drain()
+
+    assert fetched == ["https://example.org/image.png", "https://cdn.example.org/private-image.png"]
+    (delivery,) = _deliveries(recorder)
+    generated_origin = {"kind": "generated", "prompt": actual_prompt[:MAX_ORIGIN_PROMPT], "prompt_truncated": True}
+    web_origin = {"kind": "web", "site": "cdn.example.org"}
+    assert [item["origin"] for item in delivery.payload["attachments"]] == [web_origin, generated_origin]
+    if same_pixels:
+        assert "receipt_image_origins" not in delivery.payload
+    else:
+        assert [(item["index"], item["origin"]) for item in delivery.payload["receipt_image_origins"]] == [
+            (0, generated_origin), (1, web_origin),
+        ]
+    serialized = json.dumps(delivery.payload)
+    assert all(value not in serialized for value in ("private-image.png", "private-provider", "base64", "media_"))
+
+
+@pytest.mark.asyncio
+async def test_confirmed_protected_image_and_unsafe_prompt_do_not_become_reader_metadata(transport, tmp_path):
+    recorder = AgentTurnRecorder()
+    send = register_send_msg(_OriginToolDispatcher(), SendMsgToolContext(_no_origin_mention))
+    session = transport.session
+    async with prepared_media_scope():
+        with delivery_audit.delivery_audit_scope(session, pytest.fail, attachment_root=tmp_path) as audit:
+            audit.bind(recorder)
+            with llm_chat_delivery_scope(DeliveryState()):
+                protected = prepare_media(
+                    session, Image.of(raw=_PNG), byte_count=len(_PNG), tool_name="prepare_image_ref",
+                    no_save=True, origin=image_origin("original"),
+                )
+                data = _PNG + b"edited output"
+                private_prompt = "Draw a tree using https://cdn.example.org/x?token=private-secret"
+                edited = prepare_media(
+                    session, Image.of(raw=data), byte_count=len(data), tool_name="edit_image",
+                    origin=image_origin("edited", prompt=private_prompt),
+                )
+                await send(session, [{"type": "media", "media_ref": item["media_ref"]} for item in (protected, edited)])
+            await audit.drain()
+
+    (delivery,) = _deliveries(recorder)
+    assert [(item["index"], item["origin"]) for item in delivery.payload["attachments"]] == [(2, {"kind": "edited"})]
+    assert [(item["index"], item["origin"]) for item in delivery.payload["receipt_image_origins"]] == [
+        (1, {"kind": "edited"}),
+    ]
+    assert "private-secret" not in json.dumps(delivery.payload)
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,7 @@ from collections.abc import Mapping, Callable
 from sqlalchemy import func, select
 
 from .types import ReviewClaim
+from .models import ContactReview
 from ..models import AgentTurn, AgentEvent, ContextSession
 from .persistence import dumps, naive
 from ..activity_changes import record_turn_change, record_activity_change
@@ -73,11 +74,13 @@ async def persist_review_decision(
         if previous is not None:
             return True
         sequence = await db.scalar(select(func.max(AgentEvent.sequence)).where(AgentEvent.turn_id == native))
+        review = await db.get(ContactReview, claim.lease_token)
+        review_ref = review.committed_ref if review is not None and review.committed_ref else claim.lease_token
         payload: dict[str, object] = {
             "status": decision.status,
             "reason": decision.reason,
             "checked_at": (decision.checked_at or now).isoformat(),
-            "review_ref": claim.lease_token,
+            "review_ref": review_ref,
             "facts": decision.facts,
         }
         if decision.attempt_ref is not None:
@@ -95,5 +98,5 @@ async def persist_review_decision(
             )
         )
         await record_turn_change(db, native)
-        await record_activity_change(db, scope_id=claim.scope_id, session_id=None, kind="review", ref=claim.lease_token)
+        await record_activity_change(db, scope_id=claim.scope_id, session_id=None, kind="review", ref=review_ref)
         return True

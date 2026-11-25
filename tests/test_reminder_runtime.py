@@ -22,6 +22,7 @@ if not hasattr(EntariConfig, "instance"):
 from entari_plugin_database import Base
 
 from plugins.llm_chat.reminders import store, service as runtime
+from plugins.llm_chat.config import LLMChatConfig
 from plugins.llm_chat.group_delivery import install_group_delivery
 from plugins.llm_chat.tools._delivery import send_with_delivery
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
@@ -136,7 +137,7 @@ async def test_offline_account_online_wake_single_claim_and_group_has_no_quote(d
         propose_reminder_decision(ReminderDecision(goal.task_ref, "completed"))
         return "completed"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await worker.claim_ready()
@@ -172,7 +173,7 @@ async def test_direct_adapter_account_discovered_after_start_without_account_upd
         propose_reminder_decision(ReminderDecision(due_task.task_ref, "completed"))
         return "silent"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: accounts, runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: accounts, runner=runner)
     try:
         await worker.start()
         accounts.append(account)
@@ -201,7 +202,7 @@ async def test_scheduled_turn_does_not_require_a_root_sys_modules_entry(db, fake
         return "silent"
 
     worker = runtime.ReminderService(
-        SimpleNamespace(model="default"),
+        LLMChatConfig(chat={'model': "default"}),
         ({"name": "reminder", "source_hash": "abc"},),
         accounts=lambda: [account],
         runner=runner,
@@ -219,7 +220,7 @@ async def test_scheduled_turn_does_not_require_a_root_sys_modules_entry(db, fake
 async def test_dm_resolved_only_when_authorized_and_never_falls_back(db, fake_generation):
     account = Account(True)
     goal = await task(delivery_target_type="dm", delivery_channel_id="", delivery_user_id="p", dm_authorized=False)
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account])
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account])
     try:
         await worker.start()
         await settled(worker)
@@ -242,7 +243,7 @@ async def test_dm_resolution_and_unknown_transport_pause_without_replay(db, fake
         await send_with_delivery(session, "private", None)
         return "completed"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await settled(worker)
@@ -275,7 +276,7 @@ async def test_three_adaptive_occurrences_including_silent_renewal(db, fake_gene
             propose_reminder_decision(ReminderDecision(goal.task_ref, "completed"))
         return "silent" if sequence == 2 else "completed"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await settled(worker)
@@ -301,7 +302,7 @@ async def test_shutdown_waits_for_cancelled_worker_and_new_service_can_claim(db,
         await asyncio.Event().wait()
         return "completed"
 
-    first = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    first = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     await first.start()
     await asyncio.wait_for(entered.wait(), 5)
     await first.aclose()
@@ -309,7 +310,7 @@ async def test_shutdown_waits_for_cancelled_worker_and_new_service_can_claim(db,
     assert (await store.get_task_for_service(goal.task_ref)).status == "paused"
     other = await task(operation_id="other", unified_user_id="v", platform_user_id="q")
     second = runtime.ReminderService(
-        SimpleNamespace(model="default"),
+        LLMChatConfig(chat={'model': "default"}),
         accounts=lambda: [account],
         runner=lambda *a, **k: asyncio.sleep(0, result="failed"),
     )
@@ -335,7 +336,7 @@ async def test_pre_model_lease_retries_without_catch_up_burst(db, fake_generatio
         propose_reminder_decision(ReminderDecision(goal.task_ref, "completed"))
         return "silent"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await settled(worker)
@@ -358,7 +359,7 @@ async def test_confirmed_output_without_resolve_pauses_instead_of_completing(db,
         await send_with_delivery(session, "sent", None)
         return "completed"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await settled(worker)
@@ -379,7 +380,7 @@ async def test_dm_channel_resolution_unknown_never_sends_group(db, fake_generati
     account = Account(True)
     account.protocol.fail_dm = True
     goal = await task(delivery_target_type="dm", delivery_channel_id="", delivery_user_id="p", dm_authorized=True)
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account])
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account])
     try:
         await worker.start()
         await settled(worker)
@@ -412,7 +413,7 @@ async def test_two_users_in_one_channel_run_concurrently(db, fake_generation):
         return "silent"
 
     worker = runtime.ReminderService(
-        SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner, concurrency=2
+        LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner, concurrency=2
     )
     try:
         await worker.start()
@@ -451,7 +452,7 @@ async def test_startup_retries_real_commit_lock_and_preserves_unexecuted_tasks(d
     pending = await task(operation_id="pending", goal="still due")
     locked = observe_sqlite_lock(db)
     reader = hold_sqlite_reader(tmp_path)
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [])
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [])
     starters = [asyncio.create_task(worker.start()) for _ in range(2)]
     try:
         await asyncio.wait_for(locked.wait(), 2)
@@ -488,7 +489,7 @@ async def test_stopped_startup_cannot_resume_after_database_unlocks(db, tmp_path
     expired = await task(expires_at=datetime.now(UTC) - timedelta(seconds=1))
     locked = observe_sqlite_lock(db)
     reader = hold_sqlite_reader(tmp_path)
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [])
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [])
     starter = asyncio.create_task(worker.start())
     try:
         await asyncio.wait_for(locked.wait(), 2)
@@ -518,7 +519,7 @@ async def test_non_lock_startup_error_is_reported_without_retry_or_fake_readines
     async with db() as session:
         await session.execute(text("DROP TABLE chat_reminder_tasks"))
         await session.commit()
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [])
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [])
     try:
         from sqlalchemy.exc import OperationalError
 
@@ -549,7 +550,7 @@ async def test_cancel_during_transport_keeps_real_receipt_but_cannot_reactivate(
         propose_reminder_decision(ReminderDecision(goal.task_ref, "completed"))
         return "completed"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await asyncio.wait_for(entered.wait(), 5)
@@ -578,7 +579,7 @@ async def test_cancel_during_transport_keeps_real_receipt_but_cannot_reactivate(
 async def test_expired_offline_task_completes_without_model_or_catch_up(db, fake_generation):
     account = Account()
     expired = await task(due_at=datetime.now(UTC) - timedelta(days=5), expires_at=datetime.now(UTC) - timedelta(days=4))
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account])
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account])
     try:
         await worker.start()
         await worker.claim_ready()
@@ -605,7 +606,7 @@ async def test_reschedule_revokes_running_worker_without_late_send(db, fake_gene
             cancelled.set()
             raise
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await asyncio.wait_for(entered.wait(), 5)
@@ -667,7 +668,7 @@ async def test_disabled_autonomous_contact_does_not_block_explicit_reminder(db, 
         propose_reminder_decision(ReminderDecision(explicit.task_ref, "completed"))
         return "silent"
 
-    worker = runtime.ReminderService(SimpleNamespace(model="default"), accounts=lambda: [account], runner=runner)
+    worker = runtime.ReminderService(LLMChatConfig(chat={'model': "default"}), accounts=lambda: [account], runner=runner)
     try:
         await worker.start()
         await settled(worker)

@@ -12,7 +12,8 @@ from collections.abc import AsyncIterator
 from entari_plugin_database import get_session
 
 from .models import ScopePersonaSelection, SessionPersonaSnapshot
-from .core.personality import ResolvedPersona, PersonaConfiguration, resolve_persona
+from .config import LLMChatConfig
+from .core.personality import ResolvedPersona, resolve_persona
 
 
 @dataclass(slots=True)
@@ -50,20 +51,20 @@ async def persona_scope_lock(scope_id: int) -> AsyncIterator[None]:
             _scope_locks.pop(scope_id, None)
 
 
-async def resolve_scope_persona(config: PersonaConfiguration, scope_id: int) -> ResolvedPersona:
+async def resolve_scope_persona(config: LLMChatConfig, scope_id: int) -> ResolvedPersona:
     """Read the effective selection without mutating absent/deleted selections."""
     async with persona_scope_lock(scope_id):
         async with get_session() as db:
             selection = await db.get(ScopePersonaSelection, scope_id)
             key = selection.persona_key if selection else None
-        if key not in config.personas:
+        if key not in config.persona.personas:
             key = None
-        return resolve_persona(config, key)
+        return resolve_persona(config.persona, key)
 
 
-async def select_scope_persona(config: PersonaConfiguration, scope_id: int, key: str) -> ResolvedPersona:
+async def select_scope_persona(config: LLMChatConfig, scope_id: int, key: str) -> ResolvedPersona:
     """Persist a validated selection; callers own any associated session transition."""
-    persona = resolve_persona(config, key)
+    persona = resolve_persona(config.persona, key)
     async with persona_scope_lock(scope_id):
         async with get_session() as db:
             selection = await db.get(ScopePersonaSelection, scope_id)

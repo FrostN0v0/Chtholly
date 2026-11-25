@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from arclet.entari import Session, command, plugin_config
 from arclet.alconna import Args
 from arclet.letoderea import STOP
@@ -13,10 +13,9 @@ from entari_plugin_database import get_session
 from entari_plugin_llm.config import get_model_config
 
 from .config import LLMChatConfig
-from .models import ChatScope, ContextSession, ScopePersonaSelection, SessionPersonaSnapshot
-from .companion import store as companion_store
+from .models import ChatScope
 from .personality import session_persona, persona_scope_lock, resolve_scope_persona, remember_session_persona
-from .tool_runtime import registered_tool_schemas
+from .tool_runtime import get_registered_tool_schemas
 from .channel_turns import cancel_resumed_participant_turns
 from .context_builder import build_baseline_fingerprint
 from .questions.store import cancel_questions
@@ -31,10 +30,10 @@ from .session_manager import (
     resolve_scope_identity,
 )
 from .core.personality import ResolvedPersona, resolve_persona
-from .companion.context import mode_baseline
-from .companion.runtime import current_companion_service
+from .companion.context import policy_baseline
 from .session_inspection import session_usage, session_context_summary
 from .core.self_reference import resolve_self_reference_image
+from .scope_policy_store import ensure_scope_policy, rebind_scope_persona, invalidate_scope_participation
 
 config = plugin_config(LLMChatConfig)
 _superuser_check = superusers().check
@@ -46,12 +45,13 @@ async def _is_superuser(session: Session) -> bool:
 
 async def _baseline(scope: ChatScope, persona: ResolvedPersona):
     baseline = build_baseline_fingerprint(
-        model_name=get_model_config(config.model, scope.channel_id).name,
+        model_name=get_model_config(config.chat.model, scope.channel_id).name,
         persona=persona.baseline_text,
-        tool_schemas=registered_tool_schemas,
+        tool_schemas=get_registered_tool_schemas(),
     )
-    mode = await companion_store.get_mode(scope.id, session_factory=get_session)
-    return mode_baseline(baseline, mode.mode)
+    async with get_session() as db, db.begin():
+        policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode)
+    return policy_baseline(baseline, policy.participation, proactive_contact=policy.proactive_contact)
 
 
 async def _existing_scope(session: Session) -> ChatScope | None:
@@ -68,7 +68,8 @@ async def _existing_scope(session: Session) -> ChatScope | None:
         ).scalar_one_or_none()
 
 
-async def _clean_session(scope: ChatScope, channel_id: str, persona: ResolvedPersona, reason: str):
+async def _clean_session(scope: ChatScope, persona: ResolvedPersona, reason: str):
+    await invalidate_scope_participation(scope.id, session_factory=get_session)
     baseline = await _baseline(scope, persona)
     current = await get_active_session(scope.id)
     if current is None:
@@ -78,19 +79,19 @@ async def _clean_session(scope: ChatScope, channel_id: str, persona: ResolvedPer
             scope, current, baseline, reason=reason, handoff_json="{}", carry_handoff=False
         )
     await remember_session_persona(created.id, persona)
-    await cancel_questions(scope_id=scope.id, reason="reset")
+    await cancel_questions(scope_id=scope.id, reason="persona_changed" if reason == "persona_change" else "reset")
     return created
 
 
 @command.on("llmchat new")
 async def new_session_command(session: Session) -> str:
-    """Start a clean topic while preserving relationship, profile, and long-term memory."""
+    """Start a clean topic while preserving factual profiles and long-term memory."""
     if not await _is_superuser(session):
         return "权限不足：仅配置的超级用户可切换群聊会话。"
     scope = await get_or_create_scope(await resolve_scope_identity(session))
     async with persona_scope_lock(scope.id):
         persona = await resolve_scope_persona(config, scope.id)
-        created = await _clean_session(scope, session.channel.id, persona, "manual_new")
+        created = await _clean_session(scope, persona, "manual_new")
     await cancel_resumed_participant_turns(scope.id)
     return f"已创建新会话（#{created.sequence}，{persona.name}），不会继承上一话题。"
 
@@ -106,22 +107,23 @@ async def rollover_session_command(session: Session) -> str:
         baseline = await _baseline(scope, persona)
         current = await get_active_session(scope.id)
         if current is None or current.persona_hash != baseline.persona_hash:
-            created = await _clean_session(scope, session.channel.id, persona, "manual_new")
+            created = await _clean_session(scope, persona, "manual_new")
             await cancel_resumed_participant_turns(scope.id)
             return f"当前角色没有可续接的话题，已创建新会话（#{created.sequence}，{persona.name}）。"
     handoff = await generate_session_handoff(
         current,
         scope=scope,
-        model_name=config.model,
-        timeout=config.session_handoff_timeout,
-        source_max_chars=config.session_handoff_source_max_chars,
-        output_max_chars=config.session_handoff_max_chars,
+        model_name=config.chat.model,
+        timeout=config.context.handoff.timeout,
+        source_max_chars=config.context.handoff.source_max_chars,
+        output_max_chars=config.context.handoff.max_chars,
     )
     async with persona_scope_lock(scope.id):
         selected = await resolve_scope_persona(config, scope.id)
         active = await get_active_session(scope.id)
-        if active is None or active.id != current.id or selected != persona:
-            return "交接期间会话或角色已切换，未覆盖当前会话；请按需重新续接。"
+        current_baseline = await _baseline(scope, selected)
+        if active is None or active.id != current.id or selected != persona or current_baseline != baseline:
+            return "交接期间会话、角色或策略已切换，未覆盖当前会话；请按需重新续接。"
         created = await rollover_session(scope, current, baseline, reason="manual_rollover", handoff_json=handoff)
         await remember_session_persona(created.id, persona)
     return f"已续接新会话（#{created.sequence}，{persona.name}），结构化交接已保留。"
@@ -134,6 +136,7 @@ async def hard_reset_session_command(session: Session) -> str:
         return "权限不足：仅配置的超级用户可重置群聊会话。"
     scope = await get_or_create_scope(await resolve_scope_identity(session))
     async with persona_scope_lock(scope.id):
+        await invalidate_scope_participation(scope.id, session_factory=get_session)
         persona = await resolve_scope_persona(config, scope.id)
         baseline = await _baseline(scope, persona)
         await seal_scope_sessions(scope.id)
@@ -149,13 +152,13 @@ async def persona_command(session: Session, key: str = "") -> str:
     """List configured personas or atomically select a persona and start a clean topic."""
     if not key:
         scope = await _existing_scope(session)
-        selected = await resolve_scope_persona(config, scope.id) if scope else resolve_persona(config)
+        selected = await resolve_scope_persona(config, scope.id) if scope else resolve_persona(config.persona)
         lines = [f"当前角色：{selected.name}（{selected.key}）", "可用角色："]
-        for persona_key, definition in config.personas.items():
+        for persona_key, definition in config.persona.personas.items():
             markers = []
             if persona_key == selected.key:
                 markers.append("当前")
-            if persona_key == config.default_persona:
+            if persona_key == config.persona.default_persona:
                 markers.append("默认")
             suffix = f"［{'、'.join(markers)}］" if markers else ""
             lines.append(f"{persona_key}：{definition.name}{suffix}")
@@ -164,13 +167,13 @@ async def persona_command(session: Session, key: str = "") -> str:
     if not await _is_superuser(session):
         return "权限不足：仅配置的超级用户可切换群聊角色。"
     try:
-        persona = resolve_persona(config, key)
+        persona = resolve_persona(config.persona, key)
         if persona.reference_image and resolve_self_reference_image(persona.reference_image) is None:
             return "角色参考图当前不可用，未切换角色。请检查配置。"
     except ValueError:
         return "角色键或配置无效，未切换角色。使用 /llmchat persona 查看可用角色。"
     scope = await _existing_scope(session)
-    if scope is None and persona.key == config.default_persona:
+    if scope is None and persona.key == config.persona.default_persona:
         return f"当前已使用角色 {persona.name}，无需创建新会话。"
     if scope is None:
         scope = await get_or_create_scope(await resolve_scope_identity(session))
@@ -180,55 +183,12 @@ async def persona_command(session: Session, key: str = "") -> str:
         current = await get_active_session(scope.id)
         if selected == persona and (current is None or current.persona_hash == baseline.persona_hash):
             return f"当前已使用角色 {persona.name}，无需创建新会话。"
-        async with get_session() as db:
-            now = datetime.utcnow()
-            if current is not None:
-                previous = await db.get(ContextSession, current.id)
-                if previous is not None:
-                    previous.status = "closed"
-                    previous.close_reason = "persona_change"
-                    previous.closed_at = now
-            sequence = (
-                int(
-                    await db.scalar(
-                        select(func.max(ContextSession.sequence)).where(ContextSession.scope_id == scope.id)
-                    )
-                    or 0
-                )
-                + 1
-            )
-            created = ContextSession(
-                scope_id=scope.id,
-                sequence=sequence,
-                previous_session_id=current.id if current else None,
-                start_reason="persona_change",
-                model_name=baseline.model_name,
-                persona_hash=baseline.persona_hash,
-                system_version=baseline.system_version,
-                tool_schema_hash=baseline.tool_schema_hash,
-                policy_version=baseline.policy_version,
-                handoff_json="{}",
-            )
-            db.add(created)
-            await db.flush()
-            db.add(SessionPersonaSnapshot(session_id=created.id, snapshot_json=persona.baseline_text))
-            selection = await db.get(ScopePersonaSelection, scope.id)
-            if selection is None:
-                db.add(ScopePersonaSelection(scope_id=scope.id, persona_key=persona.key))
-            else:
-                selection.persona_key = persona.key
-                selection.updated_at = now
-            await db.commit()
-        await cancel_questions(scope_id=scope.id, reason="persona_changed")
-        mode = await companion_store.get_mode(scope.id, session_factory=get_session)
-        if mode.mode == "companion":
-            await companion_store.rebind_persona(scope.id, persona.key, now=datetime.now(UTC))
-            runtime = current_companion_service()
-            if runtime is not None:
-                await runtime.cancel_scope(scope.id)
-                runtime.wake()
+        await rebind_scope_persona(
+            scope.id, persona.key, now=datetime.now(UTC), session_factory=get_session, explicit_persona=True,
+        )
+        created = await _clean_session(scope, persona, "persona_change")
     await cancel_resumed_participant_turns(scope.id)
-    return f"已切换为 {persona.name}，创建新会话（#{sequence}）；不继承上一话题，关系与长期记忆未清除。"
+    return f"已切换为 {persona.name}，创建新会话（#{created.sequence}）；不继承上一话题，事实画像与长期记忆未清除。"
 
 
 def _count(value: object) -> str:
@@ -240,7 +200,7 @@ async def session_command(session: Session) -> str:
     """Show recorded scope state without creating a scope, session, or model request."""
     scope = await _existing_scope(session)
     if scope is None:
-        return f"当前没有活动会话\n当前角色：{resolve_persona(config).name}"
+        return f"当前没有活动会话\n当前角色：{resolve_persona(config.persona).name}"
     async with persona_scope_lock(scope.id):
         selected = await resolve_scope_persona(config, scope.id)
         current = await get_active_session(scope.id)

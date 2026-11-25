@@ -25,7 +25,7 @@ from .internal import settle_owned
 from ..identity import ChatIdentity
 from ..steering import steering_scope
 from .reactions import AppliedInputReactionFeedback
-from .claim_store import claim_contact, claim_wait_contact
+from .claim_store import claim_contact
 from .scope_kinds import bind_scope_channel
 from .participants import CompanionParticipantRegistry, companion_participants_scope
 from ..image_inputs import ImageInputs, image_inputs_scope
@@ -52,33 +52,22 @@ async def run_host_dialogue(
     clock: Callable[[], datetime],
     runner: Runner | None = None,
 ) -> DialogueOutcome:
-    """Consume one committed opportunity or explicit wait with native capabilities and receipts."""
-    if batch.inputs or batch.trigger not in {"wait", "opportunity"}:
-        raise ValueError("Host dialogue requires an input-free opportunity or explicit wait")
+    """Consume one committed opportunity with native capabilities and receipts."""
+    if batch.inputs or batch.trigger != "opportunity":
+        raise ValueError("Host dialogue requires an input-free committed opportunity")
     if not await batch.valid():
         return DialogueOutcome(decision=_END, status="cancelled")
     await bind_scope_channel(batch.scope, batch.session.channel)
     limits = companion_limits(config)
-    if batch.trigger == "opportunity":
-        origin, proposal = validate_opportunity(batch.opportunity, scope_id=batch.scope.id)
-        if (origin.persona_key, origin.mode_revision, origin.context_revision) != (
-            batch.mode.persona_key,
-            batch.mode.revision,
-            batch.mode.context_revision,
-        ):
-            return DialogueOutcome(decision=_END, status="cancelled")
-        claim = await claim_contact(
-            batch.scope.id,
-            batch.mode.persona_key,
-            proposal.member_ref,
-            proposal,
-            now=clock(),
-            origin=origin,
-            limits=limits,
-        )
-    else:
-        reserved = await claim_wait_contact(batch.mode, now=clock(), limits=limits)
-        claim, proposal = reserved if reserved is not None else (None, None)
+    origin, proposal = validate_opportunity(batch.opportunity, scope_id=batch.scope.id)
+    if (origin.persona_key, origin.policy_revision, origin.context_revision) != (
+        batch.policy.persona_key, batch.policy.revision, batch.policy.context_revision
+    ):
+        return DialogueOutcome(decision=_END, status="cancelled")
+    claim = await claim_contact(
+        batch.scope.id, batch.policy.persona_key, proposal.member_ref, proposal,
+        now=clock(), origin=origin, limits=limits,
+    )
     if claim is None:
         # A blocked unsolicited wake is consumed, never turned into a polling alarm.
         return DialogueOutcome(decision=_END)
@@ -100,7 +89,6 @@ async def run_host_dialogue(
         await inputs.aclose()
         await feedback.aclose()
         raise
-    decision = _END
     native_status = "failed"
     settlement = "failed"
     reason = "host_preparation_failed"
@@ -144,14 +132,16 @@ async def run_host_dialogue(
                     raise CompanionLeaseLost("Host wake changed before native preparation")
                 turn_config = deepcopy(config)
                 try:
-                    model = get_model_config(turn_config.model, batch.scope.channel_id)
+                    model = get_model_config(turn_config.chat.model, batch.scope.channel_id)
                 except ModelNotFoundError:
-                    model = get_model_config(turn_config.model)
+                    model = get_model_config(turn_config.chat.model)
                 model_name = pin_main_model(model).name
                 state = await store.read_companion_context(batch.scope.id, claim.persona_key, claim.user_id)
                 if state is None:
                     raise CompanionLeaseLost("Host companion state is no longer enabled")
-                facts = _contact_context(proposal, state, now=clock())
+                facts = await _contact_context(
+                    proposal, state, now=clock(), user_id=claim.user_id, channel_id=batch.scope.channel_id
+                )
                 facts.update(
                     {
                         "trigger": batch.trigger,
@@ -178,8 +168,8 @@ async def run_host_dialogue(
                     or prepared.agent_access.trigger_kind != "autonomous"
                     or prepared.agent_access.raw_user_text
                     or prepared.persona.key != claim.persona_key
-                    or prepared.conversation_mode != "companion"
-                    or prepared.companion_revision != claim.mode_revision
+                    or not prepared.scope_policy.proactive_contact
+                    or prepared.scope_policy.revision != claim.policy_revision
                 ):
                     raise CompanionLeaseLost("Prepared host turn differs from its durable destination")
                 if not await store.bind_contact_turn(claim, prepared.agent_access.turn_id, now=clock()):
@@ -204,7 +194,6 @@ async def run_host_dialogue(
                     allow_failure_reply=False,
                 )
                 native_status = result if result in {"completed", "silent", "declined", "partial"} else "failed"
-                decision = control.decision
                 settlement = (
                     "delivered"
                     if prepared.delivery_state.confirmed_deliveries
@@ -287,6 +276,4 @@ async def run_host_dialogue(
             else "failed"
         )
     )
-    return DialogueOutcome(
-        decision=decision if status == "completed" else _END, status=status, confirmed_deliveries=count
-    )
+    return DialogueOutcome(decision=_END, status=status, confirmed_deliveries=count)

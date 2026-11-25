@@ -540,3 +540,87 @@ async def test_answer_waits_old_task_and_cannot_absorb_new_ordinary_input() -> N
     assert await asyncio.wait_for(wrapped(_session("other", user="other"), Contexts()), 5) == ["other"]
     release_answer.set()
     assert await asyncio.wait_for(asyncio.gather(root, answer, later), 5) == [["root"], ["answer"], ["later"]]
+
+
+@pytest.mark.asyncio
+async def test_exchange_eligibility_is_member_local_and_does_not_cancel_parallel_member(monkeypatch):
+    from plugins.llm_chat.companion.types import ScopePolicySnapshot
+    from plugins.llm_chat.participation_admission import MemberAdmission
+    from plugins.llm_chat import participation_admission
+
+    policy = ScopePolicySnapshot(71, "followup", False, 5, "alpha", None, 0)
+    async def current(_session, _admission):
+        return True
+    monkeypatch.setattr(participation_admission, "admission_current", current)
+    ready_a, ready_b, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    owners = {}
+    async def handler(session, _ctx):
+        state = current_steering()
+        owners[session.user.id] = state
+        state.processor = _message
+        (ready_a if session.user.id == "a" else ready_b).set()
+        await release.wait()
+        return await state.drain()
+    wrapped = channel_turns.steer_participant_turn(handler)
+    a, b, c = _session("a-root", user="a"), _session("b-root", user="b"), _session("c", user="c")
+    def ctx(directed):
+        return Contexts({"$llm_chat_member_admission": MemberAdmission(policy, directed)})
+    task_a = asyncio.create_task(wrapped(a, ctx(True)))
+    await ready_a.wait()
+    assert channel_turns.participant_owner_accepts(a, policy)
+    assert not channel_turns.participant_owner_accepts(b, policy)
+    assert not channel_turns.participant_owner_accepts(c, policy)
+    task_b = asyncio.create_task(wrapped(b, ctx(True)))
+    await ready_b.wait()
+    assert not task_a.done()
+    assert await wrapped(_session("a-supplement", "Animation too?", user="a"), ctx(False)) is BLOCK
+    release.set()
+    result_a, result_b = await asyncio.gather(task_a, task_b)
+    assert [item["content"] for item in result_a] == ["Animation too?"]
+    assert result_b == []
+
+
+@pytest.mark.asyncio
+async def test_queued_policy_revocation_does_not_open_a_new_owner(monkeypatch):
+    from plugins.llm_chat.companion.types import ScopePolicySnapshot
+    from plugins.llm_chat.participation_admission import MemberAdmission
+    from plugins.llm_chat import participation_admission
+
+    policy = ScopePolicySnapshot(72, "followup", False, 5, "alpha", None, 0)
+    valid = True
+    checked = asyncio.Event()
+    async def current(_session, _admission):
+        checked.set()
+        return valid
+    monkeypatch.setattr(participation_admission, "admission_current", current)
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    async def handler(session, _ctx):
+        calls.append(session.event.message.id)
+        assert current_steering().seal_input()
+        entered.set()
+        await release.wait()
+        return BLOCK
+    wrapped = channel_turns.steer_participant_turn(handler)
+    def ctx():
+        return Contexts({"$llm_chat_member_admission": MemberAdmission(policy, True)})
+    root = asyncio.create_task(wrapped(_session("root"), ctx()))
+    await entered.wait()
+    checked.clear()
+    queued = asyncio.create_task(wrapped(_session("queued"), ctx()))
+    await checked.wait()
+    valid = False
+    channel_turns.fence_participant_scope(72)
+    release.set()
+    await asyncio.gather(root, queued)
+    assert calls == ["root"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_receipt_seal_keeps_final_delivery_boundary_but_refuses_new_input():
+    state = SteeringState(_session("root"), Contexts())
+    assert state.seal_input()
+    assert not state.receive(_session("new"), Contexts())
+    with steering_scope(state):
+        check_steer_boundary()
+    await state.aclose()

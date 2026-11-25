@@ -48,7 +48,7 @@ from ..core.delivery import (
     require_llm_chat_delivery,
 )
 from ..reply_payload import supports_reply
-from ..prepared_media import PreparedMedia, confirm_media, consume_media, resolve_media
+from ..prepared_media import PreparedMedia, confirm_media, consume_media, resolve_media, prepared_image_delivery_scope
 from ._message_models import (
     MESSAGE_SEGMENTS,
     LinkSegment,
@@ -247,11 +247,13 @@ def _resolve_reply(session: Session, reference: str | None) -> str | None:
         return None
     registry = current_companion_participants()
     if registry is None or not isinstance(reference, str) or not reference:
-        raise DeliveryRejected("reply_to_ref requires a live companion input reference")
+        raise DeliveryRejected("reply_to_ref requires a live companion input reference; nothing was sent")
     try:
         return registry.resolve_reply(session, reference)
     except ValueError:
-        raise DeliveryRejected("Reply target is unavailable in this conversation; do not guess a message ID") from None
+        raise DeliveryRejected(
+            "Reply target is unavailable in this conversation; nothing was sent. Do not guess a message ID"
+        ) from None
 
 
 async def _resolve_mentions(
@@ -365,12 +367,7 @@ def register_send_msg(
         filesystem paths and URLs are preserved, never escape-decoded. Invalid prose is rejected before any send.
         Text is literal, never Satori markup. Place mentions exactly where direct address belongs; use current_user
         or an opaque current-channel participant_ref, never a raw ID.
-        In shared companion conversations, each current input has its own host-bound speaker, participant_ref
-        and reply_to_ref. Use that input's reply_to_ref to quote the message you are actually answering; use
-        separate calls to answer different people. Omitting it sends to the group without an automatic root
-        quote. For a mention, use that input's participant_ref; current_user is not a name for the latest
-        speaker and is rejected when multiple members are involved. Reply selection never changes tool
-        authority, current-user permissions or the channel. References from history or another turn are invalid.
+        Only pass fields declared in this run's schema. Never pass history references or platform message IDs.
         At most three mention occurrences are allowed, including repeats. Obtain media_ref from a preparation tool
         first, then place media segments anywhere in this message. Media references expire with this generation
         and cannot be reused after a send attempt. On OneBot, audio, video, file, and merged forward must be standalone.
@@ -381,7 +378,11 @@ def register_send_msg(
         Args:
             segments: Tagged text, mention, link, emoji, media, break, or style segments, in exact visible order.
             delay_seconds: Target interval from the preceding confirmed or possibly confirmed delivery.
-            reply_to_ref: Exact current companion input reference to quote; omission keeps the mode's default behavior.
+            reply_to_ref: Quote only an exact host-issued reference on a live companion input itself, never
+                a channel-read reference, history value, raw ID or guess. Use separate calls to reply to
+                different people. Omit the field to send to the group without an automatic root quote.
+                For mentions use the intended input's participant_ref; current_user is ambiguous with multiple
+                speakers. Quoting never changes the tool's authority or destination.
         Returns:
             A privacy-safe confirmation and guidance, without message content or capability references.
         """
@@ -439,17 +440,18 @@ def register_send_msg(
             started = True
 
         try:
-            await send_with_delivery(
-                session,
-                payload,
-                state,
-                delay_seconds=delay,
-                texts=[projection],
-                media=len(media),
-                text_message=text_message,
-                before_start=before_start,
-                reply_to_id=reply_to_id,
-            )
+            with prepared_image_delivery_scope(session, media):
+                await send_with_delivery(
+                    session,
+                    payload,
+                    state,
+                    delay_seconds=delay,
+                    texts=[projection],
+                    media=len(media),
+                    text_message=text_message,
+                    before_start=before_start,
+                    reply_to_id=reply_to_id,
+                )
         except SteerPending:
             release_unstarted_message(state, projection, media_count=len(media), text_message=text_message)
             raise

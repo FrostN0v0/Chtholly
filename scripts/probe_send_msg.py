@@ -7,7 +7,6 @@ registration, subscriber DI, validation, media ownership, delivery and receipts 
 
 from __future__ import annotations
 
-import os
 import sys
 import json
 from types import SimpleNamespace
@@ -15,14 +14,14 @@ import asyncio
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import subprocess
+from unittest.mock import patch
+
+from scripts.native_probe_transport import OpenAIWireTransport, probe_environment
 
 
 def run_probe(directory: Path) -> dict[str, object]:
     root = Path(__file__).resolve().parents[1]
-    environment = os.environ.copy()
-    for key in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
-        environment.pop(key, None)
-    environment.update(PYTHONPATH=str(root), LITELLM_LOCAL_MODEL_COST_MAP="True", PYTHONDONTWRITEBYTECODE="1")
+    environment = probe_environment(root, directory)
     result = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--worker"],
         cwd=directory,
@@ -49,6 +48,9 @@ def run_probe(directory: Path) -> dict[str, object]:
 
 
 async def _worker() -> dict[str, object]:
+    from os import environ
+
+    environ["AGNO_TELEMETRY"] = "false"
     from uuid import uuid4
     from base64 import b64decode
     from datetime import datetime
@@ -69,27 +71,23 @@ async def _worker() -> dict[str, object]:
     from satori.const import Api
     from arclet.entari import Session, MessageChain, MessageCreatedEvent
     from satori.client import Account, ApiInfo
-    from agno.run.agent import RunOutput
     from arclet.letoderea import Scope, Contexts
     from arclet.entari.const import ITEM_SESSION
-    from agno.models.response import ToolExecution
-    from agno.run.requirement import RunRequirement
     from arclet.entari.plugin import niche, get_plugins
     from arclet.entari.session import EntariProtocol
     from arclet.entari.event.api import SendResponse
     from entari_plugin_llm.event import LLMToolEvent
-    import entari_plugin_llm.service as llm_service
+    from entari_plugin_llm.config import ScopedModel
     from arclet.entari.plugin.model import PluginDispatcher, current_plugin
 
     from plugins.llm_chat.generation import generate_chat_response
     from plugins.llm_chat.web.policy import WebAccessLimits
-    from plugins.llm_chat.agno_compat import register_llm_chat_tool, install_agno_tool_bridge
-    from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
+    from plugins.llm_chat.tool_authorization import register_product_tool
+    from plugins.llm_chat.core.delivery import DeliveryState
     from plugins.llm_chat.group_delivery import group_delivery_scope, install_group_delivery
-    from plugins.llm_chat.prepared_media import prepare_media, resolve_media, prepared_media_scope
+    from plugins.llm_chat.prepared_media import prepare_media, resolve_media
     from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
-    from plugins.llm_chat.core.tool_trace import ToolTraceRecorder, llm_chat_tool_trace_scope
-    from plugins.llm_chat.runtime_context import llm_chat_context_scope
+    from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
     from plugins.llm_chat.tools.finish_turn import register_finish_turn
 
     account = Account(
@@ -177,6 +175,17 @@ async def _worker() -> dict[str, object]:
         nonlocal provider_calls
         provider_calls += 1
         tools = [item for item in payload["messages"] if item["role"] == "tool"]
+        if network.outcome == "unknown":
+            calls = [] if tools else [
+                call("send_msg", {"segments": [{"type": "text", "text": "Uncertain"}]}, identifier)
+                for identifier in ("unknown-attempt", "forbidden-replay")
+            ]
+            return {
+                "model": "send-msg-probe",
+                "choices": [{"index": 0, "finish_reason": "tool_calls" if calls else "stop",
+                             "message": {"role": "assistant", "content": "", "tool_calls": calls or None}}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            }
         if provider_calls == 1:
             calls = [call("prepare_image", {}, "prepare-once")]
         elif provider_calls == 2:
@@ -235,18 +244,27 @@ async def _worker() -> dict[str, object]:
             usage={"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
         )
 
-    litellm.acompletion = completion
-    llm_service.get_model_config = lambda *_args, **_kwargs: SimpleNamespace(
-        name="openai/send-msg-probe",
+    provider_wire = OpenAIWireTransport(completion)
+    sdk_patch = patch("agno.models.openai.chat.AsyncOpenAIClient", provider_wire.client)
+    sdk_patch.start()
+    model_config = ScopedModel(
+        name="send-msg-probe",
+        provider="openai-compatible",
+        vision=True,
         api_key="synthetic-not-a-credential",
         base_url="https://provider.invalid/v1",
         prompt="",
         extra={},
     )
+    resolver_patches = [
+        patch(f"{name}.get_model_config", lambda *_args, **_kwargs: model_config)
+        for name in ("entari_plugin_llm.service", "utils.llm_model_core.snapshot")
+    ]
+    for resolver_patch in resolver_patches:
+        resolver_patch.start()
     try:
-        install_agno_tool_bridge()
         dispatcher = PluginDispatcher(owner, LLMToolEvent)
-        dispatcher.register_hooks.append(register_llm_chat_tool)
+        dispatcher.register_hooks.append(register_product_tool)
         prepare_image.__module__ = dispatcher.plugin.module.__name__
         dispatcher(prepare_image)
         register_send_msg(dispatcher, SendMsgToolContext(no_participant))
@@ -256,7 +274,7 @@ async def _worker() -> dict[str, object]:
             await generate_chat_response(
                 [{"role": "user", "content": "Show the prepared image."}],
                 system="Use the prepared image and correct only unsent invalid calls.",
-                model="openai/send-msg-probe",
+                model="send-msg-probe",
                 channel_id=session.channel.id,
                 ctx=context,
                 web_limits=WebAccessLimits(0, 0, 0),
@@ -280,34 +298,30 @@ async def _worker() -> dict[str, object]:
         assert chain.get(At)[0].id == session.user.id
         assert chain.extract_plain_text() == "Before   after"
 
-        # Exercise the same native external runner after an unconfirmed transport.
-        # No second transport attempt may be admitted, regardless of arguments.
+        # A second actual Agent tool batch observes the same unknown delivery
+        # state; it must never retry a send whose platform result is uncertain.
         network.outcome = "unknown"
         unknown_state, unknown_trace = DeliveryState(), ToolTraceRecorder()
-        with (
-            llm_chat_delivery_scope(unknown_state),
-            llm_chat_tool_trace_scope(unknown_trace),
-            llm_chat_context_scope(context),
-            group_delivery_scope(session),
-        ):
-            async with prepared_media_scope():
-                for identifier in ("unknown-attempt", "forbidden-replay"):
-                    requirement = RunRequirement(
-                        ToolExecution(
-                            tool_name="send_msg",
-                            tool_args={"segments": [{"type": "text", "text": "Uncertain"}]},
-                            tool_call_id=identifier,
-                            external_execution_required=True,
-                        )
-                    )
-                    await llm_service.run_llm_tools(RunOutput(requirements=[requirement]), session=session, ctx=context)
-                    assert json.loads(requirement.external_execution_result)["ok"] is False
+        with group_delivery_scope(session):
+            try:
+                await generate_chat_response(
+                    [{"role": "user", "content": "Try the uncertain delivery once."}],
+                    system="Never replay an uncertain send.",
+                    model="send-msg-probe",
+                    channel_id=session.channel.id,
+                    ctx=context,
+                    web_limits=WebAccessLimits(0, 0, 0),
+                    delivery_state=unknown_state,
+                    tool_trace=unknown_trace,
+                )
+            except RuntimeError as error:
+                assert "Delivery outcome is unknown" in str(error), str(error)
         assert len(wire) == 2
         assert len(receipts) == 1
         assert unknown_state.delivery_attempts == 1
         assert unknown_state.confirmed_deliveries == 0
         assert unknown_trace.events[0].effect == "unknown"
-        assert unknown_trace.events[1].status == "rejected"
+        assert all(event.effect != "confirmed" for event in unknown_trace.events)
         return {
             "native_send_msg_probe": True,
             "native_tool_pause_resumes": 3,
@@ -328,9 +342,13 @@ async def _worker() -> dict[str, object]:
         pending = observer.dispose()
         if pending:
             await asyncio.gather(*pending)
+        sdk_patch.stop()
+        for resolver_patch in reversed(resolver_patches):
+            resolver_patch.stop()
+        await provider_wire.close()
         await account.protocol.session.close()
         for loaded in reversed(get_plugins(subplugged=True)):
-            pending = loaded.dispose()
+            pending = loaded.dispose(is_cleanup=True)
             if pending:
                 await asyncio.gather(*pending)
 

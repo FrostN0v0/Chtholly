@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import cast
 from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
@@ -10,7 +9,6 @@ from collections.abc import Mapping, Sequence
 from .types import ChatMessage
 from .user_turns import update_user_payload
 
-MAX_CHANNEL_CONTEXT_CHARS = 12_000
 _CONTEXT_FIELDS = (
     "participant_ref",
     "display_name",
@@ -65,12 +63,7 @@ def build_channel_context(
             "truncated": len(selected) < len(messages),
         }
 
-    selected: list[Mapping[str, object]] = []
-    for item in reversed(messages[-requested_messages:]):
-        candidate = [item, *selected]
-        if len(json.dumps(encode(candidate), ensure_ascii=False, separators=(",", ":"))) > MAX_CHANNEL_CONTEXT_CHARS:
-            break
-        selected = candidate
+    selected = messages[-requested_messages:] if requested_messages else []
     return ChannelContextSnapshot(encode(selected))
 
 

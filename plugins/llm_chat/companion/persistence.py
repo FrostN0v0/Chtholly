@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from hashlib import sha256
 from secrets import token_hex
 from datetime import UTC, datetime, timezone, timedelta
 from itertools import chain
@@ -13,18 +14,19 @@ from collections.abc import AsyncIterator
 from sqlalchemy import text, event, select, inspect
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from utils.companion_core import LifeState, AttentionUpdate, ContactProposal
+from utils.companion_core import AttentionUpdate, ContactProposal, ReflectionProposal
 
 from .types import (
     ReviewClaim,
     ContactClaim,
-    ModeSnapshot,
+    ScopePolicySnapshot,
     MemberSnapshot,
     CompanionConflict,
     CompanionCorruptState,
     freeze,
 )
-from .models import CompanionLife, CompanionMode, CompanionMember, CompanionReview, CompanionContact
+from .models import ContactReview, CompanionMember, CompanionContact
+from ..scope_policy_models import ScopePolicy
 from ..models import ChatScope, ReminderPreference, ScopePersonaSelection
 from ..activity_changes import record_turn_change, record_activity_change
 from .scope_kind_models import CompanionScopeKind
@@ -32,7 +34,7 @@ from .scope_kind_models import CompanionScopeKind
 UTC = UTC
 SHANGHAI = timezone(timedelta(hours=8))
 ACTIVE = "active"
-FINAL_STATUSES = frozenset({"delivered", "silent", "declined", "failed", "cancelled", "unknown"})
+FINAL_STATUSES = frozenset({"delivered", "silent", "declined", "failed", "cancelled", "unknown", "expired"})
 
 
 def naive(value: datetime, name: str = "now") -> datetime:
@@ -70,12 +72,6 @@ def decode(model: Any, raw: str, label: str) -> Any:
         return model.model_validate(json.loads(raw))
     except (ValueError, TypeError) as error:
         raise CompanionCorruptState(f"Invalid persisted {label}") from error
-
-
-def life_state(row: CompanionLife | None) -> LifeState:
-    if row is not None and row.version < 0:
-        raise CompanionCorruptState("Invalid persisted LifeState version")
-    return decode(LifeState, row.state_json, "LifeState") if row is not None else LifeState()
 
 
 def attention_state(raw: str) -> AttentionUpdate:
@@ -125,7 +121,7 @@ async def transaction(session_factory: Any = None) -> AsyncIterator[AsyncSession
                 # Capture before autoflush clears attribute history. This covers
                 # cancellation/recovery and transport in-place updates alike.
                 for row in chain(sync_session.new, sync_session.dirty, sync_session.deleted):
-                    if not isinstance(row, (CompanionReview, CompanionContact)):
+                    if not isinstance(row, (ContactReview, CompanionContact)):
                         continue
                     if (
                         row not in sync_session.new
@@ -133,8 +129,8 @@ async def transaction(session_factory: Any = None) -> AsyncIterator[AsyncSession
                         and not sync_session.is_modified(row)
                     ):
                         continue
-                    if isinstance(row, CompanionReview):
-                        reviews[(row.scope_id, row.lease_token)] = row in sync_session.deleted
+                    if isinstance(row, ContactReview):
+                        reviews[(row.scope_id, row.committed_ref or row.lease_token)] = row in sync_session.deleted
                     elif isinstance(row, CompanionContact):
                         state = inspect(row)
                         ownership_changed = row not in sync_session.new and any(
@@ -168,13 +164,14 @@ async def transaction(session_factory: Any = None) -> AsyncIterator[AsyncSession
                 await record_turn_change(db, turn_id, deleted=deleted)
 
 
-def mode_snapshot(row: CompanionMode | None, scope_id: int, persona_key: str = "") -> ModeSnapshot:
+def policy_snapshot(row: ScopePolicy | None, scope_id: int, persona_key: str = "") -> ScopePolicySnapshot:
     if row is None:
-        return ModeSnapshot(scope_id, "normal", 0, persona_key, None, 0)
-    if row.mode not in {"normal", "companion"} or row.revision < 0 or row.context_revision < 0:
-        raise CompanionCorruptState("Invalid persisted conversation mode")
-    return ModeSnapshot(
-        row.scope_id, row.mode, row.revision, row.persona_key, aware(row.next_review_at), row.context_revision
+        return ScopePolicySnapshot(scope_id, "followup", False, 0, persona_key, None, 0)
+    if row.participation not in {"directed", "followup", "ambient"} or row.revision < 0 or row.context_revision < 0:
+        raise CompanionCorruptState("Invalid persisted scope policy")
+    return ScopePolicySnapshot(
+        row.scope_id, row.participation, row.proactive_contact, row.revision, row.persona_key,
+        aware(row.next_review_at), row.context_revision
     )
 
 
@@ -201,17 +198,20 @@ async def native_scope(db: AsyncSession, scope_id: int, persona_key: str | None 
         raise CompanionConflict("Unknown chat scope")
     if persona_key is not None:
         selection = await db.get(ScopePersonaSelection, scope_id)
-        if selection is None or selection.persona_key != persona_key:
-            raise CompanionConflict("Companion persona does not match the native scope selection")
+        policy = await db.get(ScopePolicy, scope_id)
+        if policy is None or policy.persona_key != persona_key or (
+            selection is not None and selection.persona_key != persona_key
+        ):
+            raise CompanionConflict("Contact persona does not match the effective scope policy")
     return scope
 
 
-async def enabled_mode(db: AsyncSession, scope_id: int, persona_key: str) -> CompanionMode | None:
-    row = await db.get(CompanionMode, scope_id)
-    if row is None or row.mode != "companion" or row.persona_key != persona_key:
+async def contact_policy(db: AsyncSession, scope_id: int, persona_key: str) -> ScopePolicy | None:
+    row = await db.get(ScopePolicy, scope_id)
+    if row is None or not row.proactive_contact or row.persona_key != persona_key:
         return None
     selection = await db.get(ScopePersonaSelection, scope_id)
-    if selection is None or selection.persona_key != persona_key or await db.get(ChatScope, scope_id) is None:
+    if (selection is not None and selection.persona_key != persona_key) or await db.get(ChatScope, scope_id) is None:
         return None
     return row
 
@@ -226,10 +226,9 @@ async def permitted(db: AsyncSession, scope_id: int, user_id: str) -> bool:
 
 async def review_rows(
     db: AsyncSession, claim: ReviewClaim, now: datetime
-) -> tuple[CompanionMode, CompanionReview] | None:
-    mode = await enabled_mode(db, claim.scope_id, claim.persona_key)
-    review = await db.get(CompanionReview, claim.lease_token)
-    life = await db.get(CompanionLife, (claim.scope_id, claim.persona_key))
+) -> tuple[ScopePolicy, ContactReview] | None:
+    mode = await contact_policy(db, claim.scope_id, claim.persona_key)
+    review = await db.get(ContactReview, claim.lease_token)
     if (
         mode is None
         or review is None
@@ -237,14 +236,12 @@ async def review_rows(
         or mode.review_token != claim.lease_token
         or mode.review_deadline is None
         or mode.review_deadline <= now
-        or mode.revision != claim.mode_revision
+        or mode.revision != claim.policy_revision
         or mode.context_revision != claim.context_revision
         or review.scope_id != claim.scope_id
         or review.persona_key != claim.persona_key
-        or review.mode_revision != claim.mode_revision
+        or review.policy_revision != claim.policy_revision
         or review.context_revision != claim.context_revision
-        or review.life_version != claim.life_version
-        or (life.version if life else 0) != claim.life_version
     ):
         return None
     return mode, review
@@ -255,7 +252,7 @@ def bound_contact(row: CompanionContact | None, claim: ContactClaim) -> bool:
         row.attempt_ref,
         row.scope_id,
         row.persona_key,
-        row.mode_revision,
+        row.policy_revision,
         row.context_revision,
         row.member_ref,
         row.member_version,
@@ -263,11 +260,12 @@ def bound_contact(row: CompanionContact | None, claim: ContactClaim) -> bool:
         row.platform_user_id,
         row.display_name,
         row.lease_token,
+        row.origin_proposal_digest or "",
     ) == (
         claim.attempt_ref,
         claim.scope_id,
         claim.persona_key,
-        claim.mode_revision,
+        claim.policy_revision,
         claim.context_revision,
         claim.member_ref,
         claim.member_version,
@@ -275,6 +273,7 @@ def bound_contact(row: CompanionContact | None, claim: ContactClaim) -> bool:
         claim.platform_user_id,
         claim.display_name,
         claim.lease_token,
+        claim.origin_proposal_digest,
     )
 
 
@@ -286,7 +285,7 @@ async def validate_contact_target(db: AsyncSession, scope_id: int, proposal: Con
         if kind is None or kind.kind != "text":
             raise CompanionConflict("Channel contact requires a host-observed native text channel")
         return
-    mode = await db.get(CompanionMode, scope_id)
+    mode = await db.get(ScopePolicy, scope_id)
     member = await db.get(CompanionMember, (scope_id, mode.persona_key, proposal.member_ref)) if mode else None
     if member is None:
         raise CompanionConflict("Companion contact requires a registered member")
@@ -299,8 +298,36 @@ async def validate_contact_target(db: AsyncSession, scope_id: int, proposal: Con
 async def valid_contact(db: AsyncSession, row: CompanionContact | None, claim: ContactClaim, now: datetime) -> bool:
     if not bound_contact(row, claim) or row.status != ACTIVE or row.lease_deadline <= now:
         return False
-    mode = await enabled_mode(db, claim.scope_id, claim.persona_key)
-    if mode is None or mode.revision != claim.mode_revision or mode.context_revision != claim.context_revision:
+    from .validity import action_block_reason, action_window_current, source_items
+
+    proposal = contact_proposal(row.proposal_json)
+    window = proposal.action_window
+    if (claim.action_not_before, claim.action_not_after) != (
+        datetime.fromisoformat(window.not_before) if window and window.not_before else None,
+        datetime.fromisoformat(window.not_after) if window and window.not_after else None,
+    ):
+        return False
+    if action_block_reason(proposal, now.replace(tzinfo=UTC)) is not None:
+        return False
+    if not await action_window_current(
+        db, claim.scope_id, claim.persona_key, proposal, source_items(row.source_items_json)
+    ):
+        return False
+    mode = await contact_policy(db, claim.scope_id, claim.persona_key)
+    if mode is None or mode.revision != claim.policy_revision or mode.context_revision != claim.context_revision:
+        return False
+    review = await db.scalar(select(ContactReview).where(ContactReview.committed_ref == row.origin_review_token))
+    if (
+        review is None or review.status != "completed" or review.proposal_json is None
+        or (review.scope_id, review.persona_key, review.policy_revision, review.context_revision)
+        != (claim.scope_id, claim.persona_key, claim.policy_revision, claim.context_revision)
+        or sha256(review.proposal_json.encode("utf-8")).hexdigest() != review.proposal_digest
+        or row.origin_proposal_digest is None
+        or review.proposal_digest != row.origin_proposal_digest
+    ):
+        return False
+    committed = decode(ReflectionProposal, review.proposal_json, "contact review")
+    if committed.contact != contact_proposal(row.proposal_json):
         return False
     if claim.target == "channel":
         kind = await db.get(CompanionScopeKind, claim.scope_id)
@@ -315,9 +342,9 @@ async def valid_contact(db: AsyncSession, row: CompanionContact | None, claim: C
     )
 
 
-async def invalidate(db: AsyncSession, mode: CompanionMode, now: datetime, reason: str) -> None:
+async def invalidate(db: AsyncSession, mode: ScopePolicy, now: datetime, reason: str) -> None:
     if mode.review_token is not None:
-        review = await db.get(CompanionReview, mode.review_token)
+        review = await db.get(ContactReview, mode.review_token)
         if review is not None and review.status == ACTIVE:
             review.status, review.reason, review.finished_at = "cancelled", reason, now
     mode.review_token = mode.review_deadline = None
@@ -331,7 +358,9 @@ async def invalidate(db: AsyncSession, mode: CompanionMode, now: datetime, reaso
     ).all()
     for row in rows:
         confirmed = receipts(row)
-        row.status = "unknown" if row.transport_inflight else ("delivered" if confirmed else "cancelled")
+        row.status = "unknown" if row.transport_inflight else (
+            "delivered" if confirmed else ("unknown" if row.transport_started_at is not None else "cancelled")
+        )
         row.reason, row.finished_at = reason, now
         row.lease_deadline = now
         if row.transport_started_at is not None:
@@ -365,5 +394,7 @@ def contact_snapshot(row: CompanionContact) -> dict:
             "receipts": receipts(row),
             "created_at": aware(row.created_at),
             "finished_at": aware(row.finished_at),
+            "origin_proposal_digest": row.origin_proposal_digest,
+            "source_items": tuple(json.loads(row.source_items_json)),
         }
     )

@@ -1,36 +1,41 @@
 #!/opt/chtholly/.venv/bin/python
-"""Apply saved configuration with health-checked hot updates or process restarts."""
+"""Apply authorized native configuration sets, without locking across Bot stop."""
 
 from __future__ import annotations
 
+import argparse
+import json
+import logging
 import os
 import re
-import grp
-import json
-import time
-from uuid import uuid4
-import fcntl
-import hashlib
-import logging
-from pathlib import Path, PurePosixPath
-from datetime import UTC, datetime
+import stat
 import subprocess
+import time
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from http.cookies import SimpleCookie
+from pathlib import Path, PurePosixPath
+from uuid import uuid4
 import urllib.error
 import urllib.request
-from collections.abc import Mapping
 
-from utils.webui_config_core import validate_candidate
+from utils.webui_config_core import validate_config
+from utils.webui_config_core.file_set import (
+    HASH_SCOPE, ConfigSetSnapshot, SourcePolicy, capture_config_set,
+    load_config_set, recover_config_set, restore_config_set, save_config_set,
+)
 from utils.webui_config_core.templates import expand_environment_template
 
 CONFIG_PATH = Path("/opt/chtholly/entari.yml")
+MANAGED_PATH = Path("/etc/chtholly/config-files.json")
 STATE_DIR = Path("/var/lib/chtholly-config-apply")
 RUNTIME_DIR = Path("/run/chtholly-config-apply")
-LAST_GOOD_PATH = STATE_DIR / "last-good.yml"
+LAST_GOOD_PATH = STATE_DIR / "last-good.json"
 STATUS_PATH = STATE_DIR / "status.json"
-NEXT_PATH = STATE_DIR / "next.yml"
 PUBLIC_STATUS_PATH = RUNTIME_DIR / "status.json"
 REQUEST_PATH = RUNTIME_DIR / "restart.request"
+SYSTEMD_DIR = Path("/etc/systemd/system")
+CONFIG_SET_STATE_DIR = Path("/var/lib/chtholly-config-set")
 LOCK_PATH = RUNTIME_DIR / "apply.lock"
 SERVICE_NAME = "chtholly.service"
 API_URL = "http://127.0.0.1:8120"
@@ -52,8 +57,15 @@ class _NoApiRedirects(urllib.request.HTTPRedirectHandler):
 _API_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoApiRedirects())
 
 
-def digest(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+def require_linux_root() -> None:
+    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0:
+        raise RuntimeError("The configuration controller requires Linux root")
+
+
+def bot_gid() -> int:
+    import grp
+
+    return grp.getgrnam("chtholly").gr_gid
 
 
 def atomic_write(path: Path, data: bytes, *, mode: int = 0o600, gid: int = 0) -> None:
@@ -66,59 +78,82 @@ def atomic_write(path: Path, data: bytes, *, mode: int = 0o600, gid: int = 0) ->
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, path)
-        directory_fd = os.open(path.parent, os.O_RDONLY)
+        descriptor = os.open(path.parent, os.O_RDONLY)
         try:
-            os.fsync(directory_fd)
+            os.fsync(descriptor)
         finally:
-            os.close(directory_fd)
+            os.close(descriptor)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def write_config(data: bytes) -> None:
-    # The service has a writable file mount, not a writable source directory.
-    with CONFIG_PATH.open("r+b") as stream:
-        stream.write(data)
-        stream.truncate()
-        stream.flush()
-        os.fsync(stream.fileno())
+def _trusted_path(path: Path, *, directory: bool = False) -> None:
+    info = path.lstat()
+    regular = stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode)
+    if not regular or info.st_uid != 0 or info.st_mode & 0o022:
+        raise ValueError("The managed configuration authorization must be root-owned and not writable by others")
 
 
-def record_status(
-    result: str,
-    candidate: bytes,
-    request_id: str | None,
-    *,
-    reason: str = "",
-    application_mode: str = "restart",
-) -> None:
+def load_policy() -> SourcePolicy:
+    # Neither browser payloads nor the Bot may grant root another path. Check
+    # every containing directory so a trusted-looking file cannot be swapped.
+    _trusted_path(MANAGED_PATH)
+    for parent in MANAGED_PATH.parents:
+        _trusted_path(parent, directory=True)
+    document = json.loads(MANAGED_PATH.read_bytes())
+    if not isinstance(document, dict) or set(document) != {"root", "files", "directories"}:
+        raise ValueError("Invalid managed configuration authorization")
+    if document["root"] != str(CONFIG_PATH):
+        raise ValueError("Managed root does not match the controller root")
+
+    def paths(key: str) -> frozenset[Path]:
+        values = document[key]
+        if not isinstance(values, list) or any(not isinstance(item, str) for item in values):
+            raise ValueError("Invalid managed configuration paths")
+        result = frozenset(Path(item) for item in values)
+        if len(result) != len(values) or any(
+            not item.is_absolute() or item.resolve() != item or re.search(r"[\s%\\]", str(item))
+            for item in result
+        ):
+            raise ValueError("Managed configuration paths must be unique, canonical systemd-safe paths")
+        return result
+
+    policy = SourcePolicy(paths("files"), paths("directories"))
+    if CONFIG_PATH not in policy.allowed_files:
+        raise ValueError("The managed root is not authorized")
+    return policy
+
+
+def current_set(policy: SourcePolicy) -> ConfigSetSnapshot:
+    return capture_config_set(CONFIG_PATH, policy=policy, state_dir=CONFIG_SET_STATE_DIR)
+
+
+def record_status(result: str, candidate: ConfigSetSnapshot | None, request_id: str | None,
+                  *, reason: str = "", application_mode: str = "restart") -> None:
     payload = {
-        "updated_at": datetime.now(UTC).isoformat(),
-        "result": result,
-        "candidate_sha256": digest(candidate),
-        "request_id": request_id,
-        "reason": reason,
-        "application_mode": application_mode,
+        "updated_at": datetime.now(UTC).isoformat(), "result": result,
+        "candidate_sha256": candidate.digest if candidate is not None else None,
+        "hash_scope": HASH_SCOPE, "request_id": request_id,
+        "reason": reason, "application_mode": application_mode,
     }
     data = json.dumps(payload, separators=(",", ":")).encode()
     atomic_write(STATUS_PATH, data)
-    atomic_write(PUBLIC_STATUS_PATH, data, mode=0o640, gid=grp.getgrnam("chtholly").gr_gid)
+    atomic_write(PUBLIC_STATUS_PATH, data, mode=0o640, gid=bot_gid())
 
 
-def read_stable_candidate() -> bytes:
+def read_stable_candidate(policy: SourcePolicy) -> ConfigSetSnapshot:
     time.sleep(2)
-    previous = CONFIG_PATH.read_bytes()
+    previous = current_set(policy)
     for _ in range(8):
         time.sleep(0.5)
-        current = CONFIG_PATH.read_bytes()
-        if current == previous:
+        current = current_set(policy)
+        if current.digest == previous.digest:
             return current
         previous = current
-    raise RuntimeError("configuration did not become stable")
+    raise RuntimeError("Configuration set did not become stable")
 
 
 def take_restart_request() -> str | None:
-    # The root-owned directory cannot be renamed or populated by the Bot.
     with REQUEST_PATH.open("r+b") as stream:
         request = stream.read(65)
         if not request:
@@ -127,19 +162,14 @@ def take_restart_request() -> str | None:
         stream.truncate()
         stream.flush()
         os.fsync(stream.fileno())
-    if re.fullmatch(rb"[0-9a-f]{32}", request):
-        return request.decode("ascii")
-    return None
+    return request.decode("ascii") if re.fullmatch(rb"[0-9a-f]{32}", request) else None
 
 
 def run_systemctl(*arguments: str, timeout: float = SYSTEMCTL_TIMEOUT) -> bool:
     try:
         result = subprocess.run(
-            ["/usr/bin/systemctl", *arguments, SERVICE_NAME],
-            check=False,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            timeout=timeout,
+            ["/usr/bin/systemctl", *arguments, SERVICE_NAME], check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         LOGGER.error("Service operation failed or timed out: %s", arguments[0])
@@ -152,52 +182,36 @@ def service_properties() -> dict[str, str] | None:
     try:
         result = subprocess.run(
             ["/usr/bin/systemctl", "show", "--all", "--property=" + ",".join(properties), SERVICE_NAME],
-            check=False,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
+            check=False, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
             timeout=SYSTEMCTL_QUERY_TIMEOUT,
         )
     except (OSError, subprocess.TimeoutExpired):
-        LOGGER.error("Service state could not be inspected")
         return None
     values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
-    if result.returncode != 0 or not all(key in values for key in properties):
-        LOGGER.error("Service state inspection was incomplete")
-        return None
-    return values
+    return values if result.returncode == 0 and all(key in values for key in properties) else None
 
 
 def stop_wait_timeout(value: str) -> float | None:
-    # systemctl renders TimeoutStopUSec as a timespan, for example "1min 30s".
     units = {"us": 0.000001, "ms": 0.001, "s": 1, "min": 60, "h": 3600}
     token = r"([0-9]+(?:\.[0-9]+)?)(us|ms|s|min|h)"
     if re.fullmatch(r"(?:" + token + r"\s*)+", value) is None:
         return None
     seconds = sum(float(number) * units[unit] for number, unit in re.findall(token, value))
-    if not 0 < seconds <= MAX_STOP_TIMEOUT:
-        return None
-    return seconds + STOP_WAIT_MARGIN
+    return seconds + STOP_WAIT_MARGIN if 0 < seconds <= MAX_STOP_TIMEOUT else None
 
 
 def service_quiescent(properties: Mapping[str, str]) -> bool:
-    if (
-        (properties["ActiveState"], properties["SubState"]) not in (("inactive", "dead"), ("failed", "failed"))
-        or properties["MainPID"] != "0"
-        or properties["ControlPID"] != "0"
-        or properties["Job"] not in ("", "0")
-    ):
+    if ((properties["ActiveState"], properties["SubState"]) not in (("inactive", "dead"), ("failed", "failed"))
+            or properties["MainPID"] != "0" or properties["ControlPID"] != "0" or properties["Job"] not in ("", "0")):
         return False
     control_group = properties["ControlGroup"]
     if not control_group:
-        # systemd has already removed the stopped unit's cgroup.
         return True
     group_path = PurePosixPath(control_group)
     if not group_path.is_absolute() or group_path == PurePosixPath("/") or ".." in group_path.parts:
         return False
     group = CGROUP_ROOT / control_group.lstrip("/")
     try:
-        # Unlike cgroup.procs, populated also accounts for descendant cgroups.
         events = dict(line.split() for line in (group / "cgroup.events").read_text().splitlines())
         return events.get("populated") == "0"
     except FileNotFoundError:
@@ -216,31 +230,26 @@ def stop_service() -> bool:
     properties = service_properties()
     timeout = stop_wait_timeout(properties["TimeoutStopUSec"]) if properties is not None else None
     if timeout is None:
-        LOGGER.error("Service stop timeout is unavailable, unbounded, or exceeds the controller limit")
         return False
     stopped = run_systemctl("stop", timeout=timeout)
     properties = service_properties()
     if properties is None or not service_quiescent(properties):
-        LOGGER.error("Service stop did not establish a quiescent unit")
         return False
     if not stopped:
-        # A systemd stop timeout can kill every task yet report a failed stop job.
         LOGGER.warning("Service stop reported failure, but the unit is fully stopped")
     return True
 
 
 def _authenticate_webui() -> str:
-    config = plugin_config(validate_candidate(CONFIG_PATH.read_bytes(), os.environ))
+    config = current_set(load_policy()).effective.get("plugins", {})
     webui = config.get("entari_plugin_webui", config.get("webui"))
     reference = webui.get("password") if isinstance(webui, Mapping) else None
     password = expand_environment_template(reference, os.environ) if isinstance(reference, str) else None
     if not password:
         raise ValueError("Controller requires the configured WebUI password environment reference")
     request = urllib.request.Request(
-        API_URL + "/api/auth/login",
-        data=json.dumps({"password": password}).encode(),
-        headers={"Content-Type": "application/json", "Origin": API_URL},
-        method="POST",
+        API_URL + "/api/auth/login", data=json.dumps({"password": password}).encode(),
+        headers={"Content-Type": "application/json", "Origin": API_URL}, method="POST",
     )
     with _API_OPENER.open(request, timeout=3) as response:
         result = json.load(response)
@@ -259,10 +268,8 @@ def request_json(path: str) -> Mapping[str, object]:
     global _WEBUI_SESSION
 
     def fetch():
-        # The fixed loopback API uses Secure cookies; non-browser cookie jars omit them on HTTP.
         headers = {"Cookie": f"webui_sid={_WEBUI_SESSION}"} if _WEBUI_SESSION else {}
-        request = urllib.request.Request(API_URL + path, headers=headers)
-        with _API_OPENER.open(request, timeout=2) as response:
+        with _API_OPENER.open(urllib.request.Request(API_URL + path, headers=headers), timeout=2) as response:
             return json.load(response)
 
     try:
@@ -287,54 +294,52 @@ def runtime_health_status() -> tuple[bool, Mapping[str, object] | None]:
         return False, None
 
 
-def status_ready(
-    status: Mapping[str, object], expected: str, required_plugins: set[str], *, require_synced: bool = False
-) -> bool:
+def required_plugins(candidate: ConfigSetSnapshot) -> set[str]:
+    validate_config(candidate.effective, os.environ)
+    required = {"llm", "webui_config_apply"}
+    for key, value in candidate.effective.get("plugins", {}).items():
+        if key.startswith(("$", "~", "?")):
+            continue
+        if isinstance(value, Mapping) and (value.get("$disable") or value.get("$optional")):
+            continue
+        required.add("$" if key.startswith(".") else key)
+    return required
+
+
+def status_ready(status: Mapping[str, object], expected: str, required: set[str], *, require_synced: bool = False) -> bool:
     keys = status.get("loaded_config_keys")
-    if require_synced and (
-        status.get("success") is not True or status.get("saved_sha256") != expected or status.get("in_sync") is not True
-    ):
+    if status.get("success") is not True or status.get("hash_scope") != HASH_SCOPE:
         return False
-    return (
-        status.get("running_sha256") == expected
-        and isinstance(keys, list)
-        and all(isinstance(key, str) for key in keys)
-        and required_plugins.issubset(keys)
-    )
+    if require_synced and (status.get("saved_sha256") != expected or status.get("in_sync") is not True):
+        return False
+    return (status.get("running_sha256") == expected and isinstance(keys, list)
+            and all(isinstance(key, str) for key in keys) and required.issubset(keys))
 
 
-def health_ready(expected: str, required_plugins: set[str], *, require_synced: bool = False) -> bool:
-    healthy, status = runtime_health_status()
-    return (
-        healthy
-        and status is not None
-        and status_ready(status, expected, required_plugins, require_synced=require_synced)
-    )
-
-
-def wait_for_health(expected: str, required_plugins: set[str], timeout: float = 90) -> bool:
+def wait_for_health(candidate: ConfigSetSnapshot, required: set[str], policy: SourcePolicy, timeout: float = 90) -> bool:
     deadline = time.monotonic() + timeout
     consecutive = 0
     while time.monotonic() < deadline:
-        if digest(CONFIG_PATH.read_bytes()) != expected:
+        if current_set(policy).digest != candidate.digest:
             return False
-        consecutive = consecutive + 1 if health_ready(expected, required_plugins) else 0
+        healthy, status = runtime_health_status()
+        ready = healthy and status is not None and status_ready(status, candidate.digest, required, require_synced=True)
+        consecutive = consecutive + 1 if ready else 0
         if consecutive >= 5:
             return True
         time.sleep(1)
     return False
 
 
-def already_applied(candidate: bytes, required_plugins: set[str]) -> bool:
-    expected = digest(candidate)
+def already_applied(candidate: ConfigSetSnapshot, required: set[str], policy: SourcePolicy) -> bool:
     deadline = time.monotonic() + NATIVE_APPLY_TIMEOUT
     consecutive = 0
-    while CONFIG_PATH.read_bytes() == candidate:
+    while current_set(policy).digest == candidate.digest:
         healthy, status = runtime_health_status()
-        if status is None or status.get("success") is not True or status.get("saved_sha256") != expected:
+        if status is None or status.get("saved_sha256") != candidate.digest or status.get("hash_scope") != HASH_SCOPE:
             return False
         application = status.get("last_application")
-        if isinstance(application, Mapping) and application.get("candidate_sha256") == expected:
+        if isinstance(application, Mapping) and application.get("candidate_sha256") == candidate.digest:
             if application.get("result") == "applying" and application.get("mode") == "hot_reload":
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -344,161 +349,149 @@ def already_applied(candidate: bytes, required_plugins: set[str]) -> bool:
                 continue
             if application.get("result") != "applied":
                 return False
-        # Pending restarts and failed native reports must not consume the native wait.
-        if not healthy or not status_ready(status, expected, required_plugins, require_synced=True):
+        if not healthy or not status_ready(status, candidate.digest, required, require_synced=True):
             return False
         consecutive += 1
         if consecutive >= 5:
-            return CONFIG_PATH.read_bytes() == candidate
+            return current_set(policy).digest == candidate.digest
         time.sleep(1)
     return False
 
 
-def plugin_config(data: Mapping[str, object]) -> Mapping[str, object]:
-    root = data.get("entari", data)
-    if not isinstance(root, Mapping):
-        return {}
-    plugins = root.get("plugins")
-    return plugins if isinstance(plugins, Mapping) else {}
+def promote(candidate: ConfigSetSnapshot) -> None:
+    directory = STATE_DIR / "snapshots" / uuid4().hex
+    directory.parent.mkdir(mode=0o700, exist_ok=True)
+    save_config_set(candidate, directory)
+    atomic_write(LAST_GOOD_PATH, json.dumps({"snapshot": directory.name, "hash_scope": HASH_SCOPE}).encode())
 
 
-def required_plugins(candidate: bytes) -> set[str]:
-    current = plugin_config(validate_candidate(candidate, os.environ))
-    required = {"llm", "webui_config_apply"}
-    for key, value in current.items():
-        if key.startswith(("$", "~", "?")):
-            continue
-        if isinstance(value, Mapping) and (value.get("$disable") or value.get("$optional")):
-            continue
-        required.add("$" if key.startswith(".") else key)
-    return required
+def load_last_good(policy: SourcePolicy) -> ConfigSetSnapshot:
+    pointer = json.loads(LAST_GOOD_PATH.read_bytes())
+    name = pointer.get("snapshot") if isinstance(pointer, dict) else None
+    if not isinstance(name, str) or re.fullmatch(r"[0-9a-f]{32}", name) is None or pointer.get("hash_scope") != HASH_SCOPE:
+        raise ValueError("The complete last-good baseline is unavailable")
+    return load_config_set(STATE_DIR / "snapshots" / name, policy=policy, state_dir=CONFIG_SET_STATE_DIR)
 
 
-def save_failed_candidate(candidate: bytes) -> None:
-    stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
-    path = STATE_DIR / f"failed-{stamp}-{digest(candidate)[:12]}.yml"
-    atomic_write(path, candidate)
-    failures = sorted(STATE_DIR.glob("failed-*.yml"), key=lambda item: item.stat().st_mtime_ns, reverse=True)
-    for stale in failures[5:]:
-        stale.unlink(missing_ok=True)
-
-
-def preserve_newer_candidate(failed: bytes, last_good: bytes) -> None:
-    current = CONFIG_PATH.read_bytes()
-    if current not in (failed, last_good):
-        atomic_write(NEXT_PATH, current)
-
-
-def restore_last_good(
-    failed: bytes,
-    last_good: bytes,
-    request_id: str | None,
-    *,
-    reason: str,
-    rejected: bool,
-) -> bool:
-    save_failed_candidate(failed)
-    preserve_newer_candidate(failed, last_good)
+def restore_last_good(failed: ConfigSetSnapshot, last_good: ConfigSetSnapshot, request_id: str | None,
+                      policy: SourcePolicy, *, reason: str, rejected: bool) -> bool:
+    save_config_set(failed, STATE_DIR / ("failed-" + uuid4().hex))
     record_status("restarting", failed, request_id, reason=reason)
+    # No configuration-set lock spans this stop. Shutdown can finish its own CAS.
     if not stop_service():
         record_status("rollback_failed", failed, request_id, reason="Bot could not be stopped for recovery")
         return False
-    preserve_newer_candidate(failed, last_good)
-    write_config(last_good)
+    try:
+        restored = restore_config_set(last_good, failed)
+    except Exception:
+        # In particular do not queue then overwrite a third-party edit. Leave it
+        # in place, fail closed, and require a deliberate operator decision.
+        record_status("rollback_failed", failed, request_id, reason="Recovery conflicts with a newer configuration set")
+        return False
     record_status("verifying", failed, request_id, reason=reason)
-    started = run_systemctl("start")
-    recovered = started and wait_for_health(digest(last_good), required_plugins(last_good))
-    if started and CONFIG_PATH.read_bytes() != last_good:
-        return True
-    if not recovered:
+    if not run_systemctl("start") or not wait_for_health(restored, required_plugins(restored), policy):
         record_status("rollback_failed", failed, request_id, reason="Previous configuration did not recover")
         return False
     record_status("rejected" if rejected else "rolled_back", failed, request_id, reason=reason)
-    LOGGER.warning(
-        "Saved configuration was %s; previous configuration restored", "rejected" if rejected else "rolled back"
-    )
     return True
 
 
-def apply_candidate(candidate: bytes, last_good: bytes, request_id: str | None, *, staged: bool) -> bool:
-    initial_disk = CONFIG_PATH.read_bytes()
-    if staged and initial_disk != last_good:
-        # A newer live save takes precedence over a recovery-queued candidate.
-        candidate = initial_disk
-    if (
-        candidate == last_good
-        and not request_id
-        and health_ready(digest(candidate), required_plugins(candidate), require_synced=True)
-    ):
-        NEXT_PATH.unlink(missing_ok=True)
-        # Do not erase the previous failure message on our own rollback trigger.
-        return True
-    record_status("checking", candidate, request_id)
+def apply_candidate(candidate: ConfigSetSnapshot, last_good: ConfigSetSnapshot, request_id: str | None,
+                    policy: SourcePolicy) -> bool:
     try:
         required = required_plugins(candidate)
-    except ValueError as exc:
-        NEXT_PATH.unlink(missing_ok=True)
-        return restore_last_good(candidate, last_good, request_id, reason=str(exc), rejected=True)
-    if not request_id and already_applied(candidate, required):
-        atomic_write(LAST_GOOD_PATH, candidate)
-        NEXT_PATH.unlink(missing_ok=True)
-        (STATE_DIR / "pending.yml").unlink(missing_ok=True)
+    except ValueError:
+        return restore_last_good(candidate, last_good, request_id, policy,
+                                 reason="Saved configuration failed validation", rejected=True)
+    if candidate.digest != last_good.digest or request_id:
+        record_status("checking", candidate, request_id)
+    if not request_id and already_applied(candidate, required, policy):
+        if candidate.digest == last_good.digest:
+            # Our own rollback write retriggers the watcher. Do not erase the
+            # useful failed-and-restored explanation with an unchanged notice.
+            if not STATUS_PATH.is_file():
+                record_status("unchanged", candidate, request_id)
+            return True
+        promote(candidate)
         record_status("applied", candidate, request_id, application_mode="hot_reload")
-        LOGGER.info("Hot-applied configuration verified at %s", digest(candidate)[:12])
         return True
     record_status("restarting", candidate, request_id)
     if not stop_service():
         record_status("rollback_failed", candidate, request_id, reason="Bot could not be stopped")
         return False
-    latest = CONFIG_PATH.read_bytes()
-    if latest != initial_disk:
-        candidate = latest
-        try:
-            required = required_plugins(candidate)
-        except ValueError as exc:
-            NEXT_PATH.unlink(missing_ok=True)
-            return restore_last_good(candidate, last_good, request_id, reason=str(exc), rejected=True)
-    if CONFIG_PATH.read_bytes() != candidate:
-        write_config(candidate)
-    NEXT_PATH.unlink(missing_ok=True)
-    atomic_write(STATE_DIR / "pending.yml", candidate)
+    # A newer complete set written while stop was settling wins, never the stale
+    # pre-stop snapshot. Validate it before starting; no stale memory is written.
+    candidate = current_set(policy)
+    try:
+        required = required_plugins(candidate)
+    except ValueError:
+        return restore_last_good(candidate, last_good, request_id, policy,
+                                 reason="Saved configuration failed validation", rejected=True)
     record_status("verifying", candidate, request_id)
     started = run_systemctl("start")
-    verified = started and wait_for_health(digest(candidate), required)
-    if started and CONFIG_PATH.read_bytes() != candidate:
-        # A newer hot save may have changed the runtime digest during verification.
-        # Leave last-good intact and let main verify that new candidate.
+    verified = started and wait_for_health(candidate, required, policy)
+    if current_set(policy).digest != candidate.digest:
         return True
     if not verified:
-        return restore_last_good(
-            candidate,
-            last_good,
-            request_id,
-            reason="Saved configuration failed runtime or plugin readiness verification",
-            rejected=False,
-        )
-    atomic_write(LAST_GOOD_PATH, candidate)
-    (STATE_DIR / "pending.yml").unlink(missing_ok=True)
+        return restore_last_good(candidate, last_good, request_id, policy,
+                                 reason="Saved configuration failed runtime readiness verification", rejected=False)
+    promote(candidate)
     record_status("applied", candidate, request_id)
-    LOGGER.info("Configuration applied at %s", digest(candidate)[:12])
     return True
 
 
-def main() -> int:
-    if not LAST_GOOD_PATH.is_file():
-        raise RuntimeError("last-good baseline is unavailable")
+def sync_systemd(policy: SourcePolicy) -> None:
+    """Explicit root administration: derive all permissions from one allowlist."""
+    files = sorted(str(path) for path in policy.allowed_files)
+    watches = sorted({*files, *(str(path) for path in policy.allowed_directories)})
+    blocks = {
+        "chtholly-config-apply.path": "[Path]\nPathModified=\n" + "".join(f"PathModified={path}\n" for path in watches)
+            + f"PathModified={REQUEST_PATH}\n",
+        "chtholly-config-apply.service": "[Service]\n" + "".join(f"ReadWritePaths={path}\n" for path in files),
+        SERVICE_NAME: "[Service]\n" + "".join(f"ReadWritePaths={path}\n" for path in files),
+    }
+    for unit, content in blocks.items():
+        directory = SYSTEMD_DIR / (unit + ".d")
+        directory.mkdir(mode=0o755, parents=True, exist_ok=True)
+        atomic_write(directory / "40-config-files.conf", content.encode(), mode=0o644)
+    subprocess.run(["/usr/bin/systemctl", "daemon-reload"], check=True, timeout=SYSTEMCTL_TIMEOUT)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--sync-systemd", action="store_true")
+    action.add_argument("--recover-only", action="store_true")
+    action.add_argument("--initialize-baseline", action="store_true")
+    args = parser.parse_args(argv)
+    require_linux_root()
+    policy = load_policy()
+    if args.sync_systemd:
+        sync_systemd(policy)
+        return 0
+    recover_config_set(CONFIG_PATH, policy=policy, state_dir=CONFIG_SET_STATE_DIR)
+    if args.recover_only:
+        current_set(policy)
+        return 0
+    if args.initialize_baseline:
+        candidate = current_set(policy)
+        if not wait_for_health(candidate, required_plugins(candidate), policy):
+            raise RuntimeError("The initial complete baseline is not running and healthy")
+        promote(candidate)
+        record_status("applied", candidate, None)
+        return 0
+    import fcntl
+
     with LOCK_PATH.open("a+b") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         while True:
             request_id = take_restart_request()
-            last_good = LAST_GOOD_PATH.read_bytes()
-            staged = NEXT_PATH.is_file()
-            candidate = NEXT_PATH.read_bytes() if staged else read_stable_candidate()
-            if not apply_candidate(candidate, last_good, request_id, staged=staged):
+            last_good = load_last_good(policy)
+            candidate = read_stable_candidate(policy)
+            if not apply_candidate(candidate, last_good, request_id, policy):
                 return 1
-            if NEXT_PATH.is_file() or CONFIG_PATH.read_bytes() != LAST_GOOD_PATH.read_bytes():
+            if current_set(policy).digest != load_last_good(policy).digest:
                 continue
-            # A request written during restart remains for the next path trigger.
             return 0
 
 
@@ -509,7 +502,7 @@ if __name__ == "__main__":
     except Exception as exc:
         LOGGER.error("Configuration application failed (%s)", type(exc).__name__)
         try:
-            record_status("rollback_failed", CONFIG_PATH.read_bytes(), None, reason="Configuration controller failed")
+            record_status("rollback_failed", None, None, reason="Configuration controller failed; running baseline unverified")
         except OSError:
             LOGGER.error("Configuration status could not be written")
         raise SystemExit(1) from None

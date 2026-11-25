@@ -14,7 +14,7 @@ from companion_helpers import NOW
 from plugins.llm_chat.models import ChatScope
 from plugins.llm_chat.companion import speech_gate
 from utils.companion_core.speech import MAX_SPEECH_EVIDENCE_CHARS, SpeechScore, SpeechPersona, SpeechDecisionError
-from plugins.llm_chat.companion.types import ModeSnapshot
+from plugins.llm_chat.companion.types import ScopePolicySnapshot
 from plugins.llm_chat.companion.speech_gate import CompanionSpeechGate
 from plugins.llm_chat.companion.speech_context import (
     MAX_CONTEXT_CHARS,
@@ -31,29 +31,34 @@ pytest_plugins = ["companion_helpers"]
 _KEY = "not-a-real-decisions-secret"
 
 
-def settings(**overrides):
+def settings(**sections):
     values = {
-        "companion_decision_api_key": _KEY,
-        "companion_speaking_threshold": 75.0,
-        "companion_decision_timeout": 5.0,
-        "default_persona": "fallback-persona",
-        "personas": {
-            "fallback-persona": SimpleNamespace(
-                name="Fallback Character",
-                prompt="A different default character who is not selected.",
-                appearance="",
-                reference_image=None,
-            ),
-            "never-send-this-persona": SimpleNamespace(
-                name="Scoped Character",
-                prompt="The selected character's complete speaking style and personal background.",
-                appearance="The selected character's complete visual description.",
-                reference_image="private/selected-character.png",
-            ),
+        "participation": {
+            "decision_api_key": _KEY,
+            "speaking_threshold": 75.0,
+            "decision_timeout": 5.0,
+        },
+        "persona": {
+            "default_persona": "fallback-persona",
+            "personas": {
+                "fallback-persona": SimpleNamespace(
+                    name="Fallback Character",
+                    prompt="A different default character who is not selected.",
+                    appearance="",
+                    reference_image=None,
+                ),
+                "never-send-this-persona": SimpleNamespace(
+                    name="Scoped Character",
+                    prompt="The selected character's complete speaking style and personal background.",
+                    appearance="The selected character's complete visual description.",
+                    reference_image="private/selected-character.png",
+                ),
+            },
         },
     }
-    values.update(overrides)
-    return SimpleNamespace(**values)
+    for group, value in sections.items():
+        values[group] = {**values.get(group, {}), **value}
+    return SimpleNamespace(**{group: SimpleNamespace(**value) for group, value in values.items()})
 
 
 @pytest.fixture(autouse=True)
@@ -78,14 +83,15 @@ def group_scope():
 def mode(native_scope, **overrides):
     values = {
         "scope_id": native_scope.id,
-        "mode": "companion",
+        "participation": "ambient",
+        "proactive_contact": False,
         "revision": 3,
         "persona_key": "never-send-this-persona",
         "next_review_at": None,
         "context_revision": 4,
     }
     values.update(overrides)
-    return ModeSnapshot(**values)
+    return ScopePolicySnapshot(**values)
 
 
 def incoming(session, *, directed=False):
@@ -153,13 +159,13 @@ class Decision:
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("raw_score", "threshold", "allowed"),
-    [(2.999, 75, False), (3, 75, True), (4, 100, True), (3.99, 100, False), (0, 0, True)],
+    [(2.999, 75, False), (3, 75, True), (4, 100, True), (3.99, 100, False), (0, 0, True), (0, -1, True), (4, 101, False)],
 )
 async def test_gate_honors_inclusive_configured_score_threshold(native_transport, raw_score, threshold, allowed):
     native_scope = group_scope()
     decision = Decision(SpeechScore(raw_score, 0))
     gate = CompanionSpeechGate(
-        settings(companion_speaking_threshold=threshold), client=decision, perception_provider=lambda: Perception()
+        settings(participation={'speaking_threshold': threshold}), client=decision, perception_provider=lambda: Perception()
     )
     result = await gate(native_scope, mode(native_scope), (incoming(native_transport.session()),))
     assert result.status == "scored"
@@ -171,11 +177,29 @@ async def test_gate_honors_inclusive_configured_score_threshold(native_transport
 
 
 @pytest.mark.asyncio
+async def test_gate_honors_long_administrator_decision_timeout(native_transport):
+    native_scope = group_scope()
+    decision = Decision()
+    gate = CompanionSpeechGate(
+        settings(participation={"decision_timeout": 300.0}),
+        client=decision,
+        perception_provider=lambda: Perception(),
+        clock=lambda: 0.0,
+    )
+    try:
+        result = await gate(native_scope, mode(native_scope), (incoming(native_transport.session()),))
+    finally:
+        await gate.aclose()
+    assert result.status == "scored"
+    assert decision.calls[0]["timeout"] == 300.0
+
+
+@pytest.mark.asyncio
 async def test_selected_persona_is_complete_and_separate_from_group_context(native_transport):
     native_scope = group_scope()
     snapshot = mode(native_scope)
     configured = settings()
-    selected = configured.personas[snapshot.persona_key]
+    selected = configured.persona.personas[snapshot.persona_key]
     decision = Decision()
     gate = CompanionSpeechGate(configured, client=decision, perception_provider=lambda: Perception([historical()]))
     result = await gate(native_scope, snapshot, (incoming(native_transport.session()),))
@@ -188,7 +212,7 @@ async def test_selected_persona_is_complete_and_separate_from_group_context(nati
         selected.appearance,
     )
     assert selected.name in captured.aliases
-    fallback = configured.personas[configured.default_persona]
+    fallback = configured.persona.personas[configured.persona.default_persona]
     assert fallback.name not in captured.aliases
     untrusted = json.dumps(decision.calls[0]["evidence"]) + result.context
     for host_only in (
@@ -208,7 +232,7 @@ async def test_persona_and_aliases_are_captured_before_awaited_history(native_tr
     native_scope = group_scope()
     snapshot = mode(native_scope)
     configured = settings()
-    selected = configured.personas[snapshot.persona_key]
+    selected = configured.persona.personas[snapshot.persona_key]
     original = (selected.name, selected.prompt, selected.appearance)
     basic_config.nickname = "Original configured nickname"
     native_transport.account.self_info.user.nick = "Original native nickname"
@@ -253,7 +277,7 @@ async def test_persona_and_aliases_are_captured_before_awaited_history(native_tr
 async def test_aliases_use_only_configured_and_native_bot_names(native_transport, basic_config):
     native_scope = group_scope()
     configured = settings()
-    selected = configured.personas[mode(native_scope).persona_key]
+    selected = configured.persona.personas[mode(native_scope).persona_key]
     basic_config.nickname = "Configured Bot Nickname"
     bot_user = native_transport.account.self_info.user
     bot_user.nick, bot_user.name = "Native Bot Nickname", "Native Bot Name"
@@ -285,7 +309,7 @@ async def test_aliases_are_deduplicated_and_bounded(
 ):
     native_scope = group_scope()
     configured = settings()
-    selected = configured.personas[mode(native_scope).persona_key]
+    selected = configured.persona.personas[mode(native_scope).persona_key]
     selected.name = "Casefold Identity"
     basic_config.nickname = nickname
     bot_user = native_transport.account.self_info.user
@@ -315,7 +339,7 @@ async def test_protocol_name_fallbacks_do_not_disclose_account_identifiers(nativ
 async def test_complete_persona_name_is_not_shortened_to_optional_alias_limit(native_transport):
     native_scope = group_scope()
     configured = settings()
-    selected = configured.personas[mode(native_scope).persona_key]
+    selected = configured.persona.personas[mode(native_scope).persona_key]
     selected.name = "N" * 300
     selected.prompt *= 40
     selected.appearance *= 40
@@ -344,9 +368,9 @@ async def test_invalid_selected_persona_is_unavailable_without_default_fallback(
     elif invalid in {"none", "nontext", "empty_key"}:
         snapshot = mode(native_scope, persona_key={"none": None, "nontext": False, "empty_key": ""}[invalid])
     elif invalid == "empty":
-        configured.personas[snapshot.persona_key].prompt = ""
+        configured.persona.personas[snapshot.persona_key].prompt = ""
     else:
-        del configured.personas[snapshot.persona_key]
+        del configured.persona.personas[snapshot.persona_key]
     perception, decision = Perception(), Decision()
     provider_calls = []
 
@@ -433,7 +457,7 @@ async def test_reused_gate_never_carries_persona_or_evidence_between_groups(nati
         gate(first_scope, mode(first_scope), (incoming(native_transport.session(content="First group input")),)),
         gate(
             second_scope,
-            mode(second_scope, persona_key=configured.default_persona),
+            mode(second_scope, persona_key=configured.persona.default_persona),
             (incoming(native_transport.session(channel="other-group", content="Second group input")),),
         ),
     )
@@ -446,8 +470,8 @@ async def test_reused_gate_never_carries_persona_or_evidence_between_groups(nati
     assert "First group input" not in json.dumps(second_call["evidence"])
     assert "Second group input" not in json.dumps(first_call["evidence"])
     first_persona, second_persona = first_call["persona"], second_call["persona"]
-    selected = configured.personas[mode(first_scope).persona_key]
-    fallback = configured.personas[configured.default_persona]
+    selected = configured.persona.personas[mode(first_scope).persona_key]
+    fallback = configured.persona.personas[configured.persona.default_persona]
     assert (first_persona.name, first_persona.prompt, first_persona.appearance) == (
         selected.name,
         selected.prompt,
@@ -525,7 +549,7 @@ async def test_scope_and_ambient_isolation_precede_provider_access(native_transp
             native_scope, {"account": "account_id", "platform": "platform", "guild": "guild_id"}[problem], "other-scope"
         )
     elif problem == "mode":
-        snapshot = mode(native_scope, mode="normal")
+        snapshot = mode(native_scope, participation="directed")
     elif problem == "mode_scope":
         snapshot = mode(native_scope, scope_id=999)
     item = incoming(session, directed=problem == "directed")
@@ -547,7 +571,7 @@ async def test_missing_key_returns_no_score_without_context_or_provider_access(n
     native_scope = group_scope()
     perception, decision = Perception(), Decision()
     gate = CompanionSpeechGate(
-        settings(companion_decision_api_key=missing_key), client=decision, perception_provider=lambda: perception
+        settings(participation={'decision_api_key': missing_key}), client=decision, perception_provider=lambda: perception
     )
     result = await gate(native_scope, mode(native_scope), (incoming(native_transport.session()),))
     assert result.status == "unavailable"
@@ -787,7 +811,7 @@ async def test_total_budget_cancels_blocked_history_or_scoring(native_transport,
     perception = BlockedPerception() if stage == "history" else Perception()
     decision = BlockedDecision() if stage == "decision" else Decision()
     gate = CompanionSpeechGate(
-        settings(companion_decision_timeout=0.02), client=decision, perception_provider=lambda: perception
+        settings(participation={'decision_timeout': 0.02}), client=decision, perception_provider=lambda: perception
     )
     result = await gate(native_scope, mode(native_scope), (incoming(native_transport.session()),))
     assert result.status == "unavailable"

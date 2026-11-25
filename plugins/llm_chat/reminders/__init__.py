@@ -1,8 +1,5 @@
 """Persistent reminder storage and the utility-owned native reminder tool."""
 
-from hashlib import sha256
-from pathlib import Path
-
 from .tool import (
     REMINDER_REQUEST_ADAPTER,
     ListReminders,
@@ -10,7 +7,6 @@ from .tool import (
     CreateReminder,
     UpdateReminder,
     ResolveReminder,
-    ReminderPreferences,
     ReminderRequestBody,
     reminder,
     register_reminder_tools,
@@ -60,11 +56,8 @@ try:
 except (ImportError, LookupError):
     _owner = None
 
-registered_tools: list[str] = []
-registered_tool_schemas: list[dict[str, str]] = []
 if _owner is not None and _owner.module.__name__ == __name__:
     from .tool import register_reminder_tools as _register_reminder_tools
-    from ..agno_compat import register_llm_chat_tool
     from ..tools._registration import create_tool_dispatcher
 
     metadata(
@@ -75,12 +68,7 @@ if _owner is not None and _owner.module.__name__ == __name__:
         role=PluginRole.UTILITY,
     )
     _dispatcher = create_tool_dispatcher("reminder_tools")
-    if register_llm_chat_tool not in _dispatcher.register_hooks:
-        _dispatcher.register_hooks.append(register_llm_chat_tool)
     _register_reminder_tools(_dispatcher)
-    registered_tools.append("reminder")
-    _tool_path = Path(__file__).with_name("tool.py")
-    registered_tool_schemas.append({"name": "reminder", "source_hash": sha256(_tool_path.read_bytes()).hexdigest()})
 
 
 __all__ = [
@@ -92,7 +80,6 @@ __all__ = [
     "ReminderConflict",
     "ReminderDecision",
     "ReminderNotFound",
-    "ReminderPreferences",
     "ReminderRequestBody",
     "ResolveReminder",
     "UpdateReminder",

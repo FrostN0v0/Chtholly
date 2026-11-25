@@ -62,10 +62,21 @@ async def send_companion_transport(send: Callable[[], Awaitable[Any]]) -> Any:
         raise CompanionLeaseLost("Autonomous contact is no longer current")
     if not state.active:
         raise CompanionLeaseLost("Autonomous generation closed during authorization")
-    if not await store.record_transport_started(state.claim, now=state.clock()):
+    if not await store.record_transport_started(state.claim, now=state.clock(), clock=state.clock):
         raise CompanionLeaseLost("Autonomous contact was revoked before transport")
     if not state.active:
         raise CompanionLeaseLost("Autonomous generation closed before native transport")
+    # All queue/authorization/commit waits are over. This synchronous clock
+    # check is immediately adjacent to the native send and cannot renew bounds.
+    now = state.clock()
+    if (
+        state.claim.action_not_after is not None and now >= state.claim.action_not_after
+        or state.claim.action_not_before is not None and now < state.claim.action_not_before
+    ):
+        from .internal import settle_owned
+
+        await settle_owned(store.reject_unstarted_transport(state.claim, now=now))
+        raise CompanionLeaseLost("Autonomous action window changed before native transport")
     receipts = await send()
     identifiers = [str(getattr(receipt, "id", "") or "") for receipt in (receipts or ())]
     if not identifiers or any(not identifier for identifier in identifiers):

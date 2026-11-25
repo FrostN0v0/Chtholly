@@ -33,7 +33,7 @@ def register_list_sessions(
         requested = limit if type(limit) is int else 10
         payload = await list_sessions_payload(
             current_agent_access(),
-            limit=min(max(1, requested), max(1, maximum)),
+            limit=min(max(1, requested), maximum),
         )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 

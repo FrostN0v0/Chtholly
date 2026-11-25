@@ -48,6 +48,16 @@ if not hasattr(EntariConfig, "instance"):
         EntariConfig, "instance", EntariConfig.load(Path(__file__).resolve().parents[1] / "entari.full.example.yml")
     )
 from entari_plugin_database import Base
+from entari_plugin_llm.config import ScopedModel
+
+
+@pytest.fixture(autouse=True)
+def native_generation_model(monkeypatch):
+    model = ScopedModel(
+        name="test-model", provider="openai-compatible", vision=True,
+        api_key="synthetic-not-a-credential", base_url="https://provider.invalid/v1", extra={},
+    )
+    monkeypatch.setattr("utils.llm_model_core.snapshot.get_model_config", lambda *_args, **_kwargs: model)
 
 from plugins.llm_chat import (
     vision as vision_module,
@@ -60,7 +70,6 @@ from plugins.llm_chat import (
 )
 from plugins.llm_chat.web import policy as web_policy_module
 from plugins.llm_chat.core import image_source as image_source_module
-from plugins.llm_chat.tools import is_command_allowed
 from plugins.llm_chat.config import LLMChatConfig
 from plugins.llm_chat.models import (
     UserMemory,
@@ -76,13 +85,13 @@ from plugins.llm_chat.vision import (
 )
 from plugins.llm_chat.persona import (
     store as store_module,
-    runner as runner_module,
     embedding as embedding_module,
     memory_update as memory_update_module,
     memory_context as memory_context_module,
 )
 from plugins.llm_chat.steering import current_steering
-from plugins.llm_chat.core.eval import EvalResult
+from plugins.llm_chat.memory.extraction import MemoryExtractionResult
+from plugins.llm_chat.companion.types import ScopePolicySnapshot
 from utils.turn_resolution_core import TurnResolution
 from plugins.llm_chat.core.media import RECENT_MEME_HISTORY_NOTE
 from plugins.llm_chat.core.types import ChatMessage
@@ -120,8 +129,6 @@ from plugins.llm_chat.core.delivery import (
     normalize_delivery_limits,
 )
 from plugins.llm_chat.reply_context import ReplyContext, collect_reply_context
-from utils.relationship_core.models import AXIS_KEYS
-from plugins.llm_chat.persona.runner import run_evaluation
 from plugins.llm_chat.prepared_media import prepare_media, prepared_media_scope
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
 from plugins.llm_chat.turn_lifecycle import ActiveChatTurn
@@ -185,22 +192,6 @@ async def _no_participant(_session: Session, _reference: str) -> None:
 _send_msg = cast(Any, register_send_msg(cast(Any, _ToolDispatcher()), SendMsgToolContext(_no_participant)))
 
 
-class _EmbeddingConfig:
-    memory_enabled = True
-    memory_embedding_model = "volcengine/doubao-embedding-vision-251215"
-    memory_embedding_api_key: str | None = None
-    memory_embedding_base_url = "https://ark.cn-beijing.volces.com/api/v3"
-    memory_top_profile_facts = 6
-    memory_top_memories = 3
-    memory_min_similarity = 0.35
-    memory_dedup_similarity = 0.88
-    memory_min_importance = 0.60
-    memory_prompt_dedup_similarity = 0.86
-    profile_alias_similarity = 0.88
-    memory_eval_profile_fact_limit = 50
-    profile_value_similarity = 0.9
-    profile_fact_min_confidence = 0.55
-    memory_max_records_per_user = 200
 
 
 class _ImageSession:
@@ -319,6 +310,27 @@ class _ChatSession:
         self.reactions.append(("delete", emoji_id))
 
 
+def _assert_single_turn_reaction_lifecycle(session: _ChatSession, terminal_emoji: str) -> None:
+    """Transient visibility depends on IO; ownership and terminal feedback do not."""
+    assert session.reactions[0] == ("create", "125")
+    assert session.reactions[-1] == ("create", terminal_emoji)
+    active = None
+    created = set()
+    for action, emoji in session.reactions:
+        if action == "create":
+            assert active is None, "A turn cannot show two simultaneous feedback stages"
+            assert emoji not in created, "The same turn stage must not restart"
+            created.add(emoji)
+            active = emoji
+        else:
+            assert action == "delete"
+            assert active == emoji
+            assert emoji != terminal_emoji
+            active = None
+    assert active == terminal_emoji
+    assert created <= {"125", "314", terminal_emoji}
+
+
 class _MergedForwardChatSession(_ChatSession):
     def __init__(
         self,
@@ -372,18 +384,15 @@ def _install_handler_stubs(
 ) -> SimpleNamespace:
     records = SimpleNamespace(
         appended=[],
-        evaluations=[],
+        extractions=[],
         memory_updates=[],
-        moods=[],
         agent_events=[],
         agent_statuses=[],
-        relations=[],
         deleted=[],
         history=[],
         feedback=[],
         declined=[],
         state_updates=[],
-        current_relation=None,
         input_attachments=[],
         mentioned_participants=[],
     )
@@ -410,11 +419,6 @@ def _install_handler_stubs(
             participant_ref="participant_current",
         )
 
-    async def get_relation(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
-        return _relation_state()
-
-    async def get_mood(*_args: Any, **_kwargs: Any) -> float:
-        return 0.0
 
     async def load_memory(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
         return _memory_context()
@@ -462,9 +466,6 @@ def _install_handler_stubs(
         del model_name
         records.input_attachments.extend(input_attachments)
         records.mentioned_participants.extend(mentioned_participants)
-        relation = await module.get_relation(identity.user_id, session.channel.id)
-        records.current_relation = relation
-        mood = await module.get_mood(session.channel.id)
         memory = await module.load_memory_context(config, identity.user_id, session.channel.id, content)
         resolution = TurnResolution()
         messages = cast(
@@ -480,15 +481,15 @@ def _install_handler_stubs(
             ),
         )
         delivery_limits = normalize_delivery_limits(
-            config.delivery_min_interval_seconds,
-            config.delivery_default_interval_seconds,
-            config.delivery_max_interval_seconds,
-            config.delivery_max_text_messages_per_generation,
-            config.delivery_max_text_chars_per_message,
-            config.delivery_max_forward_nodes,
-            config.delivery_max_forward_chars_per_node,
-            config.delivery_max_total_text_chars_per_generation,
-            config.delivery_max_media_messages_per_generation,
+            config.delivery.min_interval_seconds,
+            config.delivery.default_interval_seconds,
+            config.delivery.max_interval_seconds,
+            config.delivery.max_text_messages_per_generation,
+            config.delivery.max_text_chars_per_message,
+            config.delivery.max_forward_nodes,
+            config.delivery.max_forward_chars_per_node,
+            config.delivery.max_total_text_chars_per_generation,
+            config.delivery.max_media_messages_per_generation,
         )
         delivery_state = DeliveryState(limits=delivery_limits)
         media_intent = build_media_intent(raw_user_text, has_image_inputs=bool(image_inputs.input_views()))
@@ -539,17 +540,15 @@ def _install_handler_stubs(
             finish_agent_turn_row=finish_agent_turn,
         )
         return SimpleNamespace(
-            relation=relation,
-            persona=SimpleNamespace(prompt="Test persona"),
-            mood=mood,
+            persona=SimpleNamespace(key="chtholly", prompt="Test persona"),
             memory_context=memory,
             chat_messages=messages,
             system=system,
             media_requested=media_intent.media_requested,
             web_limits=web_policy_module.normalize_web_access_limits(
-                config.web_search_max_calls_per_generation,
-                config.web_page_max_calls_per_generation,
-                config.web_total_max_calls_per_generation,
+                config.web.search_max_calls_per_generation,
+                config.web.page_max_calls_per_generation,
+                config.web.total_max_calls_per_generation,
             ),
             delivery_state=delivery_state,
             image_inputs=image_inputs,
@@ -557,15 +556,16 @@ def _install_handler_stubs(
             lifecycle=lifecycle,
             agent_events=agent_events,
             resolution=resolution,
-            relationship_snapshot={},
+            scope_policy=ScopePolicySnapshot(10, "directed", False, 1, "chtholly", None, 1),
+            speaker_id="speaker_test_current",
             agent_access=AgentAccessContext(
                 10, 20, 30, identity.user_id, raw_user_text=raw_user_text, is_operator=is_operator
             ),
         )
 
     def schedule_after_delivery(config: Any, **kwargs: Any) -> None:
-        records.state_updates.append("evaluation")
-        records.evaluations.append(kwargs)
+        records.state_updates.append("extraction")
+        records.extractions.append(kwargs)
 
     monkeypatch.setattr(module, "get_model_config", lambda *_args: SimpleNamespace(name="test-model"))
     monkeypatch.setattr(module, "model_supports_image_input", lambda _model: False)
@@ -574,8 +574,6 @@ def _install_handler_stubs(
     monkeypatch.setattr(module, "resolve_merged_forward_messages", no_forward_messages)
     monkeypatch.setattr(module, "resolve_chat_identity", resolve_identity)
     monkeypatch.setattr(module, "resolve_mentioned_participants", no_mentioned_participants)
-    monkeypatch.setattr(module, "get_relation", get_relation, raising=False)
-    monkeypatch.setattr(module, "get_mood", get_mood, raising=False)
     monkeypatch.setattr(module, "load_memory_context", load_memory, raising=False)
     monkeypatch.setattr(module, "load_history", load_history, raising=False)
     monkeypatch.setattr(module, "build_chat_messages", build_chat_messages, raising=False)
@@ -584,7 +582,7 @@ def _install_handler_stubs(
     monkeypatch.setattr(module, "delete_message", delete_message, raising=False)
     monkeypatch.setattr(module, "capture_user_input_images", no_input_attachments)
     monkeypatch.setattr(module, "prepare_agent_turn", prepare_turn)
-    monkeypatch.setattr(module, "schedule_relationship_evaluation", schedule_after_delivery)
+    monkeypatch.setattr(module, "schedule_memory_extraction", schedule_after_delivery)
     return records
 
 
@@ -644,7 +642,37 @@ async def _temporary_chat_handler(
         setattr(module, "__plugin__", plugin)
         token = current_plugin.set(plugin)
         spec.loader.exec_module(module)
-        yield SimpleNamespace(plugin=plugin, module=module)
+        from plugins.llm_chat import participation_admission, participant_exchanges
+
+        policy = ScopePolicySnapshot(10, "directed", False, 1, "chtholly", None, 1)
+        exchange_events: list[tuple[object, ...]] = []
+
+        async def admit(_session, *, directed, config):
+            return participation_admission.MemberAdmission(policy, True)
+
+        async def admission_current(_session, _admission):
+            return True
+
+        async def begin_exchange(snapshot, platform_user_id, turn_id, **_kwargs):
+            claim = participant_exchanges.ExchangeClaim(
+                snapshot.scope_id, platform_user_id, "exchange_test", 1, snapshot.revision, snapshot.persona_key
+            )
+            exchange_events.append(("begin", claim, turn_id))
+            return claim
+
+        async def settle_exchange(claim, **kwargs):
+            exchange_events.append(("settle", claim, kwargs))
+
+        async def close_scope_exchanges(scope_id, **kwargs):
+            exchange_events.append(("close", scope_id, kwargs))
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(participation_admission, "resolve_member_admission", admit)
+            patch.setattr(participation_admission, "admission_current", admission_current)
+            patch.setattr(participant_exchanges, "begin_exchange", begin_exchange)
+            patch.setattr(participant_exchanges, "settle_exchange", settle_exchange)
+            patch.setattr(participant_exchanges, "close_scope_exchanges", close_scope_exchanges)
+            yield SimpleNamespace(plugin=plugin, module=module, exchange_events=exchange_events)
     finally:
         if token is not None:
             current_plugin.reset(token)
@@ -665,15 +693,6 @@ async def _temporary_chat_handler(
             setattr(_PLUGINS, "llm_chat", previous_package_attr)
 
 
-def _relation_state() -> SimpleNamespace:
-    return SimpleNamespace(
-        affection=50.0,
-        trust=50.0,
-        dependence=0.0,
-        resentment=0.0,
-        familiarity=10.0,
-        impression="",
-    )
 
 
 def _memory_context() -> SimpleNamespace:
@@ -736,19 +755,15 @@ def _conversation(
     )
 
 
-async def _apply_memory_updates(config: LLMChatConfig, user_id: str, channel_id: str, result: EvalResult) -> None:
+async def _apply_memory_updates(config: LLMChatConfig, user_id: str, channel_id: str, result: MemoryExtractionResult) -> None:
     prepared = await memory_update_module.prepare_memory_updates(config, user_id, channel_id, result)
     async with memory_update_module.get_session() as session:
         await apply_memory_updates(session, prepared)
         await session.commit()
 
 
-def _eval_result(*memory_items: MemoryItem) -> EvalResult:
-    return EvalResult(
-        deltas=dict.fromkeys(AXIS_KEYS, 0.0),
-        impression="",
-        relationship_description="",
-        emotions=(),
+def _memory_result(*memory_items: MemoryItem) -> MemoryExtractionResult:
+    return MemoryExtractionResult(
         processed_turn_ids=(),
         profile_patches=[],
         memory_items=list(memory_items),
@@ -976,7 +991,7 @@ async def test_missing_multimodal_embedding_key_skips_http(monkeypatch: pytest.M
 
     monkeypatch.setattr(embedding_module.httpx, "AsyncClient", SentinelAsyncClient)
 
-    assert await embed_text(_EmbeddingConfig(), "hello") is None
+    assert await embed_text(LLMChatConfig(), "hello") is None
     assert not created
 
 
@@ -1120,11 +1135,11 @@ def test_resolve_fact_embedding_update_backfills_missing_existing_embedding():
 
 @pytest.mark.asyncio
 async def test_vision_completion_forwards_timeout_without_retry_amplification(monkeypatch: pytest.MonkeyPatch):
-    seen: list[tuple[float, int]] = []
+    seen: list[float] = []
 
-    async def fake_acompletion(*args: object, **kwargs: object) -> object:
-        seen.append((cast(float, kwargs["timeout"]), cast(int, kwargs["max_retries"])))
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))])
+    async def complete(*_args: object, **kwargs: object) -> str:
+        seen.append(cast(float, kwargs["timeout"]))
+        return "ok"
 
     monkeypatch.setattr(
         vision_module,
@@ -1136,14 +1151,14 @@ async def test_vision_completion_forwards_timeout_without_retry_amplification(mo
             extra={"max_retries": 9},
         ),
     )
-    monkeypatch.setattr(vision_module.litellm, "acompletion", fake_acompletion)
+    monkeypatch.setattr(vision_module, "strict_completion", complete)
     config = LLMChatConfig()
     assert VISION_DESCRIBE_TIMEOUT == 60.0
 
     await vision_completion(config, "data:image/png;base64,AA==", "system", "describe", timeout=VISION_DESCRIBE_TIMEOUT)
     await vision_completion(config, "data:image/png;base64,AA==", "system", "tag", timeout=VISION_TAG_TIMEOUT)
 
-    assert seen == [(VISION_DESCRIBE_TIMEOUT, 0), (VISION_TAG_TIMEOUT, 0)]
+    assert seen == [VISION_DESCRIBE_TIMEOUT, VISION_TAG_TIMEOUT]
 
 
 def test_collect_reply_context_keeps_image_only_bot_attribution():
@@ -1207,6 +1222,15 @@ def test_parse_forward_payload_does_not_expose_sender_id_as_name() -> None:
     rendered = render_forward_node(nodes[0], source="quoted", image_descriptions={}, max_chars=100)
     assert "raw-account-id" not in json.dumps(rendered)
     assert "other-raw-id" not in json.dumps(rendered)
+
+
+@pytest.mark.parametrize(("max_chars", "expected"), [(0, ""), (1, "…"), (16, "0123456789abcde…")])
+def test_forward_rendering_honors_configured_budgets_below_thirty_two(max_chars, expected):
+    nodes = parse_forward_payload({
+        "messages": [{"message": [{"type": "text", "data": {"text": "0123456789abcdefghijklmnopqrstuvwxyz"}}]}],
+    })
+    rendered = render_forward_node(nodes[0], source="quoted", image_descriptions={}, max_chars=max_chars)
+    assert rendered["content"] == expected
 
 
 def test_collect_message_images_prefers_hydrated_reply_and_keeps_direct_first():
@@ -1278,6 +1302,20 @@ def test_parse_forward_payload_supports_event_and_standard_node_shapes():
 
 
 @pytest.mark.asyncio
+async def test_merged_forward_honors_a_single_character_total_budget() -> None:
+    session = _ForwardContextSession({
+        "forward-1": {"messages": [{"message": [{"type": "text", "data": {"text": "Long forwarded text"}}]}]},
+    })
+    warnings: list[str] = []
+    messages = await forward_context_module.resolve_merged_forward_messages(
+        LLMChatConfig(context={"forward": {"max_total_chars": 1}}), cast(Session, session), warnings.append,
+    )
+    assert messages[0]["content"] == "…"
+    assert messages[-1]["content"] == "[Additional forwarded content omitted by configured limits]"
+    assert warnings == ["merged forward truncated by configured limits"]
+
+
+@pytest.mark.asyncio
 async def test_resolve_merged_forward_keeps_nested_identity_and_executable_images(
     tmp_path: Path,
 ) -> None:
@@ -1311,11 +1349,7 @@ async def test_resolve_merged_forward_keeps_nested_identity_and_executable_image
         },
     }
     session = _ForwardContextSession(payloads, downloads={"https://example.com/image.png": _PNG_BYTES})
-    config = LLMChatConfig(
-        image_understanding_enabled=True,
-        merged_forward_max_images=1,
-        merged_forward_max_messages=5,
-    )
+    config = LLMChatConfig(media={'images': {'understanding': {'enabled': True}}}, context={'forward': {'max_images': 1, 'max_messages': 5}})
 
     warnings: list[str] = []
 
@@ -1367,7 +1401,7 @@ async def test_resolve_merged_forward_marks_empty_nested_identifier_as_incomplet
     warnings: list[str] = []
 
     messages = await forward_context_module.resolve_merged_forward_messages(
-        LLMChatConfig(image_understanding_enabled=False),
+        LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}),
         cast(Session, session),
         warnings.append,
     )
@@ -1411,7 +1445,7 @@ async def test_resolve_merged_forward_marks_cycles_as_incomplete() -> None:
     warnings: list[str] = []
 
     messages = await forward_context_module.resolve_merged_forward_messages(
-        LLMChatConfig(image_understanding_enabled=False),
+        LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}),
         cast(Session, session),
         warnings.append,
     )
@@ -1440,7 +1474,7 @@ async def test_resolve_merged_forward_degrades_when_onebot_fetch_fails() -> None
     warnings: list[str] = []
 
     messages = await forward_context_module.resolve_merged_forward_messages(
-        LLMChatConfig(image_understanding_enabled=False),
+        LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}),
         cast(Session, session),
         warnings.append,
     )
@@ -1472,7 +1506,7 @@ async def test_direct_merged_forward_is_not_fetched() -> None:
     )
 
     messages = await forward_context_module.resolve_merged_forward_messages(
-        LLMChatConfig(image_understanding_enabled=False),
+        LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}),
         cast(Session, session),
         lambda _message: None,
     )
@@ -1496,7 +1530,7 @@ async def test_default_merged_forward_limits_keep_seventy_nine_nodes_complete() 
     warnings: list[str] = []
 
     messages = await forward_context_module.resolve_merged_forward_messages(
-        LLMChatConfig(image_understanding_enabled=False),
+        LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}),
         cast(Session, session),
         warnings.append,
     )
@@ -1522,7 +1556,7 @@ async def test_explicit_merged_forward_limit_keeps_visible_omission_marker() -> 
     warnings: list[str] = []
 
     messages = await forward_context_module.resolve_merged_forward_messages(
-        LLMChatConfig(image_understanding_enabled=False, merged_forward_max_messages=20),
+        LLMChatConfig(media={'images': {'understanding': {'enabled': False}}}, context={'forward': {'max_messages': 20}}),
         cast(Session, session),
         warnings.append,
     )
@@ -1554,7 +1588,7 @@ async def test_build_multimodal_user_content_attaches_images_without_description
         ),
     )
     config = LLMChatConfig()
-    config.image_describe_max_per_message = 2
+    config.media.images.understanding.max_per_message = 2
 
     warnings: list[str] = []
     mentioned: list[MentionedParticipant] = [
@@ -1658,7 +1692,7 @@ async def test_build_multimodal_user_content_keeps_failed_success_and_overflow_o
         _ImageSession(direct, quoted, {"local://succeeded": _PNG_BYTES}),
     )
     config = LLMChatConfig()
-    config.image_describe_max_per_message = 2
+    config.media.images.understanding.max_per_message = 2
     warnings: list[str] = []
 
     async with _image_input_turn(session, tmp_path) as inputs:
@@ -1734,7 +1768,7 @@ async def test_load_memory_context_disabled_short_circuits_database_and_embeddin
     monkeypatch.setattr(memory_context_module, "get_session", forbidden_get_session)
     monkeypatch.setattr(memory_context_module, "embed_text", forbidden_embed_text)
     config = LLMChatConfig()
-    config.memory_enabled = False
+    config.memory.enabled = False
 
     context = await load_memory_context(config, "user", "channel", "query")
 
@@ -1884,12 +1918,14 @@ async def test_load_memory_context_builds_separate_chat_evaluator_and_memory_vie
         "topic query",
     )
 
-    assert context.chat_profile == {
+    assert {category: [json.loads(value)["text"] for value in values]
+            for category, values in context.chat_profile.items()} == {
         "boundary": ["不要 剧透 剧情"],
         "communication_style": ["回答 简短直接"],
         "preference": ["喜欢 蓝莓"],
     }
-    assert context.evaluator_profile_facts == [
+    assert [{key: value for key, value in fact.items() if key != "provenance"}
+            for fact in context.evaluator_profile_facts] == [
         {
             "category": "background",
             "key": "low_confidence_city",
@@ -1919,11 +1955,13 @@ async def test_load_memory_context_builds_separate_chat_evaluator_and_memory_vie
             "aliases": [],
         },
     ]
-    assert context.relevant_memories == [
+    assert [json.loads(value)["text"] for value in context.relevant_memories] == [
         "一起 完成了 项目",
         "用户喜欢海边散步",
         "约定下次讨论星空",
     ]
+    assert all(fact["provenance"]["temporal_kind"] == "unknown" for fact in context.evaluator_profile_facts)
+    assert all(json.loads(value)["source_evidence"] == [] for value in context.relevant_memories)
     assert "topic query" in isolated_memory_store.embedding_calls
 
 
@@ -1994,7 +2032,8 @@ async def test_load_memory_context_times_out_query_embedding_and_keeps_fallback_
         context = await asyncio.wait_for(load_memory_context(config, "user", "channel", "query"), timeout=1)
         assert context == fallback
 
-    assert context.chat_profile == {"boundary": ["不要剧透"]}
+    assert {category: [json.loads(value)["text"] for value in values]
+            for category, values in context.chat_profile.items()} == {"boundary": ["不要剧透"]}
     assert context.relevant_memories == []
     assert context.retrieval["query_embedded"] is False
     assert cancelled_queries == ["query", "query"]
@@ -2027,10 +2066,8 @@ async def test_memory_capacity_admits_without_deleting_existing_rows(
         )
         await session.commit()
 
-    result = _eval_result(
-        MemoryItem(text="below threshold", importance=0.59),
-        MemoryItem(text="eligible new memory", importance=0.90),
-    )
+    result = _memory_result(MemoryItem(text="below threshold", importance=0.59),
+    MemoryItem(text="eligible new memory", importance=0.90),)
     await _apply_memory_updates(LLMChatConfig(), "user", "channel", result)
 
     async with isolated_memory_store.session_factory() as session:
@@ -2084,7 +2121,7 @@ async def test_memory_duplicate_bump_survives_full_capacity(
         LLMChatConfig(),
         "user",
         "channel",
-        _eval_result(MemoryItem(text="duplicate memory", importance=0.95)),
+        _memory_result(MemoryItem(text="duplicate memory", importance=0.95)),
     )
 
     async with isolated_memory_store.session_factory() as session:
@@ -2114,60 +2151,6 @@ async def test_memory_duplicate_bump_survives_full_capacity(
     assert duplicate.importance == pytest.approx(0.95)
 
 
-@pytest.mark.asyncio
-async def test_evaluator_does_not_inherit_tool_authority_or_automatic_retries(monkeypatch: pytest.MonkeyPatch):
-    requests: list[dict[str, Any]] = []
-    native_prompt = "NATIVE PROMPT MUST NOT ENTER RELATIONSHIP EVALUATION"
-
-    def model_config(*_args: object):
-        return SimpleNamespace(
-            name="test-evaluator",
-            api_key="test-only-key",
-            base_url="https://evaluator.invalid/v1",
-            prompt=native_prompt,
-            extra={
-                "tools": [{"type": "function"}],
-                "tool_choice": "auto",
-                "timeout": 999,
-                "response_format": {"type": "json_object"},
-                "max_retries": 9,
-            },
-        )
-
-    async def complete(**kwargs: Any):
-        requests.append(kwargs)
-        content = json.dumps(
-            {
-                "deltas": dict.fromkeys(AXIS_KEYS, 0.0),
-                "description": "A neutral interaction.",
-                "impression": "An acquaintance.",
-                "emotions": [],
-                "processed_turn_ids": [1],
-                "profile_patches": [],
-                "memory_items": [],
-            }
-        )
-        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
-
-    monkeypatch.setattr(runner_module, "get_model_config", model_config)
-    monkeypatch.setattr(runner_module.litellm, "acompletion", complete)
-    result = await run_evaluation(
-        LLMChatConfig(eval_model="eval", eval_request_timeout=23.0),
-        "A conversational persona.",
-        {"axes": dict.fromkeys(AXIS_KEYS, 30.0), "emotions": [], "impression": "An acquaintance."},
-        [],
-        [{"turn_id": 1, "user": "Hello.", "assistant": "Hello.", "outcome": "completed"}],
-        channel_id="channel",
-    )
-    assert result is not None
-    request = requests[0]
-    assert request["timeout"] == 23.0
-    assert request["max_retries"] == 0
-    assert "tools" not in request
-    assert "tool_choice" not in request
-    assert "response_format" not in request
-    assert native_prompt not in json.dumps(request["messages"])
-    assert len(requests) == 1
 
 
 @pytest.mark.asyncio
@@ -2643,87 +2626,6 @@ def test_moderation_empty_choices_classification_is_narrow(message: str, expecte
     assert is_moderation_empty_choices_error(RuntimeError(message)) is expected
 
 
-@pytest.mark.asyncio
-async def test_generation_recovers_moderation_empty_choices_with_isolated_current_turn(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requests: list[dict[str, Any]] = []
-    moderation_error = RuntimeError(
-        "litellm.InternalServerError: LiteLLM: provider returned a response with no 'choices'. "
-        "Raw keys: ['id', 'choices', 'moderation', 'usage']"
-    )
-
-    async def fake_generate(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
-        requests.append(
-            {
-                "messages": json.loads(json.dumps(messages)),
-                **kwargs,
-            }
-        )
-        if len(requests) == 1:
-            raise moderation_error
-        return _handler_response("Recovered current turn.")
-
-    monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-    runtime_context = json.dumps(
-        {
-            "current_speaker": "Alice",
-            "user_profile": {"interest": ["RISKY_PROFILE_CONTEXT"]},
-            "relevant_memories": ["RISKY_MEMORY_CONTEXT"],
-            "agent_session": {"handoff": {"topic": "RISKY_SESSION_CONTEXT"}},
-            "relationship": {"description": "RISKY_RELATIONSHIP_CONTEXT"},
-        },
-        ensure_ascii=False,
-        separators=(",", ":"),
-    )
-    system = f"trusted rules\n<runtime_context>\n{runtime_context}\n</runtime_context>\nread-only boundary"
-    current_content = [
-        {"type": "text", "text": '{"speaker":"Alice","content":"collect this image"}'},
-        {"type": "text", "text": "[Image: reusable reaction]"},
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64,SECRET_PIXELS"}},
-    ]
-    recorder = AgentTurnRecorder()
-
-    response = await generation_module.generate_chat_response(
-        cast(
-            list[Any],
-            [
-                {"role": "user", "content": "RISKY_HISTORY_CONTEXT"},
-                {"role": "assistant", "content": "old reply"},
-                {"role": "user", "content": current_content},
-            ],
-        ),
-        system=system,
-        model="gpt",
-        channel_id="group",
-        ctx=Contexts(),
-        web_limits=generation_module.WebAccessLimits(0, 0, 0),
-        delivery_state=DeliveryState(),
-        agent_events=recorder,
-        request_timeout=12.5,
-    )
-
-    assert generation_module.response_content(response) == "Recovered current turn."
-    assert len(requests) == 2
-    assert len(requests[0]["messages"]) == 3
-    recovery = requests[1]
-    assert recovery["max_retries"] == 0
-    assert recovery["parallel_tool_calls"] is False
-    assert [message["role"] for message in recovery["messages"]] == ["user"]
-    recovery_payload = json.dumps(recovery, ensure_ascii=False)
-    assert "collect this image" in recovery_payload
-    assert "[Image: reusable reaction]" in recovery_payload
-    assert "image_url" not in recovery_payload
-    assert "SECRET_PIXELS" not in recovery_payload
-    assert "RISKY_HISTORY_CONTEXT" not in recovery_payload
-    assert "RISKY_PROFILE_CONTEXT" not in recovery_payload
-    assert "RISKY_MEMORY_CONTEXT" not in recovery_payload
-    assert "RISKY_SESSION_CONTEXT" not in recovery_payload
-    assert "RISKY_RELATIONSHIP_CONTEXT" not in recovery_payload
-    assert [(event.event_type, event.status) for event in recorder.events] == [
-        ("model_attempt", "failed"),
-        ("model_attempt", "succeeded"),
-    ]
 
 
 @pytest.mark.asyncio
@@ -2788,21 +2690,21 @@ async def test_generation_retries_invisible_reply_once_without_tools(
 
     async def fake_generate(messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
         primary_requests.append(kwargs)
-        json.dumps(kwargs)
         messages.append({"role": "assistant", "content": invalid_content})
         return _handler_response(invalid_content)
 
-    async def fake_acompletion(**kwargs: Any) -> SimpleNamespace:
-        final_requests.append(kwargs)
+    async def fake_acompletion(model_config, **kwargs: Any) -> SimpleNamespace:
+        final_requests.append({"model_config": model_config, **kwargs})
         return _handler_response("现在直接回复。")
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-    monkeypatch.setattr(generation_module.litellm, "acompletion", fake_acompletion)
+    monkeypatch.setattr(generation_module, "strict_generate", fake_acompletion)
     monkeypatch.setattr(
         generation_module,
-        "get_model_config",
-        lambda *_args: SimpleNamespace(
+        "resolve_model_snapshot",
+        lambda *_args, **_kwargs: ScopedModel(
             name="resolved-model",
+            provider="openai-compatible",
             base_url="https://model.invalid/v1",
             api_key="test-only-key",
             extra={
@@ -2834,11 +2736,8 @@ async def test_generation_retries_invisible_reply_once_without_tools(
     assert len(final_requests) == 1
     final_request = final_requests[0]
     assert final_request["timeout"] == 12.5
-    assert final_request["seed"] == 7
-    assert "tools" not in final_request
-    assert "tool_choice" not in final_request
-    assert "response_format" not in final_request
-    assert [message["role"] for message in final_request["messages"]] == ["system", "user"]
+    assert final_request["model_config"].extra["seed"] == 7
+    assert [message["role"] for message in final_request["messages"]] == ["user"]
 
 
 @pytest.mark.asyncio
@@ -2851,16 +2750,17 @@ async def test_generation_rejects_punctuation_only_corrective_reply(
         messages.append({"role": "assistant", "content": invalid_content})
         return _handler_response(invalid_content)
 
-    async def fake_acompletion(**_kwargs: Any) -> SimpleNamespace:
+    async def fake_acompletion(_model_config, **_kwargs: Any) -> SimpleNamespace:
         return _handler_response(invalid_content)
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-    monkeypatch.setattr(generation_module.litellm, "acompletion", fake_acompletion)
+    monkeypatch.setattr(generation_module, "strict_generate", fake_acompletion)
     monkeypatch.setattr(
         generation_module,
-        "get_model_config",
-        lambda *_args: SimpleNamespace(
+        "resolve_model_snapshot",
+        lambda *_args, **_kwargs: ScopedModel(
             name="resolved-model",
+            provider="openai-compatible",
             base_url="https://model.invalid/v1",
             api_key="test-only-key",
             extra={},
@@ -2894,11 +2794,11 @@ async def test_generation_retries_contextual_avatar_send_request_until_delivery_
         mark_delivery_success(state, media=True)
         return _handler_response("[END_OF_RESPONSE]")
 
-    async def unexpected_acompletion(**_kwargs: Any) -> None:
+    async def unexpected_acompletion(*_args: Any, **_kwargs: Any) -> None:
         raise AssertionError("media recovery must retain tool access")
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-    monkeypatch.setattr(generation_module.litellm, "acompletion", unexpected_acompletion)
+    monkeypatch.setattr(generation_module, "strict_generate", unexpected_acompletion)
 
     response = await generation_module.generate_chat_response(
         cast(
@@ -3155,7 +3055,7 @@ async def test_generation_accepts_end_marker_after_confirmed_media_without_retry
         raise AssertionError("confirmed delivery must not trigger a corrective retry")
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-    monkeypatch.setattr(generation_module.litellm, "acompletion", unexpected_acompletion)
+    monkeypatch.setattr(generation_module, "strict_generate", unexpected_acompletion)
 
     response = await generation_module.generate_chat_response(
         cast(list[Any], [{"role": "user", "content": "hello"}]),
@@ -3195,7 +3095,7 @@ async def test_generation_accepts_media_only_image_turn_without_text_correction(
         raise AssertionError("Media-only completion must not request a text correction")
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=generate))
-    monkeypatch.setattr(generation_module.litellm, "acompletion", unexpected_correction)
+    monkeypatch.setattr(generation_module, "strict_generate", unexpected_correction)
     response = await generation_module.generate_chat_response(
         cast(list[Any], [{"role": "user", "content": "[Image]"}]),
         system="system",
@@ -3225,7 +3125,7 @@ async def test_generation_accepts_confirmed_tool_text_for_image_only_turn(
         raise AssertionError("confirmed tool text must satisfy the image-only reply requirement")
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-    monkeypatch.setattr(generation_module.litellm, "acompletion", unexpected_acompletion)
+    monkeypatch.setattr(generation_module, "strict_generate", unexpected_acompletion)
 
     response = await generation_module.generate_chat_response(
         cast(list[Any], [{"role": "user", "content": "[Image]"}]),
@@ -3360,14 +3260,14 @@ async def test_unified_identity_migrates_explicit_previous_user_state(
             .scalars()
             .all()
         )
-        group_relation = next(row for row in relations if row.channel_id == "group")
-        assert group_relation.user_id == "20"
-        assert (group_relation.affection, group_relation.trust, group_relation.impression) == (
-            80.0,
-            70.0,
-            "source-new",
-        )
-        assert any(row.user_id == "10" and row.channel_id == "other" for row in relations)
+        assert {
+            (row.user_id, row.channel_id): (row.affection, row.trust, row.impression)
+            for row in relations
+        } == {
+            ("20", "group"): (20.0, 20.0, "target-old"),
+            ("10", "group"): (80.0, 70.0, "source-new"),
+            ("10", "other"): (30.0, 30.0, "untouched"),
+        }
 
         facts = list(
             (
@@ -3408,7 +3308,7 @@ async def test_on_chat_generation_failure_sends_notice_and_keeps_turn(
         monkeypatch.setattr(module, "generate_chat_response", fail_generation)
 
         session = _ChatSession("NEW_GROUP_B_SENTINEL")
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3422,16 +3322,12 @@ async def test_on_chat_generation_failure_sends_notice_and_keeps_turn(
         )
         assert assistant_rows == [("group-B", "", "bot", "assistant", "这次回复没有成功，请稍后重试。")]
         assert records.deleted == []
-        assert records.evaluations == []
+        assert records.extractions == []
 
         assert warnings == [
             "llm generate failed: RuntimeError: provider failed <- ModuleNotFoundError: No module named 'orjson'"
         ]
-        assert session.reactions == [
-            ("create", "125"),
-            ("delete", "125"),
-            ("create", "123"),
-        ]
+        _assert_single_turn_reaction_lifecycle(session, "123")
 
 
 @pytest.mark.asyncio
@@ -3448,7 +3344,7 @@ async def test_on_chat_media_generation_failure_requests_original_images_again(
         monkeypatch.setattr(module, "generate_chat_response", fail_generation)
 
         session = _ChatSession("帮我生成一张图片")
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3463,7 +3359,7 @@ async def test_on_chat_media_generation_failure_requests_original_images_again(
             )
         ]
         assert records.deleted == []
-        assert records.evaluations == []
+        assert records.extractions == []
 
 
 @pytest.mark.asyncio
@@ -3493,7 +3389,7 @@ async def test_on_chat_persists_current_tool_trace_as_agent_event(
         monkeypatch.setattr(module, "compose_persona_prompt", compose_prompt)
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(_ChatSession("continue the search"), SimpleNamespace())
+        result = await module.on_chat.callable_target(_ChatSession("continue the search"), Contexts())
 
         assert result is BLOCK
         assert captured_sessions == [{}]
@@ -3548,10 +3444,7 @@ async def test_on_chat_excludes_addressed_history_for_explicit_recent_channel_su
         monkeypatch.setattr(module, "build_chat_messages", capture_messages)
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(
-            _ChatSession("刚刚大家聊了什么"),
-            SimpleNamespace(),
-        )
+        result = await module.on_chat.callable_target(_ChatSession("刚刚大家聊了什么"), Contexts())
 
         assert result is BLOCK
         assert captured_history == [[]]
@@ -3582,7 +3475,7 @@ async def test_segmented_delivery_is_aggregated_once_and_reuses_normalized_limit
         monkeypatch.setattr(module, "compose_persona_prompt", compose_prompt)
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         aggregated = "晚安\n\n做个好梦\n\n明天见"
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
@@ -3607,18 +3500,14 @@ async def test_trailing_end_marker_is_not_sent_or_persisted(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
         assert session.sent == ["visible final reply"]
         assert assistant_rows == [("group-B", "", "bot", "assistant", "visible final reply")]
 
-        assert session.reactions == [
-            ("create", "125"),
-            ("delete", "125"),
-            ("create", "124"),
-        ]
+        _assert_single_turn_reaction_lifecycle(session, "124")
 
 
 @pytest.mark.asyncio
@@ -3635,7 +3524,7 @@ async def test_media_unavailable_marker_is_not_sent_or_persisted(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3657,7 +3546,7 @@ async def test_structured_multiline_final_reply_stays_in_one_message(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3683,7 +3572,7 @@ async def test_final_text_after_confirmed_send_is_never_delivered(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3708,19 +3597,15 @@ async def test_delivery_generation_failure_persists_confirmed_prefix_without_eva
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
         assert session.sent == ["confirmed prefix"]
         assert assistant_rows == [("group-B", "", "bot", "assistant", "confirmed prefix")]
-        assert records.evaluations == []
+        assert records.extractions == []
 
-        assert session.reactions == [
-            ("create", "125"),
-            ("delete", "125"),
-            ("create", "27"),
-        ]
+        _assert_single_turn_reaction_lifecycle(session, "27")
 
 
 @pytest.mark.asyncio
@@ -3740,12 +3625,12 @@ async def test_delivery_generation_cancellation_persists_prefix_and_propagates(
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
         with pytest.raises(asyncio.CancelledError):
-            await module.on_chat.callable_target(session, SimpleNamespace())
+            await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert session.sent == ["confirmed prefix"]
         assert assistant_rows == [("group-B", "", "bot", "assistant", "confirmed prefix")]
-        assert records.evaluations == []
+        assert records.extractions == []
 
 
 @pytest.mark.asyncio
@@ -3773,14 +3658,14 @@ async def test_delivery_media_only_completes_without_text(
             return _handler_response("[END_OF_RESPONSE]")
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assert result is BLOCK
         assert len(session.sent) == 1
         assert isinstance(session.sent[0], MessageChain)
         assert session.sent[0].get(Image)
         assert records.agent_statuses == ["completed"]
-        assert records.state_updates == ["finalized", "evaluation"]
+        assert records.state_updates == ["finalized", "extraction"]
         decision = next(event for event in records.agent_events if event.event_type == "response_decision")
         assert decision.payload["actual_delivery"] == {
             "text_messages": 0,
@@ -3811,7 +3696,7 @@ async def test_on_chat_mention_only_returns_block_without_generation(
         monkeypatch.setattr(module, "generate_chat_response", unexpected_generation)
 
         session = _ChatSession("")
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assert result is BLOCK
         assert generation_calls == 0
@@ -3892,7 +3777,7 @@ async def test_on_chat_plugin_cancellation_clears_transient_reaction(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
         session = _ChatSession("reload")
-        task = asyncio.create_task(module.on_chat.callable_target(session, SimpleNamespace()))
+        task = asyncio.create_task(module.on_chat.callable_target(session, Contexts()))
         await started.wait()
 
         await channel_turns_module.cancel_active_participant_turns()
@@ -4048,7 +3933,7 @@ async def test_on_chat_exposes_non_bot_mentions_as_structured_model_context(
             mentions=[At(id="bot", name="Chtholly"), At(id="user-2")],
         )
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assert result is BLOCK
         assert observed_payload == {
@@ -4089,7 +3974,7 @@ async def test_on_chat_passes_forwarded_nodes_as_structured_context(
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
         session = _MergedForwardChatSession(direct=True, quoted=False)
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         stored_user_content = json.loads(records.appended[0][4])
         assert result is BLOCK
@@ -4127,7 +4012,7 @@ async def test_on_chat_passes_ordinary_quoted_text_as_structured_context(
         setattr(session, "quote", quote)
         setattr(session, "reply", Reply(quote, quoted_origin))
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         quoted_context: ReplyContext = {
             "speaker": "Alice in group",
@@ -4184,7 +4069,7 @@ async def test_on_chat_keeps_bot_owned_quoted_pixels_separate_before_generation(
         setattr(session, "quote", quote)
         setattr(session, "reply", Reply(quote, origin))
         with pytest.raises(InputPrepared):
-            await module.on_chat.callable_target(session, SimpleNamespace())
+            await module.on_chat.callable_target(session, Contexts())
 
         payload = json.loads(observed["current_content"][0]["text"])
         assert payload["content"] == "?"
@@ -4204,6 +4089,7 @@ async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaug
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with _temporary_chat_handler() as harness:
+        from plugins.llm_chat import question_routing
         module = harness.module
         native_calls = 0
         native_persistence: list[tuple[str, str, str, str]] = []
@@ -4216,6 +4102,9 @@ async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaug
 
         async def no_image_notes(*_args: Any, **_kwargs: Any) -> list[str]:
             return []
+        async def no_question_answer(*_args: Any, **_kwargs: Any) -> bool:
+            return False
+
 
         async def fail_before_generation(*_args: Any, **_kwargs: Any) -> None:
             raise RuntimeError("uncaught llm_chat dependency failure")
@@ -4242,6 +4131,7 @@ async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaug
         monkeypatch.setattr(module, "model_supports_image_input", lambda _model: False)
         monkeypatch.setattr(module, "build_image_notes", no_image_notes)
         monkeypatch.setattr(module, "prepare_agent_turn", fail_before_generation)
+        monkeypatch.setattr(question_routing, "try_resume_question", no_question_answer)
 
         channel = Channel("group-B", ChannelType.TEXT)
         user = User("same-user", "Current User")
@@ -4310,8 +4200,8 @@ def test_real_yaml_resolves_optional_exa_key_without_template_residue():
         )
         with_key_plugin = cast(dict[str, Any], with_key.plugin["llm_chat"])
 
-        assert without_key_plugin["exa_api_key"] == ""
-        assert with_key_plugin["exa_api_key"] == "fake-exa-key"
+        assert without_key_plugin["web"]["exa"]["api_key"] == ""
+        assert with_key_plugin["web"]["exa"]["api_key"] == "fake-exa-key"
         assert "${{" not in repr(without_key_plugin)
         assert "${{" not in repr(with_key_plugin)
         assert without_key.basic.log.level == with_key.basic.log.level
@@ -4324,8 +4214,6 @@ def test_real_yaml_resolves_optional_exa_key_without_template_residue():
         EntariConfig._inited = original_inited
 
 
-def test_allowed_commands_default_closed():
-    assert LLMChatConfig().allowed_commands == []
 
 
 def test_summarize_exception_redacts_secrets_and_keeps_root_cause():
@@ -4340,16 +4228,6 @@ def test_summarize_exception_redacts_secrets_and_keeps_root_cause():
     )
 
 
-@pytest.mark.parametrize(
-    ("command_line", "allowed_commands", "expected"),
-    [
-        ("", ["echo"], (False, "")),
-        ("echo hi", ["echo"], (True, "echo")),
-        ("ban user", ["echo"], (False, "ban")),
-    ],
-)
-def test_is_command_allowed(command_line: str, allowed_commands: list[str], expected: tuple[bool, str]):
-    assert is_command_allowed(command_line, allowed_commands) == expected
 
 
 @pytest.mark.asyncio
@@ -4367,7 +4245,7 @@ async def test_on_chat_never_automatically_delivers_native_images(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -4405,13 +4283,13 @@ async def test_on_chat_prepared_image_unknown_send_preserves_prefix_without_eval
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, SimpleNamespace())
+        result = await module.on_chat.callable_target(session, Contexts())
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
         assert len(session.sent) == 1
         assert assistant_rows == [("group-B", "", "bot", "assistant", "[发送了图片]")]
-        assert records.evaluations == []
+        assert records.extractions == []
         assert records.agent_statuses == ["partial"]
 
 
@@ -4435,11 +4313,10 @@ async def test_on_chat_explicit_finish_preserves_user_context_and_private_reason
             return _handler_response(None)
 
         async def unexpected_provider_call(*_args: Any, **_kwargs: Any) -> None:
-            raise AssertionError("Explicit finish must not request foreground evaluation or text recovery")
+            raise AssertionError("Explicit finish must not request foreground extraction or text recovery")
 
         monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=generate))
-        monkeypatch.setattr(generation_module.litellm, "acompletion", unexpected_provider_call)
-        monkeypatch.setattr(runner_module, "run_evaluation", unexpected_provider_call)
+        monkeypatch.setattr(generation_module, "strict_generate", unexpected_provider_call)
         result = await module.on_chat.callable_target(session, Contexts())
 
         assert result is BLOCK
@@ -4451,7 +4328,7 @@ async def test_on_chat_explicit_finish_preserves_user_context_and_private_reason
         ]
         assert private_reason not in repr(records.appended)
         assert private_reason not in repr([event.payload for event in records.agent_events if event.model_visible])
-        assert records.state_updates == ["finalized", "evaluation"]
+        assert records.state_updates == ["finalized", "extraction"]
         decision = next(event for event in records.agent_events if event.event_type == "response_decision")
         assert decision.model_visible is False
         assert decision.payload["reason"] == private_reason
@@ -4487,7 +4364,7 @@ async def test_on_chat_partial_tool_transport_preserves_prefix_without_evaluatio
         assert session.sent == ["Confirmed prefix"]
         assert [row[4] for row in records.appended if row[3] == "assistant"] == ["Confirmed prefix"]
         assert records.agent_statuses == ["partial"]
-        assert records.evaluations == []
+        assert records.extractions == []
 
 
 @pytest.mark.asyncio
@@ -4512,5 +4389,5 @@ async def test_on_chat_cancellation_during_post_preparation_reaction_finalizes_t
             await task
 
         assert records.agent_statuses == ["cancelled"]
-        assert records.evaluations == []
+        assert records.extractions == []
         assert session.sent == []

@@ -46,7 +46,7 @@ def register_artifact_tools(
     ):
         return cast(list[str], existing_names)
 
-    public_origin = config.web_artifacts_public_url
+    public_origin = config.web.artifacts.public_url
     if not public_origin.strip():
         return []
     normalized_origin = normalize_public_origin(public_origin)
@@ -58,9 +58,9 @@ def register_artifact_tools(
             WebArtifactService(
                 root,
                 public_origin=normalized_origin,
-                capture_url=config.web_artifacts_capture_url,
-                capture_token=config.web_artifacts_capture_token,
-                ttl_hours=config.web_artifacts_ttl_hours,
+                capture_url=config.web.artifacts.capture_url,
+                capture_token=config.web.artifacts.capture_token,
+                ttl_hours=config.web.artifacts.ttl_hours,
                 store=store,
                 capture_client=capture_client,
                 warn=warning,

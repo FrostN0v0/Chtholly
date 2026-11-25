@@ -261,7 +261,7 @@ class ArtifactStore:
         self._require_owner(owner)
         clean_title = validate_title(title)
         clean_entry = validate_entry(entry)
-        clean_ttl = validate_ttl_hours(ttl_hours, self.limits.max_ttl_hours)
+        clean_ttl = validate_ttl_hours(ttl_hours)
         clean_turn_key = validate_turn_key(turn_key)
         if not isinstance(previous_ref, str):
             raise ArtifactError("previous_ref must be a string")

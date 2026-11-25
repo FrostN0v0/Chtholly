@@ -2,38 +2,28 @@
 
 from __future__ import annotations
 
-from typing import Protocol, cast
-import asyncio
+from copy import deepcopy
 from collections.abc import Mapping
 
-import litellm
 from entari_plugin_llm.config import get_model_config
 from entari_plugin_llm.exception import ModelNotFoundError
 
 from utils.companion_core import CompanionLimits, ReflectionProposal, parse_reflection
+from utils.llm_model_core.completion import strict_completion
 
 from ..config import LLMChatConfig
 from ..core.agent_trace import AgentTurnRecorder
-from ..model_audit_runtime import model_audit_scope, capture_completion
+from ..model_audit_runtime import model_audit_scope
+from ..provider_boundary import configure_audited_model
 
 
-class _Message(Protocol):
-    content: str | None
-
-
-class _Choice(Protocol):
-    message: _Message
-
-
-class _Response(Protocol):
-    choices: list[_Choice]
 
 
 def reflection_model(config: LLMChatConfig, channel_id: str):
     try:
-        return get_model_config(config.companion_model or config.model, channel_id)
+        return get_model_config(config.proactive_contact.review.model or config.chat.model, channel_id)
     except ModelNotFoundError:
-        return get_model_config(config.companion_model or config.model)
+        return get_model_config(config.proactive_contact.review.model or config.chat.model)
 
 
 async def request_reflection(
@@ -61,35 +51,30 @@ async def request_reflection(
         "parallel_tool_calls",
         "n",
     }
-    extra = {key: value for key, value in model.extra.items() if key not in excluded}
-    # A short host-owned reflection must not inherit a chat model's deep
-    # reasoning mode. Keep already-cheaper modes and provider defaults intact.
-    if extra.get("reasoning_effort") not in (None, "none", "minimal", "low"):
-        extra["reasoning_effort"] = "low"
-
-    async def bounded_completion(**kwargs):
-        # SDK timeouts can be per-read/idle limits. Keep the request deadline
-        # independent of that behavior, and drain terminal audit outside it.
-        async with asyncio.timeout(limits.request_timeout):
-            return await litellm.acompletion(**kwargs)
-
+    snapshot = deepcopy(model)
+    snapshot.extra = {key: value for key, value in model.extra.items() if key not in excluded}
+    nested = snapshot.extra.get("request_params")
+    if isinstance(nested, dict):
+        snapshot.extra["request_params"] = {key: value for key, value in nested.items() if key not in excluded}
+    # Do not inherit a chat model's expensive deep reasoning for host review.
+    request_params = snapshot.extra.get("request_params")
+    effort = request_params.get("reasoning_effort") if isinstance(request_params, dict) else None
+    if effort is None:
+        effort = snapshot.extra.get("reasoning_effort")
+    parameters = {"reasoning_effort": "low"} if effort not in (None, "none", "minimal", "low") else {}
     with model_audit_scope(recorder):
-        response = await capture_completion(
-            bounded_completion,
-            model=model.name,
+        content = await strict_completion(
+            snapshot,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
-            base_url=model.base_url,
-            api_key=model.api_key,
             timeout=limits.request_timeout,
-            max_retries=0,
             max_tokens=limits.output_tokens,
-            **extra,
+            parameters=parameters,
+            configure_model=configure_audited_model,
         )
-    result = cast(_Response, response)
-    if not result.choices or not result.choices[0].message.content:
+    if not content:
         raise ValueError("Companion reflection returned no structured decision")
     return parse_reflection(
-        result.choices[0].message.content,
+        content,
         member_refs=set(member_turn_ids),
         turn_ids={turn_id for values in member_turn_ids.values() for turn_id in values},
         member_turn_ids=member_turn_ids,

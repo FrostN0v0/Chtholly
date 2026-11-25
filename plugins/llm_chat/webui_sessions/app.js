@@ -6,6 +6,7 @@ const labels = {
   requested: "已发起", succeeded: "成功", failed: "失败", cancelled: "已取消",
   partial: "部分完成", rejected: "已拒绝", completed: "已完成", recorded: "已记录",
   running: "生成中", pending: "等待中", none: "无副作用", not_recorded: "本轮未记录",
+  expired: "已过期",
   unknown: "未知", captured: "已捕获", redacted: "已脱敏", initial: "首次创建",
   complete: "完整捕获", overflow: "超出捕获上限",
   legacy_aggregate: "旧版尝试聚合（请求数未知）", mixed: "逐请求与旧版聚合混合",
@@ -35,14 +36,18 @@ const labels = {
 };
 const $ = (id) => document.getElementById(id);
 const state = {
-  scopes: [], scope: null, sessions: [], session: null, detail: null, turn: null,
-  inspection: null, inspectedActivity: null, events: [], navigation: 0, scopeLoad: 0, sessionLoad: 0,
-  pollTimer: null, pollBusy: false, payload: null, action: null, actionBusy: false,
-  newestFirst: true, sessionLoading: false, tabScroll: {},
-  channel: null, channelLoad: 0, channelLoading: false, channelError: "",
+  scopes: [], scope: null, sessions: [], session: null, detail: null,
+  navigation: 0, scopeLoad: 0, sessionLoad: 0,
+  pollTimer: null, pollJob: null, action: null, actionBusy: false,
+  newestFirst: true, sessionLoading: false,
+  readerView: "conversation",
+  scopeSearch: "", filters: {}, queryBusy: false, sessionQuery: 0,
   scopeCursor: "", scopeNext: null, scopePrevious: [],
-  sessionCursor: "", sessionNext: null, sessionPrevious: [], inspectionRevision: null,
+  sessionCursor: "", sessionNext: null, sessionPrevious: [],
+  sessionListFailed: false,
 };
+const sessionListFailures = new WeakSet();
+const listSync = { revision: 0, observed: -1, readAt: 0 };
 
 function node(tag, className = "", text = "") {
   const item = document.createElement(tag);
@@ -78,29 +83,6 @@ function duration(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return "耗时未记录";
   return value < 1000 ? `${number(value)} ms` : `${(value / 1000).toFixed(value < 10000 ? 2 : 1)} s`;
 }
-function turnDuration(turn) {
-  if (turn.duration_source === "received_to_confirmed_delivery") return `\u4ea4\u4ed8\u8ba1\u65f6 ${duration(turn.duration_ms)}\uff08\u5df2\u8bb0\u5f55\u7684\u5904\u7406\u8d77\u70b9 \u2192 \u6700\u540e\u786e\u8ba4\u9001\u8fbe\uff1b\u65e9\u671f\u6392\u961f\u53ef\u80fd\u672a\u8ba1\u5165\uff09`;
-  if (turn.duration_source === "legacy_lifecycle") return `旧版生命周期估算 ${duration(turn.duration_ms)}（不含完整准备阶段，非送达耗时）`;
-  if (turn.duration_source === "running") {
-    const basis = turn.received_at ? "\u5df2\u8bb0\u5f55\u7684\u5904\u7406\u8d77\u70b9" : "\u8f6e\u6b21\u521b\u5efa\u8d77\u70b9";
-    const delivered = turn.duration_ms == null ? "尚无确认送达计时" : `最后确认送达 ${duration(turn.duration_ms)}`;
-    return `运行中已过 ${duration(turn.elapsed_ms)}（${basis}，非最终耗时） · ${delivered}`;
-  }
-  return turn.duration_source === "not_delivered" ? "总耗时未知（尚无确认送达）" : "总耗时未记录";
-}
-function compactTokens(value) {
-  if (typeof value !== "number" || !Number.isFinite(value)) return "\u672a\u77e5";
-  const magnitude = Math.abs(value);
-  const scale = magnitude >= 999950 ? 1000000 : magnitude >= 1000 ? 1000 : 1;
-  return (value / scale).toLocaleString(undefined, { maximumFractionDigits: scale === 1 ? 0 : 1 })
-    + (scale === 1000000 ? "M" : scale === 1000 ? "K" : "");
-}
-function compactDuration(turn) {
-  if (turn.duration_source === "running") return `${duration(turn.elapsed_ms)} \xb7 \u8fdb\u884c\u4e2d`;
-  if (turn.duration_source === "legacy_lifecycle") return `${duration(turn.duration_ms)} \xb7 \u4f30\u7b97`;
-  if (turn.duration_source === "received_to_confirmed_delivery") return duration(turn.duration_ms);
-  return turn.duration_source === "not_delivered" ? "\u672a\u9001\u8fbe" : "\u672a\u8bb0\u5f55";
-}
 function metric(title, value, explanation = "") {
   const item = node("div", "metric");
   item.append(node("span", "metric-label", title), node("strong", "metric-value", value));
@@ -108,11 +90,27 @@ function metric(title, value, explanation = "") {
   return item;
 }
 function status(message, error = false) {
+  state.sessionListFailed = false;
   $("status").textContent = message;
   $("status").classList.toggle("error", error);
 }
 function showError(error) {
-  if (error?.name !== "AbortError") status(error instanceof Error ? error.message : "操作失败", true);
+  if (error?.name === "AbortError") return;
+  status(error instanceof Error ? error.message : "操作失败", true);
+  state.sessionListFailed = sessionListFailures.has(error);
+}
+function renderSessionSearchState() {
+  delete $("session-search-state").dataset.queryFailed;
+  const names = { text: "正文", member: "成员", start: "从（UTC）", end: "至（UTC）" };
+  const active = $("session-active-filters");
+  active.replaceChildren();
+  for (const [key, value] of Object.entries(state.filters)) {
+    const remove = button(`${names[key]}：${value} ×`, () => { $(`session-search-${key}`).value = ""; return applySessionFilters(); }, "active-filter");
+    remove.setAttribute("aria-label", `移除${names[key]}筛选：${value}`); active.append(remove);
+  }
+  const count = ["member", "start", "end"].filter((key) => state.filters[key]).length;
+  $("session-filter-count").textContent = count ? `（${count}）` : "";
+  $("session-search-state").textContent = Object.keys(state.filters).length ? "按同一条真实消息匹配；选择结果可定位消息。" : "";
 }
 const bridgeOrigin = new URL(document.URL).origin;
 const inFrame = window.parent !== window;
@@ -127,6 +125,8 @@ let bridgeReady = !inFrame;
 let pageActive = true;
 let pageController = new AbortController();
 let navigationController = new AbortController();
+let readerController = new AbortController();
+let readerFeed = null;
 let evidenceController = null;
 
 function abortError() { return new DOMException("读取已停止", "AbortError"); }
@@ -143,6 +143,14 @@ window.addEventListener("message", (event) => {
   if (message.type === "webui.ready") {
     bridgeReady = true;
     for (const pending of bridgeRequests.values()) pending.send();
+    startLiveUpdates();
+    return;
+  }
+  if (message.id === liveUpdates.id && Object.hasOwn(message, "ok")) {
+    if (message.ok !== true) liveClosed();
+    else if (message.data?.type === "open") liveOpened();
+    else if (message.data?.type === "message") liveMessage(message.data.data);
+    else if (message.data?.type === "close") liveClosed(message.data.code);
     return;
   }
   if (Object.hasOwn(message, "error") || Object.hasOwn(message, "result")) finishBridgeFlight(message.id);
@@ -193,7 +201,7 @@ function bridgeApi(url, options, signal) {
 async function request(path, options = {}) {
   const url = apiUrl(path);
   const method = (options.method || "GET").toUpperCase();
-  if (!["GET", "POST", "DELETE"].includes(method)) throw new Error("不支持的会话请求方法");
+  if (!["GET", "PUT", "POST", "DELETE"].includes(method)) throw new Error("不支持的会话请求方法");
   const signal = AbortSignal.any([
     pageController.signal, ...(method === "GET" ? [navigationController.signal] : []),
     ...(options.signal ? [options.signal] : []),
@@ -220,18 +228,38 @@ async function request(path, options = {}) {
   }
   return data;
 }
+async function requestSessions(scope, query) {
+  try {
+    return await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`);
+  } catch (error) {
+    if (error && typeof error === "object") sessionListFailures.add(error);
+    throw error;
+  }
+}
+function clearEvidence() {
+  evidenceController?.abort(); evidenceController = null;
+  const dialog = $("native-dialog");
+  if (dialog.dataset.turnRef) activity.pin(dialog.dataset.turnRef, false);
+  delete dialog.dataset.turnRef;
+  $("native-body").replaceChildren();
+}
+function cancelReader() {
+  readerController.abort(); readerController = new AbortController();
+  readerFeed = null;
+  activity.cancel();
+  clearEvidence();
+  if ($("native-dialog").open) $("native-dialog").close();
+  disposeAttachments();
+}
 function beginNavigation() {
   ++state.navigation;
+  state.pollJob = null;
   navigationController.abort();
   navigationController = new AbortController();
-  activity.cancel();
+  cancelReader();
   reviewArchive.cancel();
-  evidenceController?.abort();
-  if ($("native-dialog").open) $("native-dialog").close();
+  scopeSettings.cancel();
   if ($("session-dialog").open) $("session-dialog").close();
-  disposePayload();
-  if ($("payload-dialog").open) $("payload-dialog").close();
-  disposeAttachments();
   return state.navigation;
 }
 function badge(value) {
@@ -239,13 +267,6 @@ function badge(value) {
   if (["failed", "cancelled", "rejected"].includes(value)) item.classList.add("badge-danger");
   if (["pending", "running", "partial", "requested"].includes(value)) item.classList.add("badge-pending");
   if (["confirmed", "succeeded", "completed"].includes(value)) item.classList.add("badge-success");
-  return item;
-}
-function section(title, note = "") {
-  const item = node("section", "section");
-  item.dataset.recordKey = title;
-  item.append(node("h3", "", title));
-  if (note) item.append(node("p", "muted", note));
   return item;
 }
 function disclosure(title, note = "", className = "") {
@@ -275,176 +296,29 @@ function rawDetails(title, value) {
   return item;
 }
 function empty(target, message) { target.replaceChildren(node("p", "empty", message)); }
-function usageDetails(usage) {
-  const item = node("details", "usage-details");
-  item.dataset.recordKey = "usage";
-  item.append(node("summary", "", `Token ${compactTokens(usage?.total_tokens)}${usage?.coverage?.complete === false ? " \xb7 \u90e8\u5206\u7edf\u8ba1" : ""}`));
-  lazyBody(item, () => item.append(SessionCharts.usage(usage)));
-  return item;
-}
 function personaName(persona) { return persona?.name || "人格未记录"; }
-function selectedBundle() { return { inspection: state.inspection, events: state.events, revision: state.inspectionRevision, activity: state.inspectedActivity }; }
-function eventByRef(ref, bundle = selectedBundle()) { return bundle.events.find((event) => event.event_ref === ref); }
-function eventTitle(event) { return event?.title || event?.tool || label(event?.event_type); }
+function eventByRef(ref, bundle) { return bundle.events.find((event) => event.event_ref === ref); }
 function eventPreview(event) { return typeof event?.preview === "string" ? event.preview : event?.preview?.text; }
-function eventButton(ref, title, path = "", bundle = selectedBundle()) {
-  const item = button(title, () => openPayload(ref, title, path, bundle));
-  item.dataset.focusKey = `${ref}|${path}|${title}`;
-  item.disabled = !ref;
-  if (!ref) item.title = "本轮未记录对应负载";
-  return item;
-}
 
-const actualOutcomeLabels = {
-  silent: "\u81ea\u4e3b\u6c89\u9ed8", refusal: "\u5df2\u9001\u8fbe\u62d2\u7edd", media_only: "\u4ec5\u5a92\u4f53", text: "\u6587\u5b57\u56de\u590d", mixed: "\u6587\u5b57\u4e0e\u5a92\u4f53", unknown: "\u56de\u5e94\u9001\u8fbe\u672a\u8bb0\u5f55",
-};
-function affectNumber(value) {
-  return typeof value === "number" && Number.isFinite(value) ? value.toLocaleString(undefined, { maximumFractionDigits: 2 }) : "\u672a\u8bb0\u5f55";
-}
-function evaluationStatus(value) {
-  return ({ pending: "\u8bc4\u4f30\u6392\u961f\u4e2d", running: "\u8bc4\u4f30\u8fd0\u884c\u4e2d", succeeded: "\u8bc4\u4f30\u5df2\u5b8c\u6210", failed: "\u8bc4\u4f30\u5931\u8d25" })[value] || label(value);
-}
-function outcomeLabel(decision, turnStatus) {
-  if (decision?.actual_outcome === "silent" && turnStatus !== "silent") return actualOutcomeLabels.unknown;
-  if (decision) return actualOutcomeLabels[decision.actual_outcome] || actualOutcomeLabels.unknown;
-  return "\u81ea\u4e3b\u56de\u5e94\u672a\u8bb0\u5f55";
-}
-function affectIndicators(view, turnStatus) {
-  const row = node("div", "affect-indicators");
-  if (view.response_decision) row.append(node("span", "badge", outcomeLabel(view.response_decision, turnStatus)));
-  else if (view.engagement) row.append(node("span", "badge", `\u5386\u53f2\u610f\u5411\uff1a${view.engagement.level_label || "\u672a\u8bb0\u5f55"}`));
-  const evaluation = view.relationship_evaluation;
-  if (evaluation) {
-    const indicator = badge(evaluation.status);
-    indicator.textContent = evaluationStatus(evaluation.status);
-    row.append(indicator);
-    const count = evaluation.evidence_count ?? evaluation.evidence_turn_ids?.length;
-    if (count > 1) row.append(node("span", "badge", `${count} \u8f6e\u5408\u5e76\u6279\u6b21`));
-  }
-  return row;
-}
 async function selectEvidenceTurn(evidence) {
   if (!evidence?.turn_ref) return;
+  const signal = readerController.signal;
   for (const id of ["session-dialog", "native-dialog"]) if ($(id).open) $(id).close();
-  selectTab($("tab-io"));
+  activity.setActive(true);
   if (await activity.reveal(evidence.turn_ref)) return;
+  if (signal.aborted) return;
   await openNativeEvidence(evidence.turn_ref);
-}
-function evidenceLinks(ids, recordKey) {
-  const row = node("div", "actions evidence-links");
-  for (const id of ids || []) {
-    const evidence = state.inspection.evidence_turns?.find((turn) => turn.turn_id === id);
-    const link = button(evidence ? `\u67e5\u770b\u8bc1\u636e #${id}` : `\u8bc1\u636e #${id}\uff08\u4e0d\u53ef\u7528\uff09`, () => selectEvidenceTurn(evidence));
-    link.dataset.focusKey = `${recordKey}:evidence:${id}`;
-    link.disabled = !evidence;
-    row.append(link);
-  }
-  if (!ids?.length) row.append(node("p", "muted", "\u672a\u8bb0\u5f55\u8bc1\u636e\u5f15\u7528"));
-  return row;
-}
-function emotionSnapshot(snapshot, title, key) {
-  const panel = node("div", "emotion-snapshot");
-  panel.append(node("h4", "", title));
-  const emotions = snapshot?.emotions;
-  if (!Array.isArray(emotions)) panel.append(node("p", "muted", "\u60c5\u7eea\u672a\u8bb0\u5f55"));
-  else if (!emotions.length) panel.append(node("p", "muted", "\u5df2\u8bb0\u5f55\uff1a\u65e0\u6d3b\u8dc3\u60c5\u7eea"));
-  for (const [index, emotion] of (emotions || []).entries()) {
-    const item = node("div", "emotion-entry");
-    item.append(node("strong", "", `${emotion.name || "\u672a\u547d\u540d"} \u00b7 ${affectNumber(emotion.intensity)}`));
-    item.append(node("p", "", emotion.cause ?? "\u539f\u56e0\u672a\u8bb0\u5f55"));
-    const evidence = disclosure("\u60c5\u7eea\u8bc1\u636e\u4e0e\u65f6\u95f4", "", "emotion-evidence");
-    evidence.item.dataset.detailKey = `${key}:emotion:${index}`;
-    lazyBody(evidence.item, () => {
-    evidence.content.append(evidenceLinks(emotion.evidence_turn_ids, `${key}:emotion:${index}`));
-    const updated = typeof emotion.updated_at === "number" ? new Date(emotion.updated_at * 1000) : null;
-    evidence.content.append(node("p", "muted", `\u66f4\u65b0\u65f6\u95f4\uff1a${updated && Number.isFinite(updated.getTime()) ? updated.toLocaleString() : "\u672a\u8bb0\u5f55"}`));
-    });
-    item.append(evidence.item);
-    panel.append(item);
-  }
-  return panel;
-}
-function snapshotDescription(snapshot, title) {
-  const panel = node("div", "snapshot-description");
-  panel.append(node("h4", "", title));
-  panel.append(node("p", "", snapshot?.description ?? "\u5173\u7cfb\u63cf\u8ff0\u672a\u8bb0\u5f55"));
-  panel.append(node("p", "", `\u5370\u8c61\uff1a${snapshot?.impression ?? "\u672a\u8bb0\u5f55"}`));
-  panel.append(node("p", "muted", `\u7248\u672c ${affectNumber(snapshot?.version)} \u00b7 ${date(snapshot?.updated_at)}`));
-  return panel;
-}
-function relationshipPanel() {
-  const view = state.inspection;
-  const panel = section("\u5173\u7cfb\u4e0e\u60c5\u7eea");
-  panel.classList.add("relationship-panel");
-  panel.dataset.recordKey = "relationship";
-  panel.append(affectIndicators(view, view.turn.status));
-  const snapshot = view.relationship;
-  const evaluation = view.relationship_evaluation;
-  const evaluated = evaluation?.status === "succeeded";
-  if (snapshot || evaluated) {
-    panel.append(SessionCharts.relationship(evaluated ? evaluation.after?.axes : snapshot?.axes, evaluated ? evaluation.before?.axes || {} : null));
-  } else panel.append(node("p", "empty", "\u5173\u7cfb\u5feb\u7167\u672a\u8bb0\u5f55"));
-  const count = evaluation?.evidence_turn_ids?.length || 0;
-  if (count > 1) panel.append(node("p", "batch-notice", `${count} \u8f6e\u5408\u5e76\u8bc4\u4f30 \xb7 \u975e\u672c\u8f6e\u72ec\u7acb\u8d21\u732e`));
-  if (evaluation?.error) panel.append(node("p", "error", evaluation.error));
-  if (!evaluation) panel.append(node("p", "muted", "\u5c1a\u65e0\u8bc4\u4f30\u8bb0\u5f55"));
-  const shown = evaluated ? evaluation.after : snapshot;
-  if (shown) {
-    const impression = disclosure("\u5173\u7cfb\u5370\u8c61\u4e0e\u60c5\u7eea", (shown.emotions || []).map((emotion) => emotion.name).join(" \xb7 "));
-    impression.item.dataset.detailKey = "affect-details";
-    lazyBody(impression.item, () => {
-    impression.content.append(snapshotDescription(shown, evaluated ? "\u8bc4\u4f30\u540e\u5370\u8c61" : "\u751f\u6210\u524d\u5370\u8c61"));
-    const feelings = node("div", "affect-comparison");
-    if (evaluated) feelings.append(emotionSnapshot(evaluation.before, "\u8bc4\u4f30\u524d\u60c5\u7eea", "before"));
-    feelings.append(emotionSnapshot(shown, evaluated ? "\u8bc4\u4f30\u540e\u60c5\u7eea" : "\u751f\u6210\u65f6\u60c5\u7eea", "after"));
-    impression.content.append(feelings);
-    });
-    panel.append(impression.item);
-  }
-  if (evaluation || snapshot) {
-    const evidence = disclosure("\u8bc1\u636e\u4e0e\u539f\u59cb\u8bb0\u5f55", count ? `${count} \u8f6e\u8bc1\u636e` : "");
-    evidence.item.dataset.detailKey = "evaluation-evidence";
-    lazyBody(evidence.item, () => {
-    if (evaluation) {
-      evidence.content.append(evidenceLinks(evaluation.evidence_turn_ids, evaluation.event_ref));
-      evidence.content.append(node("p", "muted", `\u8bc4\u4f30\u6a21\u578b ${evaluation.model || "\u672a\u8bb0\u5f55"} \xb7 ${date(evaluation.finished_at)}`), eventButton(evaluation.event_ref, "\u5b8c\u6574\u8bc4\u4f30\u8bb0\u5f55"));
-    }
-    const generation = state.events.find((event) => event.event_type === "persona_state");
-    if (generation) evidence.content.append(eventButton(generation.event_ref, "\u751f\u6210\u65f6\u5feb\u7167", "relationship"));
-    });
-    panel.append(evidence.item);
-  }
-  const legacy = state.events.find((event) => event.event_type === "persona_state");
-  if (!snapshot && !evaluated && legacy?.persona?.relation?.length) {
-    const old = disclosure("\u5386\u53f2\u5173\u7cfb\u8bb0\u5f55");
-    old.item.dataset.detailKey = "legacy-relation";
-    lazyBody(old.item, () => {
-    for (const row of legacy.persona.relation) old.content.append(node("p", "", `${row.label}\uff1a${row.value}`));
-    old.content.append(eventButton(legacy.event_ref, "\u5b8c\u6574\u5386\u53f2\u5feb\u7167"));
-    });
-    panel.append(old.item);
-  }
-  if (view.engagement) {
-    const history = disclosure("\u5386\u53f2\u56de\u5e94\u610f\u5411", view.engagement.level_label || "");
-    history.item.dataset.detailKey = "legacy-engagement";
-    lazyBody(history.item, () => {
-    history.content.append(node("p", "", view.engagement.tone || ""));
-    const event = state.events.find((item) => item.event_type === "engagement_decision");
-    history.content.append(eventButton(event?.event_ref, "\u5b8c\u6574\u5386\u53f2\u610f\u5411"));
-    });
-    panel.append(history.item);
-  }
-  return panel;
 }
 
 async function loadScopes(cursor = state.scopeCursor, direction = "refresh") {
   const generation = ++state.scopeLoad;
   status("正在同步…");
-  const query = new URLSearchParams({ limit: "40", ...(cursor ? { cursor } : {}) });
+  const query = new URLSearchParams({ limit: "40", ...(state.scopeSearch ? { search: state.scopeSearch } : {}), ...(cursor ? { cursor } : {}) });
   const result = await request(`/scopes?${query}`);
   if (generation !== state.scopeLoad) return;
   if (direction === "next") state.scopePrevious.push(state.scopeCursor);
   else if (direction === "previous") state.scopePrevious.pop();
+  else if (direction === "reset") state.scopePrevious = [];
   state.scopeCursor = cursor || ""; state.scopeNext = result.next_cursor || null;
   const oldScope = state.scope?.scope_ref;
   const previousView = $("sessions-workspace").dataset.view;
@@ -456,9 +330,9 @@ async function loadScopes(cursor = state.scopeCursor, direction = "refresh") {
   }
   state.scope = state.scopes.find((scope) => scope.scope_ref === oldScope) || state.scopes[0] || null;
   if (oldScope !== state.scope?.scope_ref) {
-    state.sessions = []; state.session = null; state.channel = null;
+    stopLiveUpdates();
+    state.sessions = []; state.session = null;
     state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
-    ++state.channelLoad;
     await selectSession(null);
     if (generation !== state.scopeLoad) return;
   }
@@ -471,60 +345,53 @@ async function loadScopes(cursor = state.scopeCursor, direction = "refresh") {
 function renderNavigationControls() {
   $("scope-previous").disabled = !state.scopePrevious.length;
   $("scope-next").disabled = !state.scopeNext;
-  $("session-previous").disabled = !state.sessionPrevious.length || state.sessionLoading;
-  $("session-next").disabled = !state.sessionNext || state.sessionLoading;
+  $("session-previous").disabled = !state.sessionPrevious.length || state.queryBusy;
+  $("session-next").disabled = !state.sessionNext || state.queryBusy;
   $("session-page").textContent = `第 ${state.sessionPrevious.length + 1} 页`;
 }
 function renderScope() {
   const scope = state.scope;
+  $("scope-picker-label").textContent = scope?.channel_name || scope?.display_name || scope?.channel_id || "选择频道";
+  $("scope-search-state").textContent = state.scopes.length ? `${state.scopes.length} 个频道${state.scopeNext ? " · 还有更多" : ""}` : "没有匹配频道";
   $("scope-meta").replaceChildren();
   $("session-title").textContent = scope?.channel_name || scope?.display_name || "\u9891\u9053\u4fe1\u606f";
   if (scope) {
     $("scope-meta").append(node("p", "", `${scope.platform || ""}${scope.persona ? ` · 当前 ${personaName(scope.persona)}` : ""}`));
     $("scope-meta").append(rawDetails("范围标识", { channel_id: scope.channel_id, scope_ref: scope.scope_ref }));
   }
+  renderScopeActions();
+}
+function renderScopeActions() {
+  const scope = state.scope;
   const active = Boolean(scope) && state.session?.status === "active" && (state.session?.purpose || "chat") === "chat";
   $("new-session-button").disabled = !active || state.actionBusy;
   $("rollover-button").disabled = !active || state.actionBusy;
   $("hard-reset-button").disabled = !scope || state.actionBusy;
 }
-function renderChannelOverview() {
-  const target = $("scope-overview");
-  const opened = new Set([...target.querySelectorAll("details[open]")].map((item) => item.dataset.detailKey));
-  const focused = target.contains(document.activeElement) && document.activeElement.tagName === "SUMMARY"
-    ? document.activeElement.parentElement.dataset.detailKey : null;
-  const modal = document.querySelector("#session-dialog .modal-body");
-  const scroll = modal.scrollTop;
-  target.replaceChildren();
-  if (state.channelError) target.append(node("p", "error", state.channelError));
-  if (state.channel) target.append(companionRenderer.overview(state.channel));
-  else if (state.channelLoading) target.append(node("p", "muted", "\u6b63\u5728\u8bfb\u53d6\u9891\u9053\u72b6\u6001\u2026"));
-  for (const item of target.querySelectorAll("details")) {
-    item.open = opened.has(item.dataset.detailKey);
-    if (focused && focused === item.dataset.detailKey) item.querySelector("summary")?.focus({ preventScroll: true });
-  }
-  modal.scrollTop = scroll;
-}
-async function loadChannelOverview() {
-  const scope = state.scope;
-  const generation = ++state.channelLoad;
-  state.channelLoading = Boolean(scope);
-  state.channelError = "";
-  if (!scope) state.channel = null;
-  renderChannelOverview();
-  if (!scope) return;
+async function openSearchMatch(session) {
+  const match = session.match;
+  if (!match) return;
+  if ($("native-dialog").open) { clearEvidence(); $("native-dialog").close(); }
+  if (activity.locateMatch(match)) return;
+  if (match.turn_ref && !match.message_ref) return openNativeEvidence(match.turn_ref, match.event_ref);
+  if (!match.message_ref) return;
+  evidenceController?.abort();
+  const controller = new AbortController(); evidenceController = controller;
+  $("native-title").textContent = "匹配消息 · 当前会话历史记录";
+  $("native-body").replaceChildren(node("p", "muted", "正在读取匹配消息…"));
+  $("native-dialog").showModal();
   try {
-    const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/companion`);
-    if (generation === state.channelLoad && scope === state.scope) state.channel = result.item;
+    const result = await request(`/sessions/${encodeURIComponent(session.session_ref)}/messages/${encodeURIComponent(match.message_ref)}`, { signal: controller.signal });
+    if (controller.signal.aborted || state.session?.session_ref !== session.session_ref) return;
+    const message = result.item.message;
+    $("native-body").replaceChildren(node("p", "muted", `${message.speaker?.name || match.speaker || "发言人未记录"} · ${date(match.created_at)}`), SessionContent.message({
+      ...message, speaker: message.speaker?.name, content: message.content_available === false ? "[正文未留存]" : message.content,
+    }, { renderImages(body, saved) { return appendActivityImages(body, saved, result.item.scope_ref, match.message_ref); } }));
   } catch (error) {
-    if (generation === state.channelLoad && scope === state.scope && error?.name !== "AbortError") state.channelError = error.message;
-  } finally {
-    if (generation === state.channelLoad && scope === state.scope) {
-      state.channelLoading = false; renderChannelOverview(); startPolling();
-    }
+    if (!controller.signal.aborted && error?.name !== "AbortError") $("native-body").replaceChildren(node("p", "error", error.message));
   }
 }
-async function openNativeEvidence(turnRef) {
+async function openNativeEvidence(turnRef, matchEventRef = "") {
   evidenceController?.abort();
   const previous = $("native-dialog").dataset.turnRef;
   if (previous) activity.pin(previous, false);
@@ -535,74 +402,111 @@ async function openNativeEvidence(turnRef) {
   $("native-body").replaceChildren(node("p", "muted", "\u6b63\u5728\u8bfb\u53d6\u2026"));
   if (!$("native-dialog").open) $("native-dialog").showModal();
   try {
-    const bundle = await activity.bundle(turnRef, controller.signal);
+    const bundle = await activity.bundle(turnRef, controller.signal, true);
     if (controller.signal.aborted) return;
-    $("native-body").replaceChildren(renderNativeFlow(bundle, { includeReview: false }));
-    const choose = button("\u68c0\u67e5\u4e0a\u4e0b\u6587\u4e0e\u5173\u7cfb", () => {
-      inspectBundle(bundle); $("native-dialog").close(); selectTab($("tab-context"));
-    });
-    $("native-body").prepend(choose, node("p", "muted", bundle.inspection.turn.turn_ref));
+    $("native-body").replaceChildren(renderNativeFlow(bundle, { includeReview: false, matchEventRef }));
+    if (matchEventRef) {
+      const match = [...$("native-body").querySelectorAll("[data-record-key]")].find((item) => item.dataset.eventRef === matchEventRef);
+      for (let parent = match?.parentElement; parent && parent !== $("native-body"); parent = parent.parentElement) {
+        if (parent.tagName === "DETAILS") parent.open = true;
+      }
+      if (match) { match.tabIndex = -1; match.scrollIntoView({ block: "center" }); match.focus({ preventScroll: true }); }
+    }
   } catch (error) {
-    if (error?.name !== "AbortError") $("native-body").replaceChildren(node("p", "error", error.message), button("\u91cd\u8bd5", () => openNativeEvidence(turnRef)));
+    if (!controller.signal.aborted && evidenceController === controller && error?.name !== "AbortError") $("native-body").replaceChildren(node("p", "error", error.message), button("重试", () => openNativeEvidence(turnRef, matchEventRef)));
   }
+}
+function sessionQuery(cursor) {
+  return new URLSearchParams({ limit: "40", purpose: "chat", ...state.filters, ...(cursor ? { cursor } : {}) });
+}
+function acceptSessionList(result, revision) {
+  listSync.observed = revision; listSync.readAt = Date.now();
+  const items = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
+  if (JSON.stringify(state.sessions) !== JSON.stringify(items)) {
+    state.sessions = items;
+    const selected = items.find((item) => item.session_ref === state.session?.session_ref);
+    if (selected) state.session = selected;
+    else if (state.session?.match) state.session = { ...state.session, match: null };
+    renderSessions(); renderTurns(); renderScopeActions();
+  }
+  state.sessionNext = result.next_cursor || null;
+  if ($("session-search-state").dataset.queryFailed) renderSessionSearchState();
+  if (state.sessionListFailed) status("已同步");
+  renderNavigationControls();
 }
 
 async function loadSessions(preferredRef = "", cursor = state.sessionCursor, direction = "refresh") {
   stopPolling();
   const generation = ++state.sessionLoad;
+  const queryGeneration = ++state.sessionQuery;
   const scope = state.scope;
-  const query = new URLSearchParams({ limit: "40", purpose: "chat", ...(cursor ? { cursor } : {}) });
-  const result = scope ? await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`) : { items: [] };
-  if (generation !== state.sessionLoad || scope !== state.scope) return false;
-  if (direction === "next") state.sessionPrevious.push(state.sessionCursor);
-  else if (direction === "previous") state.sessionPrevious.pop();
-  else if (direction === "reset") state.sessionPrevious = [];
-  state.sessionCursor = cursor || ""; state.sessionNext = result.next_cursor || null;
-  state.sessions = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
-  const selected = state.sessions.find((item) => item.session_ref === preferredRef)
-    || state.sessions.find((item) => item.status === "active") || state.sessions[0] || null;
-  renderNavigationControls();
-  if (selected && selected.session_ref === state.session?.session_ref) {
-    state.session = selected;
-    const navigation = state.navigation;
-    const [detail] = await Promise.all([request(`/sessions/${encodeURIComponent(selected.session_ref)}`), activity.refresh()]);
-    if (navigation !== state.navigation || scope !== state.scope) return false;
-    state.detail = detail.item;
-    refreshPanels(); startPolling(); return true;
+  const revision = listSync.revision;
+  state.queryBusy = true; renderNavigationControls();
+  try {
+    const result = scope ? await requestSessions(scope, sessionQuery(cursor)) : { items: [] };
+    if (generation !== state.sessionLoad || scope !== state.scope) return false;
+    if (direction === "next") state.sessionPrevious.push(state.sessionCursor);
+    else if (direction === "previous") state.sessionPrevious.pop();
+    else if (direction === "reset") state.sessionPrevious = [];
+    state.sessionCursor = cursor || "";
+    acceptSessionList(result, revision);
+    renderSessionSearchState();
+    const selected = state.sessions.find((item) => item.session_ref === preferredRef);
+    if (!selected) {
+      if (state.session) await selectSession(null);
+      return true;
+    }
+    if (selected.session_ref === state.session?.session_ref) return true;
+    return await selectSession(selected);
+  } catch (error) {
+    if (generation !== state.sessionLoad || scope !== state.scope) return false;
+    listSync.observed = -1;
+    throw error;
+  } finally {
+    if (queryGeneration === state.sessionQuery && scope === state.scope) { state.queryBusy = false; renderNavigationControls(); startPolling(); }
   }
-  return selectSession(selected);
 }
 function renderSessions() { $("session-count").textContent = `(${state.sessions.length})`; }
-async function selectSession(session) {
-  if (session && session.session_ref === state.session?.session_ref && state.detail) {
+async function selectSession(session, locate = false) {
+  if (session && session.session_ref === state.session?.session_ref) {
+    const wasList = $("sessions-workspace").dataset.view === "list";
     $("sessions-workspace").dataset.view = "detail";
-    activity.setActive($("tab-io").getAttribute("aria-selected") === "true"); startPolling();
+    activity.setActive(true); startPolling();
+    const signal = readerController.signal;
+    await (readerFeed || (wasList ? activity.refresh() : null));
+    if (signal.aborted) return false;
+    if (locate && state.session?.match) await openSearchMatch(state.session);
     return true;
   }
   stopPolling();
   ++state.sessionLoad;
   const generation = beginNavigation();
   state.session = session;
-  state.detail = null; state.turn = null; state.inspection = null; state.inspectedActivity = null; state.events = [];
-  state.inspectionRevision = null;
-  for (const id of ["timeline-view", "context-view", "relationship-view", "turn-overview"]) { $(id).replaceChildren(); delete $(id).dataset.revision; }
+  state.readerView = "conversation";
+  state.detail = null;
   state.sessionLoading = Boolean(session);
-  state.tabScroll = {};
-  delete document.querySelector(".inspector").dataset.activeTab;
   $("sessions-workspace").dataset.view = session ? "detail" : "list";
-  selectTab($("tab-io"));
   renderSessions(); renderScope(); renderSession(); renderTurns(); renderWorkspace();
-  const feed = activity.open($("io-view"), session);
+  const signal = readerController.signal;
+  const feed = openReader();
   if (!session) { await feed; return true; }
+  startPolling();
   try {
-    const [detail] = await Promise.all([request(`/sessions/${encodeURIComponent(session.session_ref)}`), feed]);
-    if (generation !== state.navigation) return false;
-    state.detail = detail.item;
+    await feed;
+    if (generation !== state.navigation || signal.aborted) return false;
     renderSession(); renderWorkspace();
+    if (locate && state.session?.match) await openSearchMatch(state.session);
     return true;
   } finally {
     if (generation === state.navigation) { state.sessionLoading = false; renderTurns(); startPolling(); }
   }
+}
+function openReader() {
+  const feed = activity.open($("io-view"), state.session, state.readerView);
+  readerFeed = feed;
+  const settled = () => { if (readerFeed === feed) readerFeed = null; };
+  feed.then(settled, settled);
+  return feed;
 }
 function renderSession() {
   const container = $("session-detail");
@@ -621,31 +525,6 @@ function renderSession() {
   const usage = node("section", "section");
   usage.append(SessionCharts.usage(detail.usage));
   container.append(usage);
-  const context = disclosure("\u4e0a\u4e0b\u6587\u4e0e\u4f1a\u8bdd\u4ea4\u63a5", detail.model || "\u6a21\u578b\u672a\u8bb0\u5f55");
-  lazyBody(context.item, () => {
-  context.content.append(SessionContent.value(detail.context ?? "\u4e0a\u4e0b\u6587\u672a\u8bb0\u5f55"));
-  if (detail.handoff && Object.keys(detail.handoff).length) context.content.append(SessionContent.value(detail.handoff));
-  });
-  container.append(context.item);
-  const anchors = disclosure("\u56fa\u5b9a\u4e8b\u4ef6", `${detail.anchors?.length || 0} \u9879`);
-  lazyBody(anchors.item, () => {
-  for (const anchor of detail.anchors || []) {
-    const row = node("div", "anchor-row");
-    row.append(eventButton(anchor.event_ref, anchor.label || "\u56fa\u5b9a\u4e8b\u4ef6"), button("\u53d6\u6d88\u56fa\u5b9a", () => confirmUnpin(anchor)));
-    anchors.content.append(row);
-  }
-  if (!detail.anchors?.length) anchors.content.append(node("p", "muted", "\u6682\u65e0\u56fa\u5b9a\u4e8b\u4ef6"));
-  });
-  container.append(anchors.item, rawDetails("\u539f\u59cb\u4f1a\u8bdd\u6570\u636e", detail));
-}
-function inspectBundle(bundle) {
-  if (!bundle?.inspection?.turn) return;
-  const revision = bundle.activity?.revision ?? bundle.revision;
-  const same = state.turn?.turn_ref === bundle.inspection.turn.turn_ref && state.inspectionRevision === revision;
-  state.inspection = bundle.inspection; state.inspectedActivity = bundle.activity || null;
-  state.events = bundle.events || []; state.turn = bundle.inspection.turn; state.inspectionRevision = revision;
-  activity.select(state.turn.turn_ref);
-  if (!same) refreshPanels();
 }
 function renderTurns() {
   $("turn-order-button").textContent = state.newestFirst ? "\u6700\u65b0\u5728\u4e0a" : "\u6700\u65e9\u5728\u4e0a";
@@ -664,104 +543,84 @@ function messageTimelineCoverage(turn) {
   };
 }
 async function fetchTurn(turnRef, options = {}) {
-  const result = await request(`/turns/${encodeURIComponent(turnRef)}/bundle`, options);
-  return { inspection: result.inspection, events: result.events || [], revision: result.revision };
-}
-function renderOverview(inspection) {
-  const target = $("turn-overview");
-  const overview = node("section", "overview-section");
-  const statusLine = node("div", "overview-status");
-  const reflection = inspection.turn.purpose === "companion_reflection";
-  statusLine.append(badge(inspection.turn.status), node("span", "", reflection ? "\u6a21\u578b\u8f6e\u6b21" : purposeLabel(inspection.turn.purpose || "chat")));
-  overview.append(statusLine);
-  const facts = node("dl", "fields overview-facts");
-  const models = [...new Set((inspection.model_calls || []).map((call) => call.model).filter(Boolean))];
-  const confirmed = (inspection.outputs || []).filter((output) => output.source === "message_delivery");
-  const destination = state.inspectedActivity?.destination || state.inspectedActivity?.reminder?.destination;
-  const channel = destination?.is_source_scope === false
-    ? destination.type === "dm" ? `\u79c1\u804a ${destination.platform_user_id || ""}\uff08\u975e\u672c\u9891\u9053\uff09` : `\u5176\u4ed6\u9891\u9053 ${destination.channel_id || ""}`
-    : state.scope?.channel_name || state.scope?.display_name || "\u672a\u8bb0\u5f55";
-  for (const [title, value, explanation] of [
-    ["\u9891\u9053 / \u76ee\u7684\u5730", channel],
-    ["\u65f6\u95f4", date(inspection.turn.created_at)],
-    ["\u6a21\u578b", models.join(" / ") || inspection.turn.model || "\u672a\u8bb0\u5f55"],
-    ["\u89d2\u8272", personaName(inspection.persona)],
-    ...(!reflection ? [["\u9996\u6761\u56de\u590d", confirmed.length ? duration(confirmed[0].duration_ms) : "\u672a\u8bb0\u5f55", "\u5df2\u8bb0\u5f55\u7684\u5904\u7406\u8d77\u70b9\u5230\u9996\u6761\u786e\u8ba4\u56de\u6267\uff1b\u4e0d\u542b\u672a\u8bb0\u5f55\u7684\u65e9\u671f\u6392\u961f"]] : []),
-    ["\u8017\u65f6", compactDuration(inspection.turn), turnDuration(inspection.turn)],
-    ...(!reflection ? [["\u5de5\u5177", `${number(inspection.turn.tool_call_count)} \u6b21`]] : []),
-  ]) {
-    const detail = node("dd", "", value);
-    if (explanation) detail.title = explanation;
-    facts.append(node("dt", "", title), detail);
-  }
-  overview.append(facts, usageDetails(inspection.usage));
-  const more = node("details", "overview-more");
-  more.dataset.detailKey = "overview-more";
-  more.append(node("summary", "", "\u66f4\u591a\u4fe1\u606f"));
-  const counts = node("dl", "fields overview-facts");
-  const rootSpeaker = inspection.turn.trigger_kind && inspection.turn.trigger_kind !== "message"
-    ? "\u5bbf\u4e3b\u89e6\u53d1" : inspection.turn.user_name || "\u672a\u8bb0\u5f55";
-  for (const [title, value] of [
-    ["\u6839\u8f93\u5165\u4f5c\u8005", rootSpeaker],
-    ["\u5df2\u5e94\u7528\u8f93\u5165", `${number(inspection.turn.input_count)} \u6761`],
-    ["\u6a21\u578b\u8bf7\u6c42", `${number(inspection.turn.model_call_count)} \u6b21`],
-    ["\u786e\u8ba4\u56de\u590d", confirmed.length ? `${confirmed.length} \u6761` : "\u65e0\u786e\u8ba4\u8bb0\u5f55"],
-  ]) counts.append(node("dt", "", title), node("dd", "", value));
-  more.append(counts, node("p", "muted", turnDuration(inspection.turn)));
-  const replacements = state.events.filter((event) => event.event_type === "steer_checkpoint"
-    && event.details?.some((detail) => detail.label === "status" && detail.value === "candidate_replaced")).length;
-  more.append(node("p", "muted", replacements
-    ? `\u5df2\u8bb0\u5f55 ${replacements} \u6b21\u5019\u9009\u66ff\u6362`
-    : "\u672a\u89c1\u5019\u9009\u66ff\u6362\u8bb0\u5f55"));
-  more.append(rawDetails("\u8f6e\u6b21\u539f\u59cb\u6570\u636e", inspection.turn));
-  overview.append(more);
-  target.replaceChildren(overview);
+  const result = await request(`/turns/${encodeURIComponent(turnRef)}/bundle?view=reading`, options);
+  return { inspection: result.inspection, events: result.events || [], revision: result.revision, view: "reading" };
 }
 function renderWorkspace() {
-  const header = $("turn-header");
-  header.replaceChildren(node("h2", "", state.session ? `会话 #${state.session.sequence}` : "对话记录"));
-  $("tab-io").textContent = "对话记录";
+  $("turn-header").replaceChildren(node("h2", "", state.session ? `会话 #${state.session.sequence}` : "请选择一个会话"));
+  const diagnostic = state.readerView === "activity";
+  const toggle = $("reader-view-button");
+  toggle.disabled = !state.session;
+  toggle.textContent = diagnostic ? "返回聊天记录" : "完整动态";
+  $("io-view").setAttribute("aria-label", diagnostic ? "完整动态与调用详情" : "聊天记录");
+  $("collapse-details-button").hidden = !diagnostic;
   $("collapse-details-button").disabled = !state.session;
-  $("overview-toggle").disabled = !state.inspection;
-  const selectedTab = tabs.find((tab) => tab.getAttribute("aria-selected") === "true") || $("tab-io");
-  $("inspection-label").textContent = selectedTab.textContent;
-  if (state.inspection) header.append(node("p", "turn-identifier", `检查轮次 ${state.turn.turn_ref}`));
-  renderActivePanel();
-  if (document.querySelector(".inspector").dataset.overviewOpen === "true") renderActiveOverview();
 }
-function renderActiveOverview() {
-  const target = $("turn-overview");
-  const revision = `${state.turn?.turn_ref || ""}:${state.inspectionRevision ?? ""}`;
-  if (target.dataset.revision === revision) return;
-  if (state.inspection) renderOverview(state.inspection); else target.replaceChildren();
-  target.dataset.revision = revision;
+async function readCallPayload(ref, path, signal, visible) {
+  let next = 0, total = null, digest = "", revision = null, source = "", loaded = 0;
+  const maximum = 128000;
+  while (next !== null && loaded < maximum) {
+    if (signal.aborted || visible?.() === false) throw abortError();
+    const offset = next;
+    const query = new URLSearchParams({ path, offset: String(offset), limit: String(Math.min(16000, maximum - loaded)), ...(digest ? { digest } : {}) });
+    const { item } = await request(`/events/${encodeURIComponent(ref)}/payload?${query}`, { signal });
+    if (signal.aborted || visible?.() === false) throw abortError();
+    if (!["json", "text"].includes(item.format) || item.stored === true) throw new Error("服务器未返回可读内容。");
+    if (item.offset !== offset || !Number.isInteger(item.total_chars) || item.total_chars < offset || (item.next_offset !== null && (!Number.isInteger(item.next_offset) || item.next_offset <= offset || item.next_offset > item.total_chars))) throw new Error("内容分页位置异常，已停止读取。");
+    if (typeof item.digest !== "string" || !item.digest || (digest && (digest !== item.digest || revision !== item.revision || total !== item.total_chars))) throw new Error("内容已更新，请重新读取；未混合不同版本。");
+    if (item.format === "json" && (offset !== 0 || item.next_offset !== null)) throw new Error("内容分页格式异常。");
+    const chunk = item.format === "json" ? JSON.stringify(item.data) : item.data;
+    if (typeof chunk !== "string") throw new Error("服务器未返回可读内容。");
+    const chunkChars = Array.from(chunk).length;
+    if (chunkChars > maximum - loaded || (item.format === "text" && (item.next_offset ?? item.total_chars) !== offset + chunkChars)) throw new Error("内容超出本次读取范围，已停止读取。");
+    digest = item.digest; revision = item.revision; total = item.total_chars;
+    source += chunk; loaded += chunkChars; next = item.next_offset;
+  }
+  return { source, truncated: next !== null };
 }
-function renderActivePanel() {
-  const tab = tabs.find((item) => item.getAttribute("aria-selected") === "true") || $("tab-io");
-  if (tab.dataset.tab === "io") return;
-  const target = $(`${tab.dataset.tab}-view`);
-  const revision = `${state.turn?.turn_ref || ""}:${state.inspectionRevision ?? ""}`;
-  if (target.dataset.revision === revision) return;
-  if (!state.inspection) empty(target, "请在对话中选择要检查的轮次。");
-  else if (tab.dataset.tab === "timeline") renderTimeline();
-  else if (tab.dataset.tab === "context") renderContext();
-  else target.replaceChildren(relationshipPanel());
-  target.dataset.revision = revision;
-}
-function callPanel(title, preview, ref, { path = "", mode = "result", folded = false, bundle = selectedBundle() } = {}) {
-  const panel = node(folded ? "details" : "div", "call-panel");
-  if (folded) panel.dataset.detailKey = "request-messages";
-  const heading = node(folded ? "summary" : "div", "call-panel-heading");
-  heading.append(node("h4", "", title), eventButton(ref, "\u5b8c\u6574\u8bb0\u5f55", path, bundle));
-  panel.append(heading);
-  const render = () => {
-    const display = preview?.kind === "messages" ? preview.items : preview?.kind === "value" ? preview.value : preview;
-    const value = !ref ? "本轮未记录" : display ?? "摘要未记录";
-    const body = SessionContent.invocation(value, mode); body.dataset.detailKey = title;
-    panel.append(body);
-    if (preview?.truncated) panel.append(node("p", "partial-notice", "摘要已截断"));
-  };
-  if (folded) lazyBody(panel, render); else render();
+function callPanel(title, preview, ref, { path = "", mode = "result", bundle, emptyMessage = "本轮未记录对应内容。", signal: parentSignal, loadPayload } = {}) {
+  const panel = node("div", "call-panel");
+  panel.dataset.detailKey = `call:${title}`;
+  const event = ref && bundle && eventByRef(ref, bundle);
+  panel.dataset.readVersion = JSON.stringify([ref, path, preview, mode, emptyMessage, event?.status, event?.duration_ms]);
+  panel.append(node("h4", "call-panel-heading", title));
+  const body = node("div", "call-panel-body");
+  const display = preview?.kind === "messages" ? preview.items : preview?.kind === "value" ? preview.value : preview;
+  const hasPreview = display != null && display !== "";
+  body.append(hasPreview ? SessionContent.invocation(display, mode) : node("p", "muted", ref ? "正在读取…" : emptyMessage));
+  panel.append(body);
+  if (!ref || (hasPreview && !preview?.truncated)) return panel;
+  const progress = node("p", "muted"); progress.setAttribute("role", "status");
+  const error = node("p", "error"); error.setAttribute("role", "alert");
+  const retry = button("重试读取", () => load(), "quiet-button"); retry.hidden = true;
+  panel.append(progress, error, retry);
+  let loaded = false, controller = null;
+  async function load() {
+    const owner = panel.closest("details");
+    if (loaded || (controller && !controller.signal.aborted) || parentSignal?.aborted || !panel.isConnected || (owner && !owner.open)) return;
+    error.textContent = ""; retry.hidden = true; progress.textContent = "正在读取…";
+    const job = new AbortController(); controller = job;
+    const signal = AbortSignal.any([job.signal, readerController.signal, ...(parentSignal ? [parentSignal] : [])]);
+    const visible = () => controller === job && !signal.aborted && panel.isConnected && (!owner || owner.open);
+    try {
+      const read = (signal) => readCallPayload(ref, path, signal, loadPayload ? null : visible);
+      const { source, truncated } = await (loadPayload ? loadPayload(ref, path, read, signal) : read(signal));
+      if (!visible()) return;
+      body.replaceChildren(source ? SessionContent.invocation(source, mode) : node("p", "muted", emptyMessage));
+      progress.textContent = truncated ? "内容超过本次阅读上限，仅展示已读取部分。" : "";
+      loaded = true;
+    } catch (failure) {
+      if (!visible() || failure?.name === "AbortError") return;
+      progress.textContent = "";
+      error.textContent = failure instanceof Error ? failure.message : "读取失败，可重试。";
+      retry.hidden = false;
+    } finally { if (controller === job) controller = null; }
+  }
+  queueMicrotask(() => {
+    if (!panel.isConnected) return;
+    if (!parentSignal) panel.closest("details")?.addEventListener("toggle", (event) => { if (!event.currentTarget.open) controller?.abort(); else load(); });
+    load();
+  });
   return panel;
 }
 function traceIcon(kind) {
@@ -783,124 +642,143 @@ function traceIcon(kind) {
   icon.append(path);
   return icon;
 }
-function modelCard(call, index, bundle = selectedBundle()) {
-  const { item, summary, content } = disclosure(call.model || `\u6a21\u578b\u8bf7\u6c42 ${index + 1}`, "", "record-card model-record");
-  summary.prepend(traceIcon("model"));
+function modelReadingOutput(call, deliveries) {
+  const display = call.output_display ?? call.output_preview;
+  let value = display?.kind === "messages" ? display.items : display?.kind === "value" ? display.value : display;
+  if (typeof value === "string") { try { value = JSON.parse(value); } catch { /* Plain model text is already readable. */ } }
+  const sent = new Set(deliveries);
+  let matched = false;
+  const visible = (content) => {
+    if (content === "[END_OF_RESPONSE]") return "";
+    if (call.output_kind !== "error" && !display?.truncated && typeof content === "string" && sent.has(content)) { matched = true; return ""; }
+    return content;
+  };
+  const messages = Array.isArray(value) && value.every((message) => typeof message?.role === "string") ? value : Array.isArray(value?.messages) ? value.messages : value?.role ? [value] : null;
+  if (messages) value = messages.flatMap((message) => {
+    const content = visible(message?.content);
+    return content ? [{ role: message.role || "assistant", content }] : [];
+  });
+  else if (typeof value === "string") value = visible(value);
+  else if (value && typeof value === "object" && (Object.hasOwn(value, "content") || value.tool_calls)) value = visible(value.content || "");
+  return { value, matched, truncated: Boolean(display?.truncated), empty: value == null || value === "" || (Array.isArray(value) && !value.length) };
+}
+function renderModelCall(content, call, output, { kind = "model", showInput = call.input_deferred === false, signal, loadPayload, reading = false } = {}) {
+  if (kind === "model" && showInput && call.input_display?.kind === "messages" && call.input_display.items?.length) {
+    const messages = call.input_display.items.filter((message) => message?.role === "user");
+    if (messages.length) content.append(callPanel("本轮输入", { ...call.input_display, items: messages }, null, { mode: "model" }));
+  }
+  const deferredRef = loadPayload && call.output_deferred && ["content", "error", "refusal"].includes(call.output_path) ? call.response_event_ref : null;
+  if (reading && output.empty && !deferredRef) return;
+  if (!output.empty || deferredRef) {
+    const response = callPanel("输出", { kind: "value", value: output.value, truncated: Boolean(deferredRef) }, deferredRef, {
+      path: call.output_path, mode: call.output_kind === "error" ? "result" : "model", signal, loadPayload,
+    });
+    if (call.output_kind === "error") response.classList.add("error");
+    content.append(response);
+  } else if (output.matched) {
+    content.append(node("p", "muted", "回复见已发送消息"));
+  } else if (call.output_kind === "tool_calls") {
+    content.append(node("p", "muted", "模型返回了工具调用。"));
+  } else {
+    const message = kind === "model_attempt" ? "旧版尝试聚合未留存输出。"
+      : ["running", "requested", "pending"].includes(call.status) ? "模型尚未返回内容。"
+      : call.status === "failed" ? "模型请求失败，错误详情未留存。"
+      : call.status === "unknown" ? "请求结果未知，未留存输出。" : "本条记录未留存输出。";
+    content.append(node("p", "muted", message));
+  }
+  if (!reading && (call.input_display?.truncated || (call.output_capture_status ? ["partial", "overflow"].includes(call.output_capture_status) : output.truncated && !deferredRef))) content.append(node("p", "partial-notice", "输入或输出仅展示了部分内容。"));
+}
+function modelCard(call, index, bundle) {
+  const delivered = (bundle.inspection.outputs || []).filter((output) => output.source === "message_delivery")
+    .map((output) => output.message?.content ?? output.content).filter((content) => typeof content === "string" && content);
+  const output = modelReadingOutput(call, delivered);
+  const note = output.matched && output.empty ? "回复见已发送消息" : call.output_kind === "tool_calls" ? "调用工具" : "";
+  const { item, summary, content } = disclosure(call.model || `模型调用 ${index + 1}`, note, "record-card model-record");
   item.dataset.recordKey = `model:${call.request_id || call.request_event_ref || call.response_event_ref || index}`;
   item.dataset.detailKey = "record";
+  item.dataset.readVersion = JSON.stringify([call, output]);
+  summary.prepend(traceIcon("model"));
   const meta = node("span", "record-meta");
-  if (call.status !== "succeeded") meta.append(badge(call.status));
-  meta.append(node("span", "record-duration", duration(call.duration_ms)));
-  if (call.usage) meta.append(node("span", "record-usage", `\u2191${compactTokens(call.usage.input_tokens)} \u2193${compactTokens(call.usage.output_tokens)}`));
+  if (call.status && call.status !== "succeeded") meta.append(badge(call.status));
+  if (call.duration_ms != null) meta.append(node("span", "record-duration", duration(call.duration_ms)));
   summary.append(meta);
-  lazyBody(item, () => {
-  content.append(
-    callPanel("\u6a21\u578b\u8f93\u51fa", call.output_display ?? call.output_preview, call.response_event_ref, { mode: "model", bundle }),
-    callPanel("\u8bf7\u6c42\u6d88\u606f", call.input_display ?? call.input_preview, call.request_event_ref, { mode: "model", folded: true, bundle }),
-    rawDetails("\u8bf7\u6c42\u4fe1\u606f", { request_id: call.request_id, request_event_ref: call.request_event_ref, response_event_ref: call.response_event_ref, attempt: call.attempt, capture_status: call.capture_status, usage: call.usage }),
-  );
-  });
+  lazyBody(item, () => renderModelCall(content, call, output));
   return item;
 }
-function toolCard(call, index, includeDeliveries = true, bundle = selectedBundle()) {
-  const deliveries = call.deliveries || [];
-  const { item, summary, content } = disclosure(call.tool_name || "\u5de5\u5177\u540d\u672a\u8bb0\u5f55", "", "record-card tool-record");
+function toolCard(call, index, includeDeliveries, bundle) {
+  if (call.tool_name === "finish_turn") {
+    const row = node("div", "tool-record tool-action");
+    row.dataset.recordKey = `tool:${call.execution_ref || call.call_event_ref || call.result_event_ref || index}`;
+    row.append(traceIcon("tool"), node("span", "tool-action-name", call.tool_name), badge(call.status || "unknown"));
+    if (call.duration_ms != null) row.append(node("span", "record-duration", duration(call.duration_ms)));
+    if (call.status === "failed" && call.error) row.append(node("span", "error", short(call.error, 120)));
+    return row;
+  }
+  const { item, summary, content } = disclosure(call.tool_name || "未命名工具", "", "record-card tool-record");
   summary.prepend(traceIcon("tool"));
   item.dataset.recordKey = `tool:${call.execution_ref || call.call_event_ref || call.result_event_ref || index}`;
   item.dataset.detailKey = "record";
+  item.dataset.readVersion = JSON.stringify([call, includeDeliveries, bundle.view, bundle.activity?.turn?.message_event_refs]);
   const meta = node("span", "record-meta");
-  if (call.status !== "succeeded") meta.append(badge(call.status));
-  meta.append(node("span", "record-duration", duration(call.duration_ms)));
+  if (call.status && call.status !== "succeeded") meta.append(badge(call.status));
+  if (call.duration_ms != null) meta.append(node("span", "record-duration", duration(call.duration_ms)));
   summary.append(meta);
-  lazyBody(item, () => {
-  const coverage = messageTimelineCoverage(bundle.activity?.turn || bundle.inspection?.turn);
-  if (includeDeliveries && !coverage.outgoing) for (const delivery of deliveries) {
-    if (!coverage.outgoingRefs?.includes(delivery.event_ref)) content.append(deliveryCard(delivery, `tool-delivery:${delivery.event_ref}`, bundle));
+  if (call.status && call.status !== "succeeded") {
+    const error = call.error || call.error_preview || call.result_preview;
+    if (error) summary.append(node("span", "tool-outcome tool-error", short(error, 180)));
   }
-  if (call.delivery_source === "legacy_incomplete") content.append(node("p", "muted", "\u65e7\u8bb0\u5f55\u7f3a\u5c11\u72ec\u7acb\u9001\u8fbe\u51ed\u636e"));
-  const panels = node("div", "call-panels");
-  const argumentsPanel = callPanel("\u53c2\u6570", call.arguments_display ?? call.arguments_preview, call.call_event_ref, { path: call.arguments_path || "", mode: "arguments", bundle });
-  const resultPanel = callPanel("\u7ed3\u679c", call.result_display ?? call.result_preview, call.result_event_ref, { path: call.result_path || "", bundle });
-  if (!["complete", "captured"].includes(call.arguments_capture_status)) argumentsPanel.append(node("p", "muted", label(call.arguments_capture_status || "not_recorded")));
-  if (!["complete", "captured"].includes(call.result_capture_status)) resultPanel.append(node("p", "muted", label(call.result_capture_status || "not_recorded")));
-  panels.append(argumentsPanel, resultPanel);
-  content.append(panels);
-  if (call.images?.length) content.append(node("h4", "", "\u5de5\u5177\u9644\u4ef6"));
-  appendImages(content, { event_ref: call.result_event_ref, images: call.images });
-  content.append(rawDetails("\u6267\u884c\u8bb0\u5f55", { effect: call.effect, evidence: call.evidence, execution_ref: call.execution_ref, call_event_ref: call.call_event_ref, result_event_ref: call.result_event_ref }));
+  lazyBody(item, () => {
+    const coverage = messageTimelineCoverage(bundle.activity?.turn || bundle.inspection?.turn);
+    if (includeDeliveries && !coverage.outgoing) for (const delivery of call.deliveries || []) {
+      if (!coverage.outgoingRefs?.includes(delivery.event_ref)) content.append(deliveryCard(delivery, `tool-delivery:${delivery.event_ref}`, bundle));
+    }
+    renderToolCall(content, call, { bundle });
   });
   return item;
 }
-function timelineCalls(includeDeliveries = true, bundle = selectedBundle()) {
+function renderToolCall(content, call, { bundle, signal, loadPayload } = {}) {
+  if (call.delivery_source === "legacy_incomplete") content.append(node("p", "muted", "旧记录缺少独立送达凭据。"));
+  const panels = node("div", "call-panels");
+  for (const [title, preview, ref, path, mode, retained, emptyMessage] of [
+    ["参数", call.arguments_display ?? call.arguments_preview, call.call_event_ref, call.arguments_path || "", "arguments", call.arguments_capture_status, "本轮未留存工具参数。"],
+    ["结果", call.result_display ?? (call.error || call.error_preview || call.result_preview), call.result_event_ref, call.result_path || "", "result", call.result_capture_status, ["requested", "running", "pending"].includes(call.status) ? "工具尚未返回结果。" : "本轮未留存工具结果。"],
+  ]) {
+    const pagedRef = loadPayload && (!path || retained === "redacted") ? null : ref;
+    const panel = callPanel(title, preview, pagedRef, { path, mode, bundle, emptyMessage, signal, loadPayload });
+    if (["partial", "overflow"].includes(retained)) panel.append(node("p", "partial-notice", `${title}仅保留了部分内容。`));
+    if (retained === "redacted") panel.append(node("p", "muted", `${title}中的隐私内容已隐藏。`));
+    panels.append(panel);
+  }
+  content.append(panels);
+  if (bundle) {
+    if (call.images?.length) content.append(node("h4", "", "工具附件"));
+    appendImages(content, { event_ref: call.result_event_ref, images: call.images });
+  }
+}
+function renderInlineCall(content, kind, call, deliveries, options) {
+  if (kind === "tool") {
+    if (call.tool_name !== options.summaryName) throw new Error("工具详情与选中记录不符。");
+    if (call.tool_name === "web_search") {
+      const titles = Array.isArray(call.titles) ? call.titles.filter((title) => typeof title === "string" && title.trim()) : [];
+      if (titles.length) {
+        const sources = node("ul", "search-source-titles");
+        for (const title of titles.slice(0, 5)) sources.append(node("li", "", title));
+        content.append(sources);
+      }
+    } else if (["generate_image", "edit_image"].includes(call.tool_name)) {
+      const prompt = typeof call.prompt === "string" && call.prompt.trim();
+      if (prompt) content.append(node("p", "image-tool-prompt", `提示词：${prompt}`));
+    }
+  } else {
+    if (typeof call.model === "string" && call.model && call.model !== options.summaryName) content.append(node("p", "muted", `模型：${call.model}`));
+    renderModelCall(content, call, modelReadingOutput(call, deliveries), { ...options, kind, reading: true, showInput: call.input_deferred !== true });
+  }
+}
+function timelineCalls(includeDeliveries, bundle) {
   return [
     ...(bundle.inspection.model_calls || []).map((call, index) => ({ ref: call.request_event_ref || call.response_event_ref, card: () => modelCard(call, index, bundle) })),
     ...(bundle.inspection.tool_calls || []).map((call, index) => ({ ref: call.call_event_ref || call.result_event_ref, tool: call, card: () => toolCard(call, index, includeDeliveries, bundle) })),
   ].map((entry) => ({ ...entry, sequence: eventByRef(entry.ref, bundle)?.sequence }));
-}
-function renderTimeline() {
-  const target = $("timeline-view");
-  target.replaceChildren();
-  const inspection = state.inspection;
-  const calls = timelineCalls().sort((a, b) => (a.sequence ?? Infinity) - (b.sequence ?? Infinity));
-  const overview = node("div", "timeline-overview");
-  overview.append(node("h3", "", "\u6267\u884c\u987a\u5e8f"), node("p", "muted", `${number(inspection.turn.model_call_count)} \u6b21\u8bf7\u6c42 \xb7 ${number(inspection.turn.tool_call_count)} \u6b21\u5de5\u5177\u8c03\u7528`));
-  target.append(overview);
-  if (!calls.length) target.append(node("p", "empty", "\u672c\u8f6e\u672a\u8bb0\u5f55\u6a21\u578b\u8bf7\u6c42\u6216\u5de5\u5177\u8c03\u7528"));
-  for (const call of calls) target.append(call.card());
-  const audit = node("details", "audit-list");
-  audit.append(node("summary", "", `原始审计事件（${state.events.length}）`));
-  lazyBody(audit, () => {
-  for (const event of state.events) {
-    const row = node("div", "audit-row");
-    row.append(eventButton(event.event_ref, eventTitle(event)), badge(event.status || event.effect), node("span", "muted", date(event.created_at)));
-    audit.append(row);
-  }
-  });
-  target.append(audit);
-}
-function renderContext() {
-  const target = $("context-view");
-  target.replaceChildren();
-  const context = state.inspection.context;
-  if (!context?.captured) return empty(target, "\u672c\u8f6e\u672a\u8bb0\u5f55\u4e0a\u4e0b\u6587\u6ce8\u5165\u5feb\u7167");
-  const ref = context.event_ref;
-  const overview = section("\u672c\u8f6e\u4e0a\u4e0b\u6587");
-  const links = node("div", "actions snapshot-links");
-  for (const [path, title] of [["persona", "本轮人格快照"], ["system", "完整系统指令"], ["messages", "实际选中消息"], ["", "完整快照"]]) links.append(eventButton(ref, title, path));
-  overview.append(node("p", "", `${personaName(state.inspection.persona)} · ${label(context.capture_status || "not_recorded")}`), links);
-  target.append(overview);
-  const budgets = disclosure("\u4e0a\u4e0b\u6587\u9884\u7b97");
-  lazyBody(budgets.item, () => {
-  const values = context.budgets;
-  if (values && Object.keys(values).length) {
-    const list = node("dl", "fields");
-    for (const [key, value] of Object.entries(values)) {
-      const cell = node("dd", "", key.endsWith("tokens") ? compactTokens(value) : text(value));
-      if (key.endsWith("tokens")) cell.title = `${number(value)} Token`;
-      list.append(node("dt", "", label(key)), cell);
-    }
-    budgets.content.append(list);
-  } else budgets.content.append(node("p", "muted", "本轮未记录"));
-  budgets.content.append(eventButton(ref, "预算原始记录", "budgets"));
-  });
-  target.append(budgets.item);
-  const selection = disclosure("\u5386\u53f2\u9009\u62e9");
-  lazyBody(selection.item, () => selection.content.append(SessionContent.value(context.selection ?? "未记录"), eventButton(ref, "完整选择记录", "selection")));
-  target.append(selection.item);
-  const blockCount = Array.isArray(context.blocks) ? `${context.blocks.length} 个命名块` : "命名块未记录";
-  const blocks = disclosure("注入内容", blockCount);
-  lazyBody(blocks.item, () => {
-  if (!Array.isArray(context.blocks)) blocks.content.append(node("p", "muted", "本轮未记录命名块"));
-  else if (!context.blocks.length) blocks.content.append(node("p", "muted", "已记录：无命名注入块"));
-  else for (const [index, block] of context.blocks.entries()) {
-    const row = node("div", "block-row");
-    row.append(node("strong", "", label(block.name)), node("span", "muted", `${number(block.chars)} 字符`), eventButton(ref, "查看注入内容", `${block.path || `blocks.${index}`}.content`));
-    if (block.preview != null) row.append(node("p", "snippet", short(block.preview)));
-    blocks.content.append(row);
-  }
-  blocks.content.append(eventButton(ref, "全部注入块", "blocks"));
-  });
-  target.append(blocks.item);
 }
 const attachmentCache = new Map();
 const attachmentQueue = new Set();
@@ -940,7 +818,7 @@ function releaseAttachment(entry) {
     const consumer = attachmentConsumers.get(thumb);
     if (!consumer) continue;
     consumer.entry = null; consumer.wantPreview = false; consumer.img.removeAttribute("src");
-    consumer.caption.textContent = "点击读取图片";
+    consumer.caption.textContent = consumer.title;
   }
   entry.consumers.clear();
   if (entry.url) { URL.revokeObjectURL(entry.url); entry.url = null; }
@@ -1040,19 +918,22 @@ function attachmentThumbnail(path, title, description = "") {
     consumer.wantPreview = true; attachThumbnail(thumb); showAttachment(thumb);
   }, "image-button");
   const img = node("img"); img.alt = title; img.loading = "lazy";
-  const caption = node("span", "muted", short(title, 40));
+  const caption = node("span", "muted", "正在读取图片…");
   thumb.append(img, caption); thumb.title = title; thumb.dataset.focusKey = `image:${path}`;
   attachmentConsumers.set(thumb, { path, title, description, img, caption, entry: null, visible: false, wantPreview: false });
-  attachmentThumbs.add(thumb); attachmentVisibility.observe(thumb);
+  attachmentThumbs.add(thumb);
+  attachmentVisibility.observe(thumb);
   img.addEventListener("error", () => { img.removeAttribute("src"); caption.textContent = "图片不可用"; thumb.disabled = true; });
   return thumb;
 }
 function appendImages(target, event) {
-  if (!event?.images?.length || typeof event.event_ref !== "string") return;
+  const rendered = new Map();
+  if (!event?.images?.length || typeof event.event_ref !== "string") return rendered;
   const grid = node("div", "images");
   for (const image of event.images) {
     if (image.status === "unrecorded" || image.status === "unavailable") {
-      grid.append(node("span", "image-button muted", image.status === "unavailable" ? "原图不可用" : "图片审计未记录")); continue;
+      const fallback = node("span", "image-button muted", image.status === "unavailable" ? "原图不可用" : "图片审计未记录");
+      grid.append(fallback); rendered.set(image, fallback); continue;
     }
     let source;
     try {
@@ -1063,22 +944,50 @@ function appendImages(target, event) {
         || !source.pathname.startsWith(prefix) || !/^(?:input|reference|output)_[0-9a-f]{32}$/.test(source.pathname.slice(prefix.length))) continue;
       if (image.bytes > maxImageBytes || (image.mime && !imageTypes.has(image.mime))) continue;
     } catch { continue; }
-    grid.append(attachmentThumbnail(source.pathname.slice(apiBase.length), image.name || image.label || image.meaning || "事件关联图片", image.text || image.meaning || ""));
+    const thumb = attachmentThumbnail(source.pathname.slice(apiBase.length), image.name || image.label || image.alt || image.meaning || "事件关联图片", image.text || image.meaning || "");
+    grid.append(thumb); rendered.set(image, thumb);
   }
-  target.append(grid);
+  if (grid.childNodes.length) target.append(grid);
+  return rendered;
 }
 function appendJournalImages(target, record, scopeRef, messageRef) {
-  if (!record?.images?.length || typeof messageRef !== "string" || typeof scopeRef !== "string") return;
+  const rendered = new Map();
+  if (!record?.images?.length || typeof messageRef !== "string" || typeof scopeRef !== "string") return rendered;
   const grid = node("div", "images journal-images");
   for (const image of record.images) {
     if (!Number.isInteger(image.index) || image.index < 0) continue;
+    let thumb;
     if (image.loadable !== true || !Number.isSafeInteger(record.source_revision) || record.source_revision < 1) {
-      grid.append(node("span", "image-button muted", "\u56fe\u7247\u4e0d\u53ef\u7528")); continue;
+      thumb = node("span", "image-button muted", "图片不可用");
+    } else {
+      const path = `/scopes/${encodeURIComponent(scopeRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}?revision=${record.source_revision}`;
+      thumb = attachmentThumbnail(path, `图片 ${image.index + 1}`);
     }
-    const path = `/scopes/${encodeURIComponent(scopeRef)}/messages/${encodeURIComponent(messageRef)}/images/${image.index}?revision=${record.source_revision}`;
-    grid.append(attachmentThumbnail(path, `\u56fe\u7247 ${image.index + 1}`));
+    grid.append(thumb); rendered.set(image, thumb);
   }
-  target.append(grid);
+  if (grid.childNodes.length) target.append(grid);
+  return rendered;
+}
+const imageOriginNames = new Map([
+  ["generated", "AI 生成"], ["native_generated", "模型直接出图"], ["edited", "AI 改图"],
+  ["web", "网页取图"], ["original", "复用已有图片"],
+]);
+function withImageOrigin(thumb, origin) {
+  let source = imageOriginNames.get(origin?.kind);
+  if (!source) return thumb;
+  const frame = node("span", "image-with-origin");
+  thumb.replaceWith(frame);
+  if (origin?.kind === "web" && typeof origin.site === "string" && /^[\w.-]{1,253}$/.test(origin.site)) source += ` · ${origin.site}`;
+  frame.append(thumb, node("span", "image-origin", source));
+  let caption = source;
+  if (["generated", "edited", "native_generated"].includes(origin?.kind) && typeof origin.prompt === "string" && origin.prompt.trim()) {
+    const text = origin.prompt.trim();
+    frame.append(node("span", "image-origin-prompt", `提示词：${short(text.replace(/\s+/g, " "), 96)}${origin.prompt_truncated && text.length <= 96 ? "…" : ""}`));
+    caption += `\n提示词：${text}${origin.prompt_truncated ? "…" : ""}`;
+  }
+  const consumer = attachmentConsumers.get(thumb);
+  if (consumer) consumer.description = [consumer.description, caption].filter(Boolean).join("\n");
+  return frame;
 }
 function appendActivityImages(target, record, scopeRef, messageRef) {
   const saved = [], native = [];
@@ -1086,17 +995,26 @@ function appendActivityImages(target, record, scopeRef, messageRef) {
     // Journal images bind the request to a recorded native message version.
     (Number.isInteger(image.index) && typeof image.loadable === "boolean" ? saved : native).push(image);
   }
-  if (saved.length) appendJournalImages(target, { ...record, images: saved }, scopeRef, record.message_ref || messageRef);
-  if (native.length) appendMessageImages(target, { ...record, images: native }, record.event_ref);
+  const rendered = new Map([
+    ...appendJournalImages(target, { ...record, images: saved }, scopeRef, record.message_ref || messageRef),
+    ...appendMessageImages(target, { ...record, images: native }, record.event_ref),
+  ]);
+  if (record.direction === "outgoing" || (!record.direction && SessionContent.messageRole(record) === "assistant")) {
+    for (const [image, thumb] of rendered) {
+      if (thumb.tagName === "BUTTON") rendered.set(image, withImageOrigin(thumb, image.origin));
+    }
+  }
+  return rendered;
 }
 function appendMessageImages(target, record, fallbackRef) {
-  const groups = new Map();
+  const groups = new Map(), rendered = new Map();
   for (const image of record?.images || []) {
     const ref = image.event_ref || record.event_ref || fallbackRef;
     if (!groups.has(ref)) groups.set(ref, []);
     groups.get(ref).push(image);
   }
-  for (const [event_ref, images] of groups) appendImages(target, { event_ref, images });
+  for (const [event_ref, images] of groups) for (const [image, thumb] of appendImages(target, { event_ref, images })) rendered.set(image, thumb);
+  return rendered;
 }
 function messageRecord(speaker, timestamp, className, recordKey, role) {
   const item = node("article", `message-row ${className} ${SessionContent.messageClass(role)}`);
@@ -1127,13 +1045,15 @@ function messageRecord(speaker, timestamp, className, recordKey, role) {
   item.append(avatar, column);
   return { item, header, body, menu };
 }
-function deliveryCard(output, recordKey, bundle = selectedBundle()) {
+function deliveryCard(output, recordKey, bundle) {
   const confirmed = output.source === "message_delivery";
   const legacyTool = !confirmed && output.event_type === "tool_result";
   const message = output.message || output;
   const speaker = message.speaker || bundle.inspection.persona?.name || "Bot";
   const role = SessionContent.messageRole(message, "assistant");
   const { item, header, body, menu } = messageRecord(speaker, output.confirmed_at || output.created_at, "delivery-record", recordKey, role);
+  if (output.event_ref) item.dataset.eventRef = output.event_ref;
+  item.dataset.readVersion = JSON.stringify([output, role, speaker]);
   if (!confirmed) {
     item.classList.add("legacy-output");
     header.insertBefore(node("span", "message-status", legacyTool ? "\u5386\u53f2\u5de5\u5177\u9644\u4ef6" : "\u5386\u53f2\u6458\u8981\uff0c\u9001\u8fbe\u672a\u77e5"), header.lastElementChild);
@@ -1145,18 +1065,22 @@ function deliveryCard(output, recordKey, bundle = selectedBundle()) {
     }));
   }
   for (const media of output.media || []) body.append(node("p", "muted", `${media.label || media.kind || "\u5a92\u4f53"} \xb7 ${label(media.capture_status)}`));
+  if (confirmed && output.event_ref && (!output.status || output.status === "confirmed") && (!output.effect || output.effect === "confirmed")
+    && message.content_available !== false && output.content_available !== false
+    && (Boolean(content?.trim()) || body.querySelector(".images .image-button img"))) item.dataset.deliveryEventRef = output.event_ref;
   if (confirmed) {
     menu.append(node("p", "muted", `\u5df2\u786e\u8ba4\u9001\u8fbe \xb7 ${date(output.confirmed_at)}`));
     if (!["captured", "complete"].includes(output.capture_status)) header.insertBefore(badge(output.capture_status || "not_recorded"), header.lastElementChild);
   } else menu.append(node("p", "partial-notice", "\u5386\u53f2\u9001\u8fbe\u51ed\u636e\u672a\u8bb0\u5f55"));
-  if (output.event_ref) menu.append(eventButton(output.event_ref, "\u5b8c\u6574\u8bb0\u5f55", "", bundle));
   return item;
 }
-function inputCard(event, index, steering, bundle = selectedBundle(), host = false) {
+function inputCard(event, index, steering, bundle, host = false) {
   const key = steering ? `input:steer:${steering.sequence}` : `input:${event.event_ref || index}`;
   const role = SessionContent.messageRole(event.message, host ? "system" : "participant");
   const speaker = event.message?.speaker || (host ? "\u5bbf\u4e3b\u89e6\u53d1" : "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55");
   const { item, header, body, menu } = messageRecord(speaker, steering?.received_at || event.created_at, "input-record", key, role);
+  item.dataset.readVersion = JSON.stringify([event, steering, role, speaker]);
+  if (event.event_ref) item.dataset.eventRef = event.event_ref;
   if (steering) {
     if (steering.status !== "applied") header.insertBefore(badge(steering.status), header.lastElementChild);
     const timing = node("div", "event-meta");
@@ -1171,28 +1095,25 @@ function inputCard(event, index, steering, bundle = selectedBundle(), host = fal
   });
   body.append(rendered);
   if (!Object.hasOwn(message, "images")) appendImages(body, event);
-  if (event.event_ref) {
-    const fullInput = eventButton(event.event_ref, "\u67e5\u770b\u5b8c\u6574\u8f93\u5165", "content", bundle);
-    fullInput.dataset.focusKey = `${key}|content`;
-    menu.append(fullInput);
-  }
   return item;
 }
-function renderNativeFlow(bundle, { background = false, includeReview = true, destination = "" } = {}) {
+function renderNativeFlow(bundle, { background = false, includeReview = true, destination = "", matchEventRef = "" } = {}) {
   const { inspection, events } = bundle;
   const turn = inspection.turn;
   const coverage = messageTimelineCoverage(bundle.activity?.turn || turn);
   const flow = node("div", "conversation-flow");
   flow.dataset.recordKey = turn.turn_ref;
+  flow.dataset.reconcile = "true";
   if (destination) flow.append(node("p", "partial-notice", destination));
   const reflection = turn.purpose === "companion_reflection";
   if (reflection && includeReview) flow.append(companionRenderer.review(inspection.companion?.review, inspection.companion?.reflection, bundle));
   const applied = new Set(events.filter((event) => event.event_type === "user_input" && event.steering).map((event) => event.steering.sequence));
   const checkpoints = new Map(events.filter((event) => event.event_type === "steer_checkpoint" && event.steering).map((event) => [event.steering.sequence, event.steering]));
   const inputs = events.filter((event) => event.event_type === "user_input" || (event.event_type === "steer_received" && event.steering && !applied.has(event.steering.sequence)));
-  const visibleInputs = coverage.incoming ? [] : inputs.filter((event) => !coverage.incomingRefs?.includes(event.event_ref));
+  const visibleInputs = inputs.filter((event) => event.event_ref === matchEventRef
+    || (!coverage.incoming && !coverage.incomingRefs?.includes(event.event_ref)));
   const rows = reflection ? [] : visibleInputs.map((event, index) => ({
-    sequence: event.sequence, kind: "input",
+    sequence: event.sequence, kind: "input", eventRef: event.event_ref,
     card: () => inputCard(event, index, event.event_type === "user_input" ? event.steering : checkpoints.get(event.steering?.sequence) || event.steering, bundle, background || (turn.trigger_kind && turn.trigger_kind !== "message")),
   }));
   const outputs = inspection.outputs || [];
@@ -1201,12 +1122,14 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
     const tool = entry.tool;
     const representedSend = tool?.status === "succeeded" && /^send_/.test(tool.tool_name || "")
       && tool.deliveries?.some((delivery) => delivery.source === "message_delivery" && confirmedRefs.has(delivery.event_ref));
-    if (!representedSend) rows.push({ ...entry, kind: "call" });
+    const internalControl = tool && (tool.tool_name === "finish_turn" || tool.presentation === "control") && tool.status === "succeeded";
+    if (!representedSend && !internalControl) rows.push({ ...entry, kind: "call" });
   }
-  const visibleOutputs = coverage.outgoing ? [] : outputs.filter((output) => !coverage.outgoingRefs?.includes(output.event_ref));
+  const visibleOutputs = outputs.filter((output) => output.event_ref === matchEventRef
+    || (!coverage.outgoing && !coverage.outgoingRefs?.includes(output.event_ref)));
   for (const [index, output] of visibleOutputs.entries()) {
     const event = { ...eventByRef(output.event_ref, bundle), ...output };
-    rows.push({ sequence: event.sequence, kind: output.source === "message_delivery" ? "output" : "legacy", card: () => deliveryCard(event, `output:${output.event_ref || index}`, bundle) });
+    rows.push({ sequence: event.sequence, eventRef: output.event_ref, kind: output.source === "message_delivery" ? "output" : "legacy", card: () => deliveryCard(event, `output:${output.event_ref || index}`, bundle) });
   }
   rows.sort((a, b) => (a.sequence ?? Infinity) - (b.sequence ?? Infinity));
   let unknownOrder = false;
@@ -1215,16 +1138,20 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
       flow.append(node("p", "flow-gap partial-notice", "\u4ee5\u4e0b\u8bb0\u5f55\u7684\u539f\u59cb\u987a\u5e8f\u672a\u77e5"));
       unknownOrder = true;
     }
-    if ((row.kind === "input" && (background || (turn.trigger_kind && turn.trigger_kind !== "message"))) || row.kind === "legacy") {
+    if ((!matchEventRef || row.eventRef !== matchEventRef) && ((row.kind === "input" && (background || (turn.trigger_kind && turn.trigger_kind !== "message"))) || row.kind === "legacy")) {
       const panel = disclosure(row.kind === "input" ? "\u5bbf\u4e3b\u89e6\u53d1\u4e0e\u51c6\u5907\u8f93\u5165" : "\u5386\u53f2\u6458\u8981\uff08\u9001\u8fbe\u672a\u77e5\uff09", "", "record-card activity-preparation");
       panel.item.dataset.recordKey = `${turn.turn_ref}:${row.kind}:${row.sequence ?? flow.children.length}`;
       lazyBody(panel.item, () => panel.content.append(row.card()));
       flow.append(panel.item);
-    } else flow.append(row.card());
+    } else {
+      const card = row.card();
+      if (!card.dataset.reconcile && !card.dataset.readVersion) card.dataset.readVersion = JSON.stringify([row.kind, row.sequence, card.textContent]);
+      flow.append(card);
+    }
   }
   if (!reflection && !coverage.incoming && !inputs.length) flow.prepend(node("p", "partial-notice", background ? "宿主触发输入未记录" : "用户输入未记录"));
-  if (!reflection && !coverage.outgoing && !outputs.some((output) => output.source === "message_delivery")) {
-    const message = turn.status === "silent" ? "\u672c\u8f6e\u4e3b\u52a8\u6c89\u9ed8" : turn.status === "running" ? "\u6b63\u5728\u751f\u6210\uff0c\u5c1a\u65e0\u786e\u8ba4\u9001\u8fbe" : "\u65e0\u5df2\u786e\u8ba4\u56de\u590d";
+  if (!reflection && turn.status !== "running" && !coverage.outgoing && !outputs.some((output) => output.source === "message_delivery")) {
+    const message = turn.status === "silent" ? "本轮主动沉默" : "无已确认回复";
     flow.append(node("p", "flow-gap conversation-status", message));
   }
   return flow;
@@ -1236,7 +1163,7 @@ function refreshPanels() {
     for (let parent = item; parent; parent = parent.parentElement) {
       if (parent.dataset.recordKey) records.push(parent.dataset.recordKey);
     }
-    return [item.closest(".view, #session-detail, #turn-header, #turn-overview")?.id, ...records.reverse(),
+    return [item.closest(".view, #session-detail, #turn-header")?.id, ...records.reverse(),
       item.dataset.detailKey || (item.classList.contains("usage-details") ? "usage" : item.querySelector("summary")?.textContent),
     ].join("|");
   };
@@ -1273,156 +1200,111 @@ function refreshPanels() {
   window.scrollTo(pageScroll);
 }
 
+const liveUpdates = { scope: "", id: "", socket: null, timer: null, handshake: null, refreshTimer: null, attempt: 0, open: false, epoch: "", revision: -1, pending: false };
+function closeLiveConnection() {
+  const id = liveUpdates.id;
+  liveUpdates.id = ""; liveUpdates.open = false;
+  clearTimeout(liveUpdates.handshake); liveUpdates.handshake = null;
+  if (id && inFrame) window.parent.postMessage({ id: crypto.randomUUID(), method: "unsubscribe", payload: { subscription_id: id } }, bridgeOrigin);
+  if (liveUpdates.socket) {
+    liveUpdates.socket.onopen = liveUpdates.socket.onmessage = liveUpdates.socket.onclose = liveUpdates.socket.onerror = null;
+    liveUpdates.socket.close(); liveUpdates.socket = null;
+  }
+}
+function stopLiveUpdates() {
+  clearTimeout(liveUpdates.timer); clearTimeout(liveUpdates.refreshTimer);
+  liveUpdates.timer = null; liveUpdates.refreshTimer = null; liveUpdates.pending = false;
+  closeLiveConnection(); liveUpdates.scope = ""; liveUpdates.epoch = ""; liveUpdates.revision = -1; liveUpdates.attempt = 0;
+}
+function liveOpened() {
+  clearTimeout(liveUpdates.handshake); liveUpdates.handshake = null;
+  liveUpdates.open = true;
+  $("auto-refresh").textContent = "实时同步";
+}
+function queueLiveRefresh(invalidateList = false) {
+  if (invalidateList) ++listSync.revision;
+  liveUpdates.pending = true;
+  if (liveUpdates.refreshTimer !== null || document.hidden || !pageActive) return;
+  liveUpdates.refreshTimer = setTimeout(() => {
+    liveUpdates.refreshTimer = null;
+    if (!liveUpdates.pending || state.pollJob || state.queryBusy) return;
+    liveUpdates.pending = false; pollActivity();
+  }, 150);
+}
+function liveMessage(raw) {
+  let message = raw;
+  if (typeof message === "string") { try { message = JSON.parse(message); } catch { return; } }
+  if (!message || !["ready", "changed"].includes(message.type) || message.scope_ref !== liveUpdates.scope
+    || typeof message.epoch !== "string" || !Number.isSafeInteger(message.revision) || message.revision < 0) return;
+  if (message.epoch === liveUpdates.epoch && message.revision <= liveUpdates.revision) return;
+  liveUpdates.epoch = message.epoch; liveUpdates.revision = message.revision;
+  if (message.type === "ready") liveUpdates.attempt = 0;
+  queueLiveRefresh(true);
+}
+function liveClosed(code) {
+  closeLiveConnection();
+  if (document.hidden || !pageActive || !state.scope || liveUpdates.timer !== null) return;
+  $("auto-refresh").textContent = code === 1008 ? "连接受限 · 可手动同步" : "正在重连 · 定时同步可用";
+  const delay = Math.min(30000, 1000 * 2 ** Math.min(liveUpdates.attempt++, 5));
+  liveUpdates.timer = setTimeout(() => { liveUpdates.timer = null; startLiveUpdates(); }, delay);
+}
+function startLiveUpdates() {
+  if (document.hidden || !pageActive || !state.scope || (inFrame && !bridgeReady)) return;
+  const scope = state.scope.scope_ref;
+  if (liveUpdates.scope !== scope) { stopLiveUpdates(); liveUpdates.scope = scope; }
+  if (liveUpdates.id || liveUpdates.socket || liveUpdates.timer !== null) return;
+  const url = `${apiBase}/updates?scope_ref=${encodeURIComponent(scope)}`;
+  if (inFrame) {
+    liveUpdates.id = crypto.randomUUID();
+    liveUpdates.handshake = setTimeout(() => liveClosed(), 15000);
+    window.parent.postMessage({ id: liveUpdates.id, method: "subscribe", payload: { url } }, bridgeOrigin);
+  } else if (typeof WebSocket !== "undefined") {
+    try {
+      const endpoint = new URL(url, bridgeOrigin); endpoint.protocol = endpoint.protocol === "https:" ? "wss:" : "ws:";
+      const socket = new WebSocket(endpoint.href); liveUpdates.socket = socket;
+      socket.onopen = liveOpened;
+      socket.onmessage = (event) => { if (liveUpdates.socket === socket) liveMessage(event.data); };
+      socket.onclose = (event) => { if (liveUpdates.socket === socket) liveClosed(event.code); };
+      socket.onerror = () => { if (liveUpdates.socket === socket) liveClosed(); };
+      liveUpdates.handshake = setTimeout(() => liveClosed(), 15000);
+    } catch { liveClosed(); }
+  } else $("auto-refresh").textContent = "定时同步";
+}
 function stopPolling() {
-  if (state.pollTimer !== null) clearTimeout(state.pollTimer);
+  clearTimeout(state.pollTimer);
   state.pollTimer = null;
   $("auto-refresh").classList.add("is-hidden");
 }
 function startPolling() {
   stopPolling();
-  if (document.hidden || !pageActive || !state.scope) return;
+  if (document.hidden || !pageActive || !state.scope) { stopLiveUpdates(); return; }
+  startLiveUpdates();
   $("auto-refresh").classList.remove("is-hidden");
-  state.pollTimer = setTimeout(pollActivity, state.turn?.status === "running" ? 3000 : 10000);
+  state.pollTimer = setTimeout(pollActivity, liveUpdates.open ? 60000 : 10000);
+  if (liveUpdates.pending && !state.pollJob && !state.queryBusy) queueLiveRefresh();
 }
 async function pollActivity() {
-  if (state.pollBusy) { startPolling(); return; }
+  if (state.pollJob) return;
   if (!state.scope || document.hidden || !pageActive) return stopPolling();
-  const generation = state.navigation;
+  if (state.queryBusy) { liveUpdates.pending = true; startPolling(); return; }
   const scope = state.scope;
-  state.pollBusy = true;
+  const queryGeneration = state.sessionQuery;
+  const revision = listSync.revision;
+  const job = {}; state.pollJob = job;
+  const current = () => state.pollJob === job && state.scope === scope && queryGeneration === state.sessionQuery;
+  const readList = listSync.observed !== revision || (!liveUpdates.open && Date.now() - listSync.readAt >= 60000);
   try {
-    if ($("sessions-workspace").dataset.view === "detail" && state.session) await activity.refresh();
-    else {
-      const query = new URLSearchParams({ limit: "40", purpose: "chat", ...(state.sessionCursor ? { cursor: state.sessionCursor } : {}) });
-      const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions?${query}`);
-      if (generation !== state.navigation || scope !== state.scope) return;
-      state.sessions = (result.items || []).filter((item) => (item.purpose || "chat") === "chat" && !item.reminder_task_ref);
-      state.sessionNext = result.next_cursor || null; renderNavigationControls();
-      renderSessions(); renderTurns();
-    }
-  } catch (error) { showError(error); }
-  finally { state.pollBusy = false; if (generation === state.navigation) startPolling(); }
+    await Promise.allSettled([
+      readList && requestSessions(scope, sessionQuery(state.sessionCursor)).then((result) => {
+        if (current()) acceptSessionList(result, revision);
+      }).catch((error) => { if (current()) showError(error); }),
+      $("sessions-workspace").dataset.view === "detail" && activity.refresh(),
+    ]);
+  } finally {
+    if (state.pollJob === job) { state.pollJob = null; startPolling(); }
+  }
 }
 
-function disposePayload() {
-  if (state.payload) { state.payload.all = false; state.payload.controller?.abort(); }
-  state.payload = null;
-}
-function openPayload(ref, title, path = "", bundle = selectedBundle()) {
-  if (!ref) return;
-  disposePayload();
-  state.payload = { ref, title, path, bundle, chunks: [], next: 0, total: null, loaded: 0, busy: false, all: false, controller: null, hasPage: false, source: false, digest: null, revision: null, pageStart: 0, rich: false, followTail: true };
-  $("payload-title").textContent = title;
-  $("payload-path").value = path;
-  $("payload-error").textContent = "";
-  $("payload-output").textContent = "";
-  $("payload-reader").replaceChildren(node("p", "empty", "\u6b63\u5728\u8bfb\u53d6\u2026"));
-  setPayloadMode(false);
-  $("pin-event-button").textContent = "固定事件";
-  $("pin-event-button").disabled = !state.scope || eventByRef(ref, bundle)?.model_visible === false || !bundle.events.some((event) => event.event_ref === ref);
-  if (!$("payload-dialog").open) $("payload-dialog").showModal();
-  loadPayloadPage().catch(payloadError);
-}
-function setPayloadMode(source) {
-  if (state.payload) state.payload.source = source;
-  $("payload-output").hidden = !source;
-  $("payload-reader").hidden = source;
-  $("payload-reader-button").setAttribute("aria-pressed", String(!source));
-  $("payload-source-button").setAttribute("aria-pressed", String(source));
-}
-function renderPayloadContent(chunk = null) {
-  const payload = state.payload;
-  if (!payload) return;
-  const target = $("payload-reader");
-  const output = $("payload-output");
-  const end = Math.min(payload.pageStart + 8, payload.chunks.length);
-  if (chunk !== null && payload.chunks.length === 1) { target.replaceChildren(); output.replaceChildren(); }
-  if (chunk !== null && payload.followTail && !payload.rich) {
-    const part = node("pre", "payload-chunk", chunk); part.dataset.chunk = String(payload.chunks.length - 1);
-    target.append(part); output.append(document.createTextNode(chunk));
-    while (target.childNodes.length > 8) target.firstChild.remove();
-    while (output.childNodes.length > 8) output.firstChild.remove();
-  } else if (chunk === null) {
-    target.replaceChildren(); output.replaceChildren(); payload.rich = false;
-    for (let index = payload.pageStart; index < end; ++index) {
-      const part = node("pre", "payload-chunk", payload.chunks[index]); part.dataset.chunk = String(index);
-      target.append(part); output.append(document.createTextNode(payload.chunks[index]));
-    }
-  }
-  $("payload-page-controls").hidden = payload.chunks.length <= 8;
-  $("payload-page-previous").disabled = payload.pageStart === 0;
-  $("payload-page-next").disabled = end >= payload.chunks.length;
-  $("payload-page-position").textContent = `片段 ${payload.chunks.length ? payload.pageStart + 1 : 0}–${end} / ${payload.chunks.length}`;
-}
-function renderRichPayload() {
-  const payload = state.payload;
-  if (!payload?.hasPage || payload.next !== null) return;
-  let value = payload.chunks.join("");
-  try { value = JSON.parse(value); } catch { /* Saved plain text remains plain text. */ }
-  const kind = eventByRef(payload.ref, payload.bundle)?.event_type;
-  const mode = ["model_request", "model_response"].includes(kind) ? "model" : kind === "assistant_tool_call" ? "arguments" : "result";
-  $("payload-reader").replaceChildren(SessionContent.invocation(value, mode));
-  payload.rich = true; setPayloadMode(false);
-}
-function payloadError(error) {
-  if (error?.name !== "AbortError" && state.payload) $("payload-error").textContent = error instanceof Error ? error.message : "读取失败，可重试。";
-}
-function renderPayloadProgress() {
-  const payload = state.payload;
-  if (!payload) return;
-  const complete = payload.hasPage && payload.next === null;
-  $("payload-meta").textContent = `${payload.busy ? "正在读取 · " : ""}${complete ? "完整" : "部分"} · 已加载 ${number(payload.loaded)} / ${number(payload.total)} 字符`;
-  $("payload-next-button").disabled = payload.busy || payload.all || complete;
-  $("payload-all-button").disabled = payload.busy || payload.all || complete;
-  $("payload-stop-button").hidden = !payload.busy && !payload.all;
-  $("payload-load-button").disabled = payload.busy || payload.all;
-  $("payload-path").disabled = payload.busy || payload.all;
-  $("payload-copy-button").disabled = !payload.hasPage;
-  $("payload-copy-button").textContent = complete ? "复制完整内容" : "复制已加载（部分）";
-  $("payload-rich-button").disabled = !complete || payload.busy;
-}
-async function loadPayloadPage() {
-  const payload = state.payload;
-  if (!payload || payload.busy || payload.next === null) return;
-  payload.busy = true;
-  payload.controller = new AbortController();
-  $("payload-error").textContent = "";
-  renderPayloadProgress();
-  try {
-    const offset = payload.next;
-    const query = new URLSearchParams({ path: payload.path, offset: String(offset), limit: "16000", ...(payload.digest ? { digest: payload.digest } : {}) });
-    const result = await request(`/events/${encodeURIComponent(payload.ref)}/payload?${query}`, { signal: payload.controller.signal });
-    if (payload !== state.payload) return;
-    const item = result.item;
-    if (!["json", "text"].includes(item.format) || item.stored === true) throw new Error("服务器未提供可分页的负载，请升级后端；已加载内容保留。");
-    if (item.offset !== offset || (item.next_offset !== null && (!Number.isInteger(item.next_offset) || item.next_offset <= offset))) throw new Error("负载分页位置异常，已停止加载并保留已有内容。");
-    if (payload.total !== null && payload.total !== item.total_chars) throw new Error("记录已更新，请重新读取以避免混合不同版本。");
-    if (typeof item.digest !== "string" || !item.digest) throw new Error("负载缺少版本摘要，无法安全拼接分页。");
-    if (payload.digest && (payload.digest !== item.digest || payload.revision !== item.revision)) throw new Error("记录版本已更新，请重新读取；已有内容未被混合。");
-    if (item.format === "json" && (offset !== 0 || item.next_offset !== null)) throw new Error("JSON 分页格式异常。");
-    const chunk = item.format === "json" ? JSON.stringify(item.data, null, 2) : item.data;
-    if (typeof chunk !== "string") throw new Error("负载文本格式异常。");
-    payload.digest = item.digest; payload.revision = item.revision; payload.chunks.push(chunk);
-    if (payload.followTail && payload.chunks.length > 8) payload.pageStart = payload.chunks.length - 8;
-    payload.next = item.next_offset;
-    payload.total = item.total_chars;
-    payload.loaded = item.next_offset ?? item.total_chars;
-    payload.hasPage = true;
-    renderPayloadContent(chunk);
-  } finally {
-    payload.busy = false;
-    if (payload === state.payload) renderPayloadProgress();
-  }
-}
-async function loadAllPayload() {
-  const payload = state.payload;
-  if (!payload || payload.busy || payload.all) return;
-  payload.all = true;
-  try {
-    while (payload === state.payload && payload.all && payload.next !== null && $("payload-dialog").open) await loadPayloadPage();
-  } catch (error) { payloadError(error); }
-  finally { payload.all = false; if (payload === state.payload) renderPayloadProgress(); }
-}
 function confirmAction({ title, message, dangerous = false, requireToken = false, action }) {
   if (state.actionBusy) return;
   for (const menu of document.querySelectorAll(".context-bar > details[open]")) menu.open = false;
@@ -1457,90 +1339,94 @@ function confirmRollover(carry) {
   if (!scope || session?.status !== "active") return;
   confirmAction({
     title: carry ? "续接会话" : "创建新会话",
-    message: carry ? "生成交接并关闭当前会话，创建继续会话。" : "关闭当前话题，不携带会话交接。关系、画像、长期记忆和审计记录保留。",
+    message: carry ? "生成交接并关闭当前会话，创建继续会话。" : "关闭当前话题，不携带会话交接。事实画像、长期记忆和只读历史审计保留。",
     action: async () => {
       const result = await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/sessions/${encodeURIComponent(session.session_ref)}/rollover`, { method: "POST", body: JSON.stringify({ carry_handoff: carry }) });
       if (state.scope === scope) await loadSessions(result.item.session_ref, "", "reset");
     },
   });
 }
-function confirmUnpin(anchor) {
-  const scope = state.scope;
-  if (!scope) return;
-  confirmAction({ title: "取消固定", message: "此事件将不再作为固定锚点注入后续上下文，审计记录保留。", action: async () => {
-    await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/events/${encodeURIComponent(anchor.event_ref)}/pin`, { method: "DELETE" });
-    if (state.scope === scope) await loadSessions(state.session?.session_ref);
-  } });
-}
 
-const companionRenderer = SessionCompanion.create({ node, button, disclosure, date, number, eventButton, selectEvidenceTurn, openNative: openNativeEvidence });
-const sessionTree = SessionTree.create({ node, button, date, label, personaName, selectSession });
+const companionRenderer = SessionCompanion.create({ node, button, disclosure, date, number, selectEvidenceTurn, openNative: openNativeEvidence });
+const sessionTree = SessionTree.create({ node, button, date, label, personaName, selectSession: (session) => selectSession(session, true) });
 const activity = SessionActivity.create({
-  node, button, disclosure, badge, date, request, fetchTurn, showError,
+  node, button, disclosure, badge, date, duration, traceIcon, request, fetchTurn, showError, renderCall: renderInlineCall,
   renderNative: renderNativeFlow, renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
   appendMessageImages: appendActivityImages,
+  openNative: openNativeEvidence, evidence: selectEvidenceTurn,
   messageCoverage: messageTimelineCoverage,
-  inspect: inspectBundle, evidence: selectEvidenceTurn,
-  changed(bundle) { if (state.turn?.turn_ref === bundle.inspection.turn.turn_ref) inspectBundle(bundle); },
 });
 const reviewArchive = SessionTree.createReviewArchive({
   node, button, disclosure, badge, date, request, showError,
   loadReview: activity.review,
   renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
 });
+const scopeSettings = SessionSettings.create({ node, button, request, saved: async (scope, item, before) => {
+  if (scope !== state.scope) return;
+  const selected = item.personas.find((persona) => persona.key === item.persona_key);
+  scope.persona = selected; renderScope();
+  status("频道设置已保存");
+  if (item.persona_key !== before.persona_key) await loadSessions("", "", "reset");
+} });
 
-const tabs = [...document.querySelectorAll("[role=tab]")];
-function selectTab(selected) {
-  for (const tab of tabs) {
-    const active = selected === tab;
-    tab.setAttribute("aria-selected", String(active));
-    tab.tabIndex = active ? 0 : -1;
-    tab.classList.toggle("is-active", active);
-    $(`${tab.dataset.tab}-view`).hidden = !active;
-  }
-  const scroller = document.querySelector(".inspector");
-  const oldView = scroller.dataset.activeTab;
-  if (oldView) state.tabScroll[oldView] = scroller.scrollTop;
-  scroller.dataset.activeTab = selected.dataset.tab;
-  scroller.scrollTop = state.tabScroll[selected.dataset.tab] || 0;
-  $("inspection-label").textContent = selected.textContent;
-  activity.setActive(selected.dataset.tab === "io");
-  renderActivePanel();
-  refreshVisibleAttachments();
-}
-for (const tab of tabs) {
-  tab.addEventListener("click", () => {
-    selectTab(tab);
-    $("inspection-menu").open = false;
-    $("inspection-label").focus({ preventScroll: true });
-  });
-  tab.addEventListener("keydown", (event) => {
-    const visibleTabs = tabs.filter((item) => !item.hidden);
-    const index = visibleTabs.indexOf(tab);
-    const next = event.key === "ArrowRight" ? (index + 1) % visibleTabs.length : event.key === "ArrowLeft" ? (index + visibleTabs.length - 1) % visibleTabs.length : event.key === "Home" ? 0 : event.key === "End" ? visibleTabs.length - 1 : null;
-    if (next === null) return;
-    event.preventDefault(); selectTab(visibleTabs[next]); visibleTabs[next].focus();
-  });
-}
-$("overview-toggle").addEventListener("click", () => {
-  const inspector = document.querySelector(".inspector");
-  const open = inspector.dataset.overviewOpen !== "true";
-  inspector.dataset.overviewOpen = String(open);
-  $("overview-toggle").setAttribute("aria-expanded", String(open));
-  $("overview-toggle").textContent = open ? "\u6536\u8d77\u4fe1\u606f" : "\u4fe1\u606f";
-  if (open) { renderActiveOverview(); $("turn-overview").scrollIntoView({ block: "nearest" }); }
+const narrowLayout = window.matchMedia("(max-width: 760px)");
+narrowLayout.addEventListener("change", () => {
+  if (!narrowLayout.matches && state.session) $("sessions-workspace").dataset.view = "detail";
+  activity.setActive($("sessions-workspace").dataset.view === "detail");
+  refreshVisibleAttachments(); startPolling(); queueLiveRefresh();
 });
 $('scope-select').addEventListener("change", () => {
   ++state.scopeLoad;
   state.scope = state.scopes.find((scope) => scope.scope_ref === $("scope-select").value) || null;
-  state.sessions = []; state.channel = null; ++state.channelLoad;
+  const scope = state.scope;
+  stopLiveUpdates();
+  $("scope-picker").open = false;
+  state.sessions = [];
   state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
-  selectSession(null).then(() => loadSessions()).catch(showError);
+  selectSession(null).then(() => { if (scope === state.scope) return loadSessions(); }).catch(showError);
 });
 $("scope-previous").addEventListener("click", () => loadScopes(state.scopePrevious.at(-1), "previous").catch(showError));
 $("scope-next").addEventListener("click", () => loadScopes(state.scopeNext, "next").catch(showError));
 $("session-previous").addEventListener("click", () => loadSessions("", state.sessionPrevious.at(-1), "previous").catch(showError));
 $("session-next").addEventListener("click", () => loadSessions("", state.sessionNext, "next").catch(showError));
+$("scope-search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  state.scopeSearch = $("scope-search").value.trim();
+  loadScopes("", "reset").catch(showError);
+});
+async function applySessionFilters(clear = false) {
+  delete $("session-search-state").dataset.queryFailed;
+  const filters = {};
+  for (const key of ["text", "member", "start", "end"]) {
+    const input = $(`session-search-${key}`);
+    if (clear) input.value = "";
+    if (input.value.trim()) filters[key] = input.value.trim();
+  }
+  if (filters.start && filters.end && filters.start > filters.end) {
+    $("session-search-state").textContent = "开始日期不能晚于结束日期。"; return;
+  }
+  state.filters = filters;
+  const advanced = $("session-advanced");
+  if (advanced.open && advanced.contains(document.activeElement)) advanced.querySelector("summary")?.focus({ preventScroll: true });
+  advanced.open = false;
+  renderSessionSearchState();
+  // Scope discovery will use these filters when it populates the first list.
+  if (!state.scope) return;
+  state.sessions = []; state.sessionCursor = ""; state.sessionNext = null; state.sessionPrevious = [];
+  $("session-search-state").textContent = "正在筛选…";
+  await selectSession(null);
+  if (filters !== state.filters) return;
+  try { await loadSessions("", "", "reset"); }
+  catch (error) {
+    if (error?.name !== "AbortError" && filters === state.filters) {
+      $("session-search-state").textContent = `筛选失败：${error.message}`;
+      $("session-search-state").dataset.queryFailed = "true";
+    }
+    throw error;
+  }
+}
+$("session-search-form").addEventListener("submit", (event) => { event.preventDefault(); applySessionFilters().catch(showError); });
+$("session-search-clear").addEventListener("click", () => applySessionFilters(true).catch(showError));
 $("turn-order-button").addEventListener("click", () => {
   state.newestFirst = !state.newestFirst;
   renderTurns();
@@ -1548,38 +1434,51 @@ $("turn-order-button").addEventListener("click", () => {
 });
 $("back-to-turns").addEventListener("click", () => {
   $("sessions-workspace").dataset.view = "list";
-  navigationController.abort(); navigationController = new AbortController(); activity.setActive(false); disposeAttachments(); refreshVisibleAttachments();
+  activity.setActive(false); cancelReader(); refreshVisibleAttachments();
   $("turn-list").querySelector("[aria-current=true]")?.focus({ preventScroll: true });
   startPolling();
 });
 document.addEventListener("click", (event) => {
-  for (const menu of document.querySelectorAll(".context-bar > details[open], .message-details[open], .inspection-menu[open]")) {
+  for (const menu of document.querySelectorAll(".context-bar > details[open], .message-details[open]")) {
     if (!menu.contains(event.target)) menu.open = false;
   }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  for (const menu of document.querySelectorAll(".context-bar > details[open], .message-details[open], .inspection-menu[open]")) {
+  for (const menu of document.querySelectorAll(".context-bar > details[open], .message-details[open]")) {
     if (menu.contains(document.activeElement)) menu.querySelector("summary").focus();
     menu.open = false;
   }
 });
 document.addEventListener("toggle", refreshVisibleAttachments, true);
-$("session-details-button").addEventListener("click", () => {
+$("session-details-button").addEventListener("click", async () => {
   $("session-dialog").showModal();
   renderSession();
-  if (state.scope) reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
-  loadChannelOverview().catch(showError);
+  if (state.scope) {
+    reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
+    scopeSettings.open($("scope-settings"), state.scope).catch(showError);
+  }
+  const session = state.session;
+  if (!session) return;
+  const generation = state.navigation;
+  const current = () => generation === state.navigation && $("session-dialog").open;
+  try {
+    const detail = await request(`/sessions/${encodeURIComponent(session.session_ref)}`);
+    if (!current()) return;
+    state.detail = detail.item; renderSession();
+  } catch (error) { if (current()) showError(error); }
 });
-$("session-dialog").addEventListener("close", () => reviewArchive.cancel());
-$("payload-reader-button").addEventListener("click", () => setPayloadMode(false));
-$("payload-source-button").addEventListener("click", () => setPayloadMode(true));
-$("payload-rich-button").addEventListener("click", renderRichPayload);
-$("payload-page-previous").addEventListener("click", () => { if (state.payload) { state.payload.followTail = false; state.payload.pageStart = Math.max(0, state.payload.pageStart - 8); renderPayloadContent(); } });
-$("payload-page-next").addEventListener("click", () => { if (state.payload) { state.payload.pageStart = Math.min(Math.max(0, state.payload.chunks.length - 8), state.payload.pageStart + 8); state.payload.followTail = state.payload.pageStart + 8 >= state.payload.chunks.length; renderPayloadContent(); } });
+$("session-dialog").addEventListener("close", () => { reviewArchive.cancel(); scopeSettings.cancel(); });
 $("refresh-button").addEventListener("click", () => {
   disposeAttachments();
   loadScopes().catch(showError).finally(refreshVisibleAttachments);
+  if ($("sessions-workspace").dataset.view === "detail") activity.refresh().catch(showError);
+});
+$("reader-view-button").addEventListener("click", () => {
+  if (!state.session) return;
+  cancelReader();
+  state.readerView = state.readerView === "conversation" ? "activity" : "conversation";
+  renderWorkspace(); openReader().catch(showError);
 });
 $("collapse-details-button").addEventListener("click", () => {
   for (const item of document.querySelectorAll(".inspector details[open]")) item.open = false;
@@ -1597,66 +1496,34 @@ $("hard-reset-button").addEventListener("click", () => {
 });
 $("confirm-action-button").addEventListener("click", () => runAction().catch(showError));
 $("confirm-dialog").addEventListener("close", () => { state.action = null; });
-$("payload-load-button").addEventListener("click", () => {
-  const payload = state.payload;
-  if (payload && !payload.busy && !payload.all) openPayload(payload.ref, payload.title, $("payload-path").value.trim(), payload.bundle);
-});
-$("payload-next-button").addEventListener("click", () => loadPayloadPage().catch(payloadError));
-$("payload-all-button").addEventListener("click", () => loadAllPayload());
-$("payload-stop-button").addEventListener("click", () => {
-  if (!state.payload) return;
-  state.payload.all = false; state.payload.controller?.abort(); renderPayloadProgress();
-});
-$("payload-copy-button").addEventListener("click", async () => {
-  const payload = state.payload;
-  if (!payload?.hasPage) return;
-  const loadedText = payload.chunks.join("");
-  const complete = payload.next === null;
-  try { await SessionContent.copyText(loadedText); if (payload === state.payload) $("payload-copy-button").textContent = complete ? "\u5df2\u590d\u5236\u5b8c\u6574\u5185\u5bb9" : "\u5df2\u590d\u5236\u90e8\u5206\u5185\u5bb9"; }
-  catch { $("payload-error").textContent = "剪贴板不可用，请选中已加载文本手动复制。"; }
-});
-$("payload-dialog").addEventListener("close", () => { disposePayload(); $("payload-output").textContent = ""; $("payload-reader").replaceChildren(); });
 $("image-dialog").addEventListener("close", () => {
-  const source = $("image-preview").getAttribute("src");
+  // The visible bubble still owns the thumbnail; only the zoom view is closing.
   $("image-preview").removeAttribute("src");
-  for (const entry of attachmentCache.values()) if (entry.url === source) releaseAttachment(entry);
   trimAttachments();
 });
 $("native-dialog").addEventListener("close", () => {
-  evidenceController?.abort();
-  const ref = $("native-dialog").dataset.turnRef;
-  if (ref) activity.pin(ref, false);
-  delete $("native-dialog").dataset.turnRef; $("native-body").replaceChildren();
+  if ($("native-dialog").open) return;
+  clearEvidence();
   refreshVisibleAttachments();
-});
-$("pin-event-button").addEventListener("click", () => {
-  const scope = state.scope, payload = state.payload;
-  if (!scope || !payload) return;
-  confirmAction({ title: "固定事件", message: "此事件将作为固定锚点进入后续上下文。", action: async () => {
-    await request(`/scopes/${encodeURIComponent(scope.scope_ref)}/events/${encodeURIComponent(payload.ref)}/pin`, { method: "POST", body: JSON.stringify({ label: payload.title.slice(0, 200) }) });
-    if (state.payload === payload) { $("pin-event-button").disabled = true; $("pin-event-button").textContent = "已固定"; }
-    if (state.scope === scope) await loadSessions(state.session?.session_ref);
-  } });
 });
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPolling();
+    state.pollJob = null;
+    stopLiveUpdates();
     navigationController.abort(); navigationController = new AbortController();
-    activity.cancel(); reviewArchive.cancel(); evidenceController?.abort();
-    disposeAttachments();
+    cancelReader(); reviewArchive.cancel();
     refreshVisibleAttachments();
-    disposePayload();
-    if ($("payload-dialog").open) $("payload-dialog").close();
-    if ($("native-dialog").open) $("native-dialog").close();
   } else {
-    if ($("sessions-workspace").dataset.view === "detail") activity.setActive($("tab-io").getAttribute("aria-selected") === "true");
+    if ($("sessions-workspace").dataset.view === "detail") activity.setActive(true);
     if ($("session-dialog").open && state.scope) reviewArchive.open($("scope-review-history"), state.scope.scope_ref);
-    refreshVisibleAttachments(); startPolling();
+    refreshVisibleAttachments(); startPolling(); queueLiveRefresh(true);
   }
 });
 window.addEventListener("pagehide", () => {
   pageActive = false;
   stopPolling();
+  stopLiveUpdates();
   pageController.abort();
   beginNavigation();
   attachmentVisibility.disconnect();

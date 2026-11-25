@@ -8,6 +8,7 @@ from pathlib import Path
 from secrets import token_urlsafe
 from collections.abc import Mapping, Callable
 
+from urllib.parse import urlsplit
 from fastapi import Query, Depends, Request, APIRouter
 from fastapi.routing import APIRoute
 from fastapi.responses import Response, FileResponse, HTMLResponse, JSONResponse
@@ -26,6 +27,7 @@ _ASSET_FILES = {
     "companion.css": "text/css; charset=utf-8",
     "companion.js": "text/javascript; charset=utf-8",
     "navigation.js": "text/javascript; charset=utf-8",
+    "settings.js": "text/javascript; charset=utf-8",
     "activity.css": "text/css; charset=utf-8",
     "activity.js": "text/javascript; charset=utf-8",
 }
@@ -57,6 +59,22 @@ async def _read_json(request: Request, *, maximum: int = 8192) -> Mapping[str, o
     if not isinstance(payload, Mapping):
         raise AgentAdminError("Request body must be a JSON object", code="invalid_json")
     return payload
+
+
+def _require_same_origin(request: Request) -> None:
+    def origin(value: str):
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password
+                or parsed.path not in {"", "/"} or parsed.query or parsed.fragment):
+            raise ValueError
+        return parsed.scheme, parsed.hostname.lower(), parsed.port or (443 if parsed.scheme == "https" else 80)
+    try:
+        if origin(request.headers.get("origin", "")) != origin(str(request.base_url)):
+            raise ValueError
+        if request.headers.get("sec-fetch-site", "same-origin") not in {"same-origin", "none"}:
+            raise ValueError
+    except ValueError:
+        raise AgentAdminError("需要同源浏览器请求", code="origin_rejected", status=403) from None
 
 
 class _AgentSessionsRoute(APIRoute):
@@ -96,7 +114,7 @@ def create_agent_sessions_router(
             document = (asset_dir / "index.html").read_text(encoding="utf-8")
             stylesheet, script = themed_assets(
                 asset_dir,
-                script_names=("content.js", "charts.js", "companion.js", "navigation.js", "activity.js", "app.js"),
+                script_names=("content.js", "charts.js", "companion.js", "navigation.js", "activity.js", "settings.js", "app.js"),
                 style_names=("app.css", "content.css", "charts.css", "companion.css", "activity.css"),
             )
         except (OSError, UnicodeError):
@@ -131,9 +149,10 @@ def create_agent_sessions_router(
     async def scopes(
         limit: Annotated[int, Query(ge=1, le=100)] = 40,
         cursor: Annotated[str, Query(max_length=1500)] = "",
+        search: Annotated[str, Query(max_length=200)] = "",
     ) -> dict[str, object] | JSONResponse:
         try:
-            return {"success": True, **await service.list_scopes(limit, cursor=cursor)}
+            return {"success": True, **await service.list_scopes(limit, cursor=cursor, search=search)}
         except AgentAdminError as exc:
             return _error_response(exc)
 
@@ -143,12 +162,38 @@ def create_agent_sessions_router(
         limit: Annotated[int, Query(ge=1, le=100)] = 40,
         purpose: Annotated[str, Query(max_length=32)] = "",
         cursor: Annotated[str, Query(max_length=1500)] = "",
+        text: Annotated[str, Query(max_length=200)] = "",
+        member: Annotated[str, Query(max_length=200)] = "",
+        start: Annotated[str, Query(max_length=10)] = "",
+        end: Annotated[str, Query(max_length=10)] = "",
     ) -> dict[str, object] | JSONResponse:
         try:
-            page = await service.list_sessions(scope_ref, limit, purpose=purpose, cursor=cursor)
+            page = await service.list_sessions(scope_ref, limit, purpose=purpose, cursor=cursor,
+                                               text=text, member=member, start=start, end=end)
         except AgentAdminError as exc:
             return _error_response(exc)
         return {"success": True, **page}
+
+    @router.get("/scopes/{scope_ref}/settings", response_model=None)
+    async def scope_settings(scope_ref: str) -> Response:
+        try:
+            item = await service.scope_settings(scope_ref)
+        except AgentAdminError as exc:
+            return _error_response(exc)
+        return JSONResponse({"success": True, "item": item}, headers={"ETag": item["etag"]})
+
+    @router.put("/scopes/{scope_ref}/settings", response_model=None)
+    async def save_scope_settings(scope_ref: str, request: Request) -> Response:
+        try:
+            _require_same_origin(request)
+            etag = request.headers.get("if-match")
+            if not etag:
+                raise AgentAdminError("保存需要当前设置版本", code="precondition_required", status=428)
+            payload = await _read_json(request)
+            item = await service.update_scope_settings(scope_ref, dict(payload), etag=etag)
+        except AgentAdminError as exc:
+            return _error_response(exc)
+        return JSONResponse({"success": True, "item": item}, headers={"ETag": item["etag"]})
 
     @router.get("/scopes/{scope_ref}/companion", response_model=None)
     async def companion_overview(scope_ref: str) -> dict[str, object] | JSONResponse:
@@ -199,11 +244,11 @@ def create_agent_sessions_router(
         after: Annotated[str, Query(max_length=1500)] = "",
     ) -> dict[str, object] | JSONResponse:
         try:
-            if view == "activity":
+            if view in {"activity", "conversation"}:
                 return {
                     "success": True,
                     **await service.list_activity(
-                        session_ref, limit=50 if limit is None else limit, cursor=cursor, after=after
+                        session_ref, limit=50 if limit is None else limit, cursor=cursor, after=after, view=view
                     ),
                 }
             if view or cursor or after:
@@ -214,9 +259,11 @@ def create_agent_sessions_router(
         return {"success": True, "items": items}
 
     @router.get("/sessions/{session_ref}/messages/{message_ref}", response_model=None)
-    async def message_detail(session_ref: str, message_ref: str) -> dict[str, object] | JSONResponse:
+    async def message_detail(
+        session_ref: str, message_ref: str, view: str = "diagnostic"
+    ) -> dict[str, object] | JSONResponse:
         try:
-            return {"success": True, "item": await service.message_detail(session_ref, message_ref)}
+            return {"success": True, "item": await service.message_detail(session_ref, message_ref, view=view)}
         except AgentAdminError as exc:
             return _error_response(exc)
 
@@ -242,9 +289,11 @@ def create_agent_sessions_router(
             return _error_response(exc)
 
     @router.get("/turns/{turn_ref}/bundle", response_model=None)
-    async def turn_bundle(turn_ref: str) -> dict[str, object] | JSONResponse:
+    async def turn_bundle(
+        turn_ref: str, view: str = "diagnostic", event_ref: Annotated[str, Query(max_length=128)] = ""
+    ) -> dict[str, object] | JSONResponse:
         try:
-            return {"success": True, **await service.turn_bundle(turn_ref)}
+            return {"success": True, **await service.turn_bundle(turn_ref, view=view, event_ref=event_ref)}
         except AgentAdminError as exc:
             return _error_response(exc)
 
