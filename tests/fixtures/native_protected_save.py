@@ -84,7 +84,7 @@ def bootstrap(*, yaml_comments: bool = False, external: bool = False):
             "workshop_echo": {"message": "workshop-stable"},
             "workshop_idle": {"$optional": True},
             "llm": {"$optional": True},
-            "llm_chat": {"$optional": True, "proactive_contact": {"daily_limit": 1}},
+            "llm_chat": {"$optional": True, "context": {"channel": {"messages": 1}}},
             "webui_sso": {"$optional": True},
             "webui_config_apply": {"$optional": True},
             "plugins.webui_config_apply": {},
@@ -239,11 +239,11 @@ async def model_case(case: str, value: object) -> None:
             patch.setattr(file_set, "_write_inplace", failed_write)
             with pytest.raises(SaveError):
                 await saver.save_section("plugins:llm", {"models": [{"name": "new-model"}]}, if_match=get_etag())
-        elif case == "invalid-budget":
+        elif case == "invalid-channel-limit":
             with pytest.raises(ConfigValidationError):
-                await saver.save_section("plugins:llm_chat", {"proactive_contact": {"daily_limit": value}}, if_match=get_etag())
-        elif case == "operator-budget":
-            chosen = {"proactive_contact": {"daily_limit": 96, "review": {"daily_limit": 48, "interval_minutes": 15}}}
+                await saver.save_section("plugins:llm_chat", {"context": {"channel": {"messages": value}}}, if_match=get_etag())
+        elif case == "operator-channel-limit":
+            chosen = {"context": {"channel": {"messages": 96}}, "participation": {"default_mode": "directed"}}
             desired = deepcopy(EntariConfig.instance.plugin)
             desired["llm_chat"] = chosen
             desired["server"] = {"host": "127.0.0.1", "port": 0}
@@ -376,14 +376,14 @@ async def native_case(case: str) -> None:
                         release_guard()
             elif case == "native-bool-number":
                 before = config_service.get_section("plugins:llm_chat")
-                assert type(before["proactive_contact"]["daily_limit"]) is int
-                assert before["proactive_contact"]["daily_limit"] == 1
-                response = await save("plugins:llm_chat", {**before, "proactive_contact": {"daily_limit": True}})
+                assert type(before["context"]["channel"]["messages"]) is int
+                assert before["context"]["channel"]["messages"] == 1
+                response = await save("plugins:llm_chat", {**before, "context": {"channel": {"messages": True}}})
                 assert response.status_code == 400, response.text
-                assert response.json()["config_path"] == "config.plugins.llm_chat.proactive_contact.daily_limit"
+                assert response.json()["config_path"] == "config.plugins.llm_chat.context.channel.messages"
                 assert os.environ["NATIVE_SAVE_KEY"] not in response.text
                 await unchanged()
-                assert type(config_service.get_section("plugins:llm_chat")["proactive_contact"]["daily_limit"]) is int
+                assert type(config_service.get_section("plugins:llm_chat")["context"]["channel"]["messages"]) is int
             elif case == "native-yaml-comments":
                 from ruamel.yaml import YAML
 

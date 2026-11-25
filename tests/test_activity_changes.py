@@ -6,7 +6,7 @@ import json
 from types import SimpleNamespace
 import asyncio
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 
 import pytest
 from sqlalchemy import select
@@ -27,10 +27,8 @@ from plugins.llm_chat.activity_changes import (
     record_activity_change,
     initialize_activity_changes,
 )
-from plugins.llm_chat.companion.models import CompanionReview, CompanionContact
 from plugins.llm_chat.core.agent_trace import AgentEventDraft
 from plugins.llm_chat.memory.audit import update_extraction_events
-from plugins.llm_chat.companion.persistence import transaction
 from plugins.llm_chat.companion_admin_projection import CompanionAdminError
 
 AT = datetime(2026, 10, 20, 12)
@@ -275,87 +273,3 @@ def test_event_payload_parse_cache_invalidates_on_in_place_mutation():
     assert agent_events.load_event_payload(event) is not first
 
 
-@pytest.mark.asyncio
-async def test_companion_autoflush_updates_and_binding_removal_emit_exact_refs(change_db):
-    database = change_db
-    async with transaction(database.factory) as db:
-        native = ContextSession(scope_id=database.scope.id, sequence=2, purpose="companion")
-        db.add(native)
-        await db.flush()
-        turn = AgentTurn(
-            session_id=native.id, sequence=1, trigger_kind="autonomous", user_id="alice", user_name="Alice"
-        )
-        db.add(turn)
-        await db.flush()
-        review = CompanionReview(
-            lease_token="review-exact",
-            scope_id=database.scope.id,
-            persona_key="alpha",
-            mode_revision=1,
-            context_revision=1,
-            life_version=1,
-            lease_deadline=AT + timedelta(minutes=5),
-            budget_day="2026-10-20",
-            started_at=AT,
-        )
-        contact = CompanionContact(
-            attempt_ref="contact-exact",
-            scope_id=database.scope.id,
-            persona_key="alpha",
-            policy_revision=1,
-            context_revision=1,
-            origin_review_token="review-exact",
-            member_ref="member-alice",
-            member_version=1,
-            user_id="alice",
-            platform_user_id="platform-alice",
-            display_name="Alice",
-            proposal_key="greeting",
-            identity="greeting-unique",
-            proposal_json="{}",
-            limits_json="{}",
-            budget_day="2026-10-20",
-            lease_token="contact-lease",
-            lease_deadline=AT + timedelta(minutes=5),
-            turn_id=turn.id,
-            created_at=AT,
-        )
-        db.add_all([review, contact])
-    baseline = await activity_changes(database.source, after="", session_factory=database.factory)
-    async with transaction(database.factory) as db:
-        review = await db.get(CompanionReview, "review-exact")
-        review.status = "completed"
-        await db.flush()  # Capture must survive this history-clearing autoflush.
-        review.reason = "committed"
-        contact = await db.get(CompanionContact, "contact-exact")
-        contact.status = "delivered"
-        contact.confirmed_receipts_json = '["native-confirmed-receipt"]'
-        await db.flush()
-    page = await activity_changes(database.source, after=baseline["change_cursor"], session_factory=database.factory)
-    assert {(item["kind"], item["ref"]) for item in page["changes"]} == {
-        ("review", "review-exact"),
-        ("turn", turn.turn_ref),
-    }
-    assert len(page["changes"]) == 2
-    async with transaction(database.factory) as db:
-        contact = await db.get(CompanionContact, "contact-exact")
-        contact.turn_id = None
-    removed = await activity_changes(database.source, after=page["change_cursor"], session_factory=database.factory)
-    tombstone = next(item for item in removed["changes"] if item["kind"] == "turn")
-    assert tombstone["ref"] == turn.turn_ref
-    assert tombstone["deleted"] is True
-    assert tombstone["session_id"] == native.id
-    rollback_cursor = removed["change_cursor"]
-
-    async def abort_review():
-        async with transaction(database.factory) as db:
-            review = await db.get(CompanionReview, "review-exact")
-            review.reason = "must roll back"
-            await db.flush()
-            raise RuntimeError("abort companion mutation")
-
-    with pytest.raises(RuntimeError):
-        await abort_review()
-    assert (await activity_changes(database.source, after=rollback_cursor, session_factory=database.factory))[
-        "changes"
-    ] == []

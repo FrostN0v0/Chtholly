@@ -544,11 +544,11 @@ async def test_answer_waits_old_task_and_cannot_absorb_new_ordinary_input() -> N
 
 @pytest.mark.asyncio
 async def test_exchange_eligibility_is_member_local_and_does_not_cancel_parallel_member(monkeypatch):
-    from plugins.llm_chat.companion.types import ScopePolicySnapshot
+    from plugins.llm_chat.scope_policy_store import ScopePolicySnapshot
     from plugins.llm_chat.participation_admission import MemberAdmission
     from plugins.llm_chat import participation_admission
 
-    policy = ScopePolicySnapshot(71, "followup", False, 5, "alpha", None, 0)
+    policy = ScopePolicySnapshot(71, "followup", 5, "alpha")
     async def current(_session, _admission):
         return True
     monkeypatch.setattr(participation_admission, "admission_current", current)
@@ -582,11 +582,11 @@ async def test_exchange_eligibility_is_member_local_and_does_not_cancel_parallel
 
 @pytest.mark.asyncio
 async def test_queued_policy_revocation_does_not_open_a_new_owner(monkeypatch):
-    from plugins.llm_chat.companion.types import ScopePolicySnapshot
+    from plugins.llm_chat.scope_policy_store import ScopePolicySnapshot
     from plugins.llm_chat.participation_admission import MemberAdmission
     from plugins.llm_chat import participation_admission
 
-    policy = ScopePolicySnapshot(72, "followup", False, 5, "alpha", None, 0)
+    policy = ScopePolicySnapshot(72, "followup", 5, "alpha")
     valid = True
     checked = asyncio.Event()
     async def current(_session, _admission):

@@ -10,7 +10,7 @@ from satori import Quote
 from arclet.entari import MessageChain
 from arclet.entari.const import ITEM_SESSION
 from arclet.letoderea import Contexts
-from companion_helpers import install_provider, native_tools, response, tool_call
+from native_chat_helpers import install_provider, native_tools, response, tool_call
 
 from scripts.probe_send_msg import run_probe
 from plugins.llm_chat.core.delivery import DeliveryState
@@ -20,7 +20,7 @@ from plugins.llm_chat.group_delivery import group_delivery_scope
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
 from plugins.llm_chat.web.policy import WebAccessLimits
 
-pytest_plugins = ["companion_helpers"]
+pytest_plugins = ["native_chat_helpers"]
 
 _SECRET = "UNTRUSTED_VALUE_OR_KEY_NEVER_REPRODUCED"
 
@@ -112,17 +112,11 @@ async def test_ordinary_native_send_rejects_explicit_quote_then_accepts_new_call
     async def no_resolution(_session, _reference):
         raise AssertionError("A text-only send must not resolve a mention")
 
-    def after_rejection(payload):
-        tool = next(item for item in payload["messages"] if item["role"] == "tool")
-        assistant = next(item for item in payload["messages"] if item.get("tool_calls"))
-        assert tool["tool_call_id"] == assistant["tool_calls"][0]["id"]
-        result = json.loads(tool["content"])
-        assert result["ok"] is False
-        assert "Nothing was sent" in result["error"]
-        if reference:
-            assert reference not in tool["content"]
-        assert not native_transport.network.wire
-        assert state.text_messages == state.media_messages == state.text_chars == state.delivery_attempts == 0
+    before_retry = []
+
+    def after_rejection(_payload):
+        before_retry.append((len(native_transport.network.wire), state.delivery_attempts, state.text_messages,
+                             state.media_messages, state.text_chars))
         return response(calls=[tool_call("send_msg", {"segments": segments}, "default-attribution")])
 
     requests = install_provider(monkeypatch, [
@@ -141,6 +135,14 @@ async def test_ordinary_native_send_rejects_explicit_quote_then_accepts_new_call
             )
 
     assert len(requests) == 3
+    assert before_retry == [(0, 0, 0, 0, 0)]
+    messages = requests[1]["messages"]
+    calls = next(message["tool_calls"] for message in messages if message.get("tool_calls"))
+    tool = next(message for message in messages if message.get("tool_call_id") == calls[0]["id"])
+    result = json.loads(tool["content"])
+    assert result["ok"] is False
+    if reference:
+        assert reference not in tool["content"]
     assert [(event.status, event.effect) for event in trace.events] == [("rejected", "none"), ("succeeded", "confirmed")]
     assert len(native_transport.network.wire) == len(native_transport.network.receipts) == 1
     assert state.delivery_attempts == state.confirmed_deliveries == state.text_messages == 1

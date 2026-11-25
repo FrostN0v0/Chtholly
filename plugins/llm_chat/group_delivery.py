@@ -69,7 +69,6 @@ class _Turn:
     source: object
     message_id: str
     scheduled_reminder: bool = False
-    auto_reply: bool = True
     token: object = field(default_factory=object)
     closed: bool = False
     pending_attribution: bool = False
@@ -88,7 +87,7 @@ def _key(session: Session) -> _ChannelKey:
 
 @contextmanager
 def group_delivery_scope(
-    session: Session, *, scheduled_reminder: bool = False, auto_reply: bool = True
+    session: Session, *, scheduled_reminder: bool = False
 ) -> Iterator[None]:
     """Bind the full claimed turn, without reserving any channel sending time."""
     runtime = _RUNTIME
@@ -119,7 +118,6 @@ def group_delivery_scope(
         source,
         "" if scheduled_reminder or source.message is None else str(source.message.id),
         scheduled_reminder,
-        auto_reply=auto_reply,
     )
     token = _CURRENT.set(turn)
     try:
@@ -154,7 +152,6 @@ async def send_group_delivery(
     media: bool | int = False,
     text_message: bool | None = None,
     before_start: Callable[[], None] | None = None,
-    reply_to_id: str | None = None,
 ) -> bool:
     """Schedule prepared content only; preserve the caller's audit and authorization context."""
     turn = _turn_for(session)
@@ -178,14 +175,9 @@ async def send_group_delivery(
             if turn.closed or turn.runtime.closed:
                 raise asyncio.CancelledError
             quotable = supports_reply(content, turn.key[0])
-            message_id = turn.message_id if reply_to_id is None else reply_to_id
-            automatic = turn.auto_reply and not turn.scheduled_reminder and reply_to_id is None
-            quoted = (
-                quotable
-                and bool(message_id)
-                and (reply_to_id is not None or (automatic and (permit.reply or turn.pending_attribution)))
-            )
-            outgoing = quote_request(content, message_id) if quoted else content
+            automatic = not turn.scheduled_reminder
+            quoted = automatic and quotable and bool(turn.message_id) and (permit.reply or turn.pending_attribution)
+            outgoing = quote_request(content, turn.message_id) if quoted else content
             started = False
             confirmed = False
 

@@ -15,7 +15,6 @@ from .templates import TEMPLATE, environment_reference, expand_environment_templ
 _SENSITIVE_FIELDS = frozenset(
     {
         "api_key",
-        "companion_decision_api_key",
         "token",
         "password",
         "access_token",
@@ -57,6 +56,10 @@ def _body(config: Mapping[str, object]) -> Mapping[str, object]:
 
 def _is_llm(key: object) -> bool:
     return isinstance(key, str) and key.lstrip("~?").split(".")[-1] in {"llm", "entari_plugin_llm"}
+
+
+def _is_llm_chat(key: object) -> bool:
+    return isinstance(key, str) and not key.startswith("$") and key.lstrip("~?").split(".")[-1] == "llm_chat"
 
 
 def normalize_model_defaults(config: Mapping[str, object]) -> dict[str, object]:
@@ -116,6 +119,11 @@ def _validate_models(plugin: Mapping[str, object], path: str, env: Mapping[str, 
             raise ConfigValidationError("Model extra must be an object", path=f"{location}.extra")
 
 
+def _reject_legacy_chat_config(plugin: Mapping[str, object], path: str) -> None:
+    if diagnostic := legacy_config_diagnostic(plugin):
+        raise ConfigValidationError(diagnostic, code="legacy_llm_chat_config", path=path)
+
+
 def validate_llm_chat_config(
     plugin: Mapping[str, object], path: str = "llm_chat", *, env: Mapping[str, str] | None = None,
 ) -> None:
@@ -124,14 +132,13 @@ def validate_llm_chat_config(
     Native plugin metadata belongs to Entari, not the business model. Never
     include rejected values (notably credentials) in an API/startup diagnostic.
     """
-    from plugins.llm_chat.config import LLMChatConfig
-
-    diagnostic = legacy_config_diagnostic(plugin)
-    if diagnostic:
-        raise ConfigValidationError(diagnostic, code="legacy_llm_chat_config", path=path)
     values = {key: value for key, value in plugin.items() if not isinstance(key, str) or not key.startswith("$")}
     if env is not None:
         values = interpolate_config_values(values, env)
+    _reject_legacy_chat_config(values, path)
+
+    from plugins.llm_chat.config import LLMChatConfig
+
     try:
         LLMChatConfig.model_validate(values)
     except ValidationError as exc:
@@ -140,8 +147,6 @@ def validate_llm_chat_config(
         for key in error["loc"]:
             location = _path(location, key)
         raise ConfigValidationError("Invalid llm_chat configuration", path=location) from None
-
-
 
 
 def _validate_values(value: object, env: Mapping[str, str], path: str, active: set[int]) -> None:
@@ -214,6 +219,11 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
     plugins = body.get("plugins", {})
     if not isinstance(plugins, Mapping):
         raise ConfigValidationError("Plugins must be an object", path="config.plugins")
+    # Retired credentials and their environment references are not prerequisites
+    # for migrating an old document. Report the upgrade path before checking values.
+    for key, plugin in plugins.items():
+        if _is_llm_chat(key) and isinstance(plugin, Mapping):
+            _reject_legacy_chat_config(plugin, _path("config.plugins", key))
     _validate_values(config, env, "config", set())
     for key, plugin in plugins.items():
         location = _path("config.plugins", key)
@@ -223,7 +233,7 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
             raise ConfigValidationError("Plugin configuration must be an object", path=location)
         if _is_llm(key):
             _validate_models(plugin, location, env)
-        elif isinstance(key, str) and key.lstrip("~?").split(".")[-1] == "llm_chat":
+        elif _is_llm_chat(key):
             validate_llm_chat_config(plugin, location, env=env)
     return config
 

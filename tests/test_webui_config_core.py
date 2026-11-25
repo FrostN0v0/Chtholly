@@ -152,23 +152,11 @@ def test_optional_lookup_cannot_hide_a_literal_credential_default():
 
 
 @pytest.mark.parametrize("plugin_key", ["llm_chat", "plugins.llm_chat", "?llm_chat"])
-def test_contact_budget_preserves_operator_value_through_prepare_and_reload(plugin_key):
+def test_reactive_policy_preserves_operator_values_through_prepare_and_reload(plugin_key):
     source = source_config()
     candidate = deepcopy(source)
     candidate["plugins"][plugin_key] = {
-        "proactive_contact": {
-            "daily_limit": 96,
-            "min_interval_minutes": 1,
-            "member_idle_days": 365,
-            "review": {
-                "daily_limit": 100,
-                "interval_minutes": 2880,
-                "request_timeout": 600,
-                "input_chars": 200000,
-                "output_tokens": 32768,
-            },
-        },
-        "participation": {"speaking_threshold": 120, "decision_timeout": 60},
+        "participation": {"default_mode": "directed"},
         "chat": {"questions": {"expiry_hours": 720}},
         "context": {"channel": {"messages": 100}},
     }
@@ -179,8 +167,8 @@ def test_contact_budget_preserves_operator_value_through_prepare_and_reload(plug
 
 def test_numeric_configuration_is_not_replaced_by_policy_defaults():
     candidate = {"plugins": {"llm_chat": {
-        "proactive_contact": {"daily_limit": -1, "review": {"input_chars": 0, "interval_minutes": 0}},
-        "participation": {"speaking_threshold": -1, "decision_timeout": 0},
+        "chat": {"questions": {"expiry_hours": -1}},
+        "memory": {"min_importance": 0},
         "context": {"channel": {"messages": 0}},
     }}}
     saved = prepare_config(candidate, {}, {})
@@ -190,52 +178,57 @@ def test_numeric_configuration_is_not_replaced_by_policy_defaults():
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        (("daily_limit",), True),
-        (("daily_limit",), "96"),
-        (("review", "request_timeout"), float("inf")),
+        (("channel", "messages"), True),
+        (("channel", "messages"), "96"),
+        (("handoff", "timeout"), float("inf")),
     ],
 )
-def test_invalid_contact_limits_are_rejected_before_config_is_prepared(path, value):
+def test_invalid_context_limits_are_rejected_before_config_is_prepared(path, value):
     source = source_config()
     candidate = deepcopy(source)
-    contact = candidate["plugins"]["llm_chat"] = {"proactive_contact": {}}
-    target = contact["proactive_contact"]
+    chat = candidate["plugins"]["llm_chat"] = {"context": {}}
+    target = chat["context"]
     for key in path[:-1]:
         target = target.setdefault(key, {})
     target[path[-1]] = value
     with pytest.raises(ConfigValidationError) as caught:
         prepare_config(candidate, source, ENV)
-    assert caught.value.path == "config.plugins.llm_chat.proactive_contact." + ".".join(path)
+    assert caught.value.path == "config.plugins.llm_chat.context." + ".".join(path)
     assert source == source_config()
 
 
-def test_companion_limits_accept_yaml_numeric_wrappers_without_boolean_coercion():
+def test_channel_context_limits_accept_yaml_numeric_wrappers_without_boolean_coercion():
     from ruamel.yaml import YAML
 
-    candidate = YAML().load("plugins:\n  llm_chat:\n    proactive_contact:\n      daily_limit: 096\n")
+    candidate = YAML().load("plugins:\n  llm_chat:\n    context:\n      channel:\n        messages: 096\n")
     prepared = prepare_config(candidate, {}, {})
-    assert prepared["plugins"]["llm_chat"]["proactive_contact"]["daily_limit"] == 96
-    candidate["plugins"]["llm_chat"]["proactive_contact"]["daily_limit"] = True
+    assert prepared["plugins"]["llm_chat"]["context"]["channel"]["messages"] == 96
+    candidate["plugins"]["llm_chat"]["context"]["channel"]["messages"] = True
     with pytest.raises(ConfigValidationError):
         prepare_config(candidate, {}, {})
 
 
-@pytest.mark.parametrize(
-    ("field", "value"),
-    [
-        ("speaking_threshold", True),
-        ("speaking_threshold", "75"),
-        ("decision_timeout", False),
-        ("decision_timeout", float("inf")),
-    ],
-)
-def test_invalid_speech_gate_settings_never_reach_persistence(field, value):
-    source = source_config()
-    candidate = deepcopy(source)
-    candidate["plugins"]["llm_chat"] = {"participation": {field: value}}
-    with pytest.raises(ConfigValidationError):
-        prepare_config(candidate, source, ENV)
-    assert source == source_config()
+@pytest.mark.parametrize("retired", [
+    {"proactive_contact": {"review": {"model": "no-longer-selected"}}},
+    {"participation": {"decision_api_key": "retired-secret-fixture"}},
+    {"participation": {"decision_api_key": "${{ env.MISSING_DECISIONS_KEY }}"}},
+    {"participation": {"default_mode": "ambient"}},
+    {"participation": {"default_mode": "${{ env.LEGACY_MODE }}"}},
+])
+def test_retired_chat_settings_report_migration_before_checking_credentials(retired):
+    candidate = {"plugins": {"llm_chat": retired}}
+    with pytest.raises(ConfigValidationError) as caught:
+        validate_candidate(json.dumps(candidate).encode(), {"LEGACY_MODE": "ambient"})
+    assert caught.value.code == "legacy_llm_chat_config"
+    assert "scripts/migrate_llm_chat_config.py" in str(caught.value)
+    assert "retired-secret-fixture" not in str(caught.value)
+
+
+def test_unknown_participation_field_is_not_silently_ignored():
+    candidate = {"plugins": {"llm_chat": {"participation": {"unknown": True}}}}
+    with pytest.raises(ConfigValidationError) as caught:
+        validate_candidate(json.dumps(candidate).encode(), {})
+    assert caught.value.path == "config.plugins.llm_chat.participation.unknown"
 
 
 def test_chat_validation_uses_interpolated_values_without_rewriting_templates():

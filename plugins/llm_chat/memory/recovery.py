@@ -6,7 +6,7 @@ import json
 from datetime import datetime
 
 from entari_plugin_database import get_session
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import exists, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..models import AgentEvent, AgentTurn, ChatScope, ContextSession, MigrationState
@@ -59,10 +59,8 @@ async def recover_unqueued_memory_evidence(model: str) -> int:
                 .join(ChatScope, ChatScope.id == ContextSession.scope_id)
                 .where(
                     AgentTurn.id > after_turn,
-                    or_(
-                        and_(AgentTurn.trigger_kind == "message", ContextSession.purpose == "chat"),
-                        and_(AgentTurn.trigger_kind == "autonomous", ContextSession.purpose == "companion"),
-                    ),
+                    AgentTurn.trigger_kind == "message",
+                    ContextSession.purpose == "chat",
                     AgentTurn.status.in_(("completed", "silent", "declined")),
                     AgentTurn.finished_at.is_not(None),
                     decision_recorded,

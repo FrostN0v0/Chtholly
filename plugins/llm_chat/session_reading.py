@@ -15,8 +15,7 @@ from .session_inspection import _preview, project_tool_calls, project_model_call
 
 _READING_TYPES = (
     "user_input", "assistant_output", "model_request", "model_response", "model_attempt",
-    "assistant_tool_call", "tool_result", "turn_timing", "message_delivery", "response_decision",
-    "companion_reflection", "companion_contact_decision", "companion_participation",
+    "assistant_tool_call", "tool_result", "turn_timing", "message_delivery",
 )
 _TOOL_TYPES = ("assistant_tool_call", "tool_result")
 

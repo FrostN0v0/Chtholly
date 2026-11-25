@@ -1,9 +1,8 @@
-"""Native companion test seams: isolated SQLite and external provider/transport only."""
+"""Native chat test seams: isolated SQLite and external provider/transport only."""
 
 from __future__ import annotations
 
 import json
-import sys
 from uuid import uuid4
 from types import SimpleNamespace
 import asyncio
@@ -38,13 +37,13 @@ from entari_plugin_llm.config import ScopedModel
 
 from scripts.native_probe_transport import OpenAIWireTransport
 
+from plugins.llm_chat import db as chat_database
 from plugins.llm_chat import personality, agent_events, context_builder, session_manager, participation_admission
 from plugins.llm_chat.config import LLMChatConfig, PersonaConfig
-from plugins.llm_chat.models import AgentTurn, ScopePersonaSelection
+from plugins.llm_chat.models import ChatScope, ScopePersonaSelection
 from plugins.llm_chat.persona import store as persona_store, memory_context
-from plugins.llm_chat.companion import store, observations, dialogue_store
 from plugins.llm_chat.memory import evidence
-from plugins.llm_chat.scope_policy_models import ScopePolicy
+from plugins.llm_chat.scope_policy_store import ensure_scope_policy, update_scope_policy
 from plugins.llm_chat.delivery_audit import install_delivery_audit
 from plugins.llm_chat.group_delivery import install_group_delivery
 from plugins.llm_chat.session_manager import ScopeIdentity
@@ -99,16 +98,15 @@ def config(**sections):
 
 
 @pytest_asyncio.fixture
-async def companion_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+async def chat_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     engine = create_async_engine(
-        f"sqlite+aiosqlite:///{tmp_path / 'native-companion.db'}", connect_args={"timeout": 15}
+        f"sqlite+aiosqlite:///{tmp_path / 'native-chat.db'}", connect_args={"timeout": 15}
     )
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
     for module in (
-        store,
-        observations,
+        chat_database,
         agent_events,
         context_builder,
         personality,
@@ -119,13 +117,7 @@ async def companion_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         participation_admission,
     ):
         monkeypatch.setattr(module, "get_session", factory)
-    for name in ("plugins.llm_chat.companion.service",):
-        module = sys.modules.get(name)
-        if module is not None:
-            monkeypatch.setattr(module, "get_session", factory)
     await initialize_product_store("alpha", session_factory=factory, now=NOW)
-    await store.initialize_store(now=NOW)
-    await dialogue_store.initialize_store(now=NOW, session_factory=factory)
     try:
         yield SimpleNamespace(engine=engine, factory=factory)
     finally:
@@ -235,8 +227,6 @@ def install_provider(monkeypatch: pytest.MonkeyPatch, responses):
     wire = OpenAIWireTransport(completion)
     monkeypatch.setattr("agno.models.openai.chat.AsyncOpenAIClient", wire.client)
     for module_name in (
-        "plugins.llm_chat.companion.provider",
-        "plugins.llm_chat.companion.host_dialogue",
         "entari_plugin_llm.service",
         "utils.llm_model_core.snapshot",
     ):
@@ -282,7 +272,7 @@ def product_tool_scope(recorder):
 @asynccontextmanager
 async def native_tools():
     """Use Entari's native niche lifecycle, with no import/package aliases."""
-    owner = niche(f"companion-native-tests-{uuid4().hex}", config={})(lambda _plugin: None)
+    owner = niche(f"native-chat-tests-{uuid4().hex}", config={})(lambda _plugin: None)
     owner.exec_apply()
     token = current_plugin.set(owner)
     try:
@@ -312,108 +302,15 @@ async def scope(database, *, channel="companion-group", persona="alpha"):
     return result
 
 
-async def completed_turn(
-    database, native_scope, *, user="alice-unified", text="I am waiting for my exam result", at=NOW
-):
-    from plugins.llm_chat.companion.context import policy_baseline
-
-    persona = await personality.resolve_scope_persona(config(), native_scope.id)
-    policy = await store.get_scope_policy(native_scope.id)
-    baseline = policy_baseline(
-        context_builder.build_baseline_fingerprint(
-            model_name=MODEL.name, persona=persona.baseline_text, tool_schemas=()
-        ),
-        policy.participation,
-        proactive_contact=policy.proactive_contact,
+async def set_policy(scope_id, participation="followup", *, persona_key="alpha", now=NOW, expected_revision=None):
+    async with chat_database.transaction() as db:
+        native = await db.get(ChatScope, scope_id)
+        assert native is not None
+        policy = await ensure_scope_policy(db, native, persona_key, now=now)
+    return await update_scope_policy(
+        scope_id, expected_revision=policy.revision if expected_revision is None else expected_revision,
+        participation=participation, persona_key=persona_key, now=now,
     )
-    active = await session_manager.get_active_session(native_scope.id)
-    if active is None:
-        active = await session_manager.create_session(native_scope.id, baseline, start_reason="initial")
-    turn = await session_manager.start_turn(
-        active,
-        trigger_message_id=f"real-message-{uuid4().hex}",
-        user_id=user,
-        user_name=user,
-        conversation_user_id=None,
-        fresh_context=False,
-    )
-    from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
-
-    recorder = AgentTurnRecorder()
-    recorder.record_user_input(json.dumps({"speaker": user, "content": text}), user_name=user, fresh_context=False)
-    recorder.record_assistant_output("I understand.")
-    await agent_events.persist_agent_events(turn.id, recorder.events)
-    await session_manager.finish_turn(turn.id, status="completed", final_text="I understand.")
-    async with database.factory() as db, db.begin():
-        row = await db.get(AgentTurn, turn.id)
-        row.created_at = (at - timedelta(seconds=1)).replace(tzinfo=None)
-        row.finished_at = at.replace(tzinfo=None)
-    return turn
-
-
-async def set_policy(
-    scope_id, participation="ambient", *, proactive_contact=True, persona_key="alpha", now=NOW,
-    expected_revision=None,
-):
-    """Explicit test setup through the same revision/claim fences, never legacy mode aliases."""
-    from plugins.llm_chat.companion.persistence import transaction, invalidate, naive, policy_snapshot
-    from plugins.llm_chat.companion.types import CompanionConflict
-
-    async with transaction() as db:
-        row = await db.get(ScopePolicy, scope_id)
-        revision = row.revision if row is not None else 0
-        if expected_revision is not None and expected_revision != revision:
-            raise CompanionConflict("Scope policy revision changed")
-        if row is None:
-            row = ScopePolicy(
-                scope_id=scope_id, participation=participation, proactive_contact=proactive_contact,
-                revision=1, persona_key=persona_key, context_revision=0,
-                next_review_at=naive(now) if proactive_contact else None, updated_at=naive(now),
-            )
-            db.add(row)
-        elif (row.participation, row.proactive_contact, row.persona_key) != (
-            participation, proactive_contact, persona_key
-        ):
-            await invalidate(db, row, naive(now), "policy_changed")
-            row.participation, row.proactive_contact, row.persona_key = participation, proactive_contact, persona_key
-            row.revision += 1
-            row.context_revision += 1
-            if proactive_contact and row.next_review_at is None:
-                row.next_review_at = naive(now)
-            row.updated_at = naive(now)
-        return policy_snapshot(row, scope_id)
-
-
-async def enable_member(
-    database, native_scope, *, user="alice-unified", platform_user="platform-alice", at=NOW - timedelta(minutes=10)
-):
-    await set_policy(native_scope.id, persona_key="alpha", now=at)
-    turn = await completed_turn(database, native_scope, user=user, at=at)
-    member = await store.record_chat(
-        native_scope.id,
-        "alpha",
-        user_id=user,
-        platform_user_id=platform_user,
-        display_name="Alice" if platform_user == "platform-alice" else "Bob",
-        turn_id=turn.id,
-        now=at,
-    )
-    assert member is not None
-    return member
-
-
-async def settled(worker):
-    await worker.claim_ready()
-    await asyncio.wait_for(worker.drain(), 5)
-    await asyncio.sleep(0)
-
-
-async def until(predicate, *, timeout=5):
-    async def await_predicate():
-        while not predicate():
-            await asyncio.sleep(0.001)
-
-    await asyncio.wait_for(await_predicate(), timeout)
 
 
 async def native_rows(database, model):

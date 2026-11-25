@@ -20,7 +20,7 @@ from ..models import AgentTurn, ContextSession
 from .projection import project, safe_text, utc_naive, receipt_projection, incoming_message_elements
 from ..agent_context import current_agent_access, current_agent_access_is_live
 from ..activity_changes import record_turn_change, record_activity_change
-from ..companion.persistence import session as database_session, transaction
+from ..db import session as database_session, transaction
 
 _LOGGER = log.wrapper("[llm_chat.journal]")
 
@@ -226,33 +226,6 @@ async def stamp_user_input_sources(recorder: Any, session: Any, *, session_facto
         return
     draft = recorder.events[-1]
     recorder.events[-1] = replace(draft, payload={**draft.payload, "journal_source": source})
-
-
-async def admission_sources(scope: Any, inputs: Any, *, session_factory: Any = None) -> list[dict[str, object]]:
-    sources = []
-    for item in inputs:
-        source = await capture_source(item.session, session_factory=session_factory)
-        captured: dict[str, object] = {"native_message_id": _native(item.session.event)}
-        if source is not None:
-            async with database_session(session_factory) as db:
-                row = (
-                    await db.execute(
-                        select(JournalMessage.id, JournalMessageVersion.id)
-                        .join(
-                            JournalMessageVersion,
-                            JournalMessageVersion.message_id == JournalMessage.id,
-                        )
-                        .where(
-                            JournalMessage.scope_id == scope.id,
-                            JournalMessage.message_ref == source["message_ref"],
-                            JournalMessageVersion.version == source["revision"],
-                        )
-                    )
-                ).one_or_none()
-                if row:
-                    captured.update(message_id=row[0], version_id=row[1])
-        sources.append(captured)
-    return sources
 
 
 async def link_persisted_sources(db: Any, turn_id: int, events: Any) -> None:

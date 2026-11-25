@@ -1,11 +1,23 @@
-"""Read-only common projection of current contact plans and retired review history."""
+"""Read-only projections of the retired reflection and contact archives."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
-from sqlalchemy import case, func, literal, select, union_all
+from sqlalchemy import case, func, column, select, table, literal, union_all
 
-from .companion.models import CompanionReview, ContactReview
+from .legacy_companion_models import CompanionMember, CompanionReview, CompanionContact, CompanionChatEvidence, ContactReview
+
+_ARCHIVE_TABLES = tuple(model.__tablename__ for model in (
+    CompanionReview, ContactReview, CompanionContact, CompanionMember, CompanionChatEvidence,
+))
+_SQLITE_SCHEMA = table("sqlite_master", column("name"), column("type"))
+
+
+async def archive_tables(db) -> frozenset[str]:
+    """Read archive availability without creating or migrating any table."""
+    return frozenset(await db.scalars(select(_SQLITE_SCHEMA.c.name).where(
+        _SQLITE_SCHEMA.c.type == "table", _SQLITE_SCHEMA.c.name.in_(_ARCHIVE_TABLES),
+    )))
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,7 +40,7 @@ class ReviewRecord:
     committed: bool
 
 
-def review_records():
+def review_records(tables: frozenset[str]):
     legacy = select(
         CompanionReview.lease_token.label("lease_token"), literal(None).label("committed_ref"),
         CompanionReview.scope_id, CompanionReview.persona_key,
@@ -49,7 +61,11 @@ def review_records():
         literal(False).label("legacy"),
         ((ContactReview.status == "completed") & ContactReview.committed_ref.is_not(None)).label("committed"),
     )
-    return union_all(legacy, current).subquery()
+    queries = [query for model, query in ((CompanionReview, legacy), (ContactReview, current))
+               if model.__tablename__ in tables]
+    if not queries:
+        return None
+    return (union_all(*queries) if len(queries) > 1 else queries[0]).subquery()
 
 
 def review_record(row) -> ReviewRecord | None:

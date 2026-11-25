@@ -123,17 +123,15 @@ def event_user_author(payload: Mapping[str, object], *, speaker_id: str, fallbac
 
 
 def project_event_user_content(
-    payload: Mapping[str, object], *, speaker_id: str, fallback_speaker: str, companion_history: bool = False
+    payload: Mapping[str, object], *, speaker_id: str, fallback_speaker: str
 ) -> str | None:
     content = payload.get("content")
     if not isinstance(content, str) or not content:
         return None
-    member, name = event_user_author(payload, speaker_id=speaker_id, fallback_speaker=fallback_speaker)
-    host_bound = "host_author" in payload
-    if not host_bound and not companion_history:
-        return attribute_stored_user_content(content, speaker_id=member, fallback_speaker=name)
-    author = payload.get("host_author")
-    if host_bound and (
+    if "host_author" not in payload:
+        return attribute_stored_user_content(content, speaker_id=speaker_id, fallback_speaker=fallback_speaker)
+    author = payload["host_author"]
+    if (
         not isinstance(author, Mapping)
         or type(author.get("version")) is not int
         or author.get("version") != 1
@@ -151,9 +149,8 @@ def project_event_user_content(
     if not isinstance(nested, dict) or "content" not in nested:
         nested = {"content": content}
     nested = cast(dict[str, object], companion_history_payload(nested))
-    # Unlike legacy inputs, companion event authors are exact host bindings.
-    if host_bound:
-        nested["speaker"] = name
+    name, member = author["display_name"] or "member", author["speaker_id"]
+    nested["speaker"] = name
     return json.dumps(
         attribute_user_payload(nested, speaker_id=member, fallback_speaker=name),
         ensure_ascii=False,

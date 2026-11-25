@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from .models import AgentEvent
 from .agent_events import load_event_payload, select_payload_path
 from .core.model_audit import _SECRET_KEY, _PRIVATE_KEY, ADMIN_ONLY_EVENT_TYPES
+from .core.user_turns import project_event_user_content
 
 _PUBLIC_ROOTS = frozenset({"arguments", "result", "content"})
 _AUDIT_FIELDS = frozenset(
@@ -19,6 +20,7 @@ _AUDIT_FIELDS = frozenset(
         "journal_source",
         "native_message_ids",
         "native_message_fingerprints",
+        "engaged_speakers",  # Retired participation control, not historical member input.
     }
 )
 
@@ -40,6 +42,11 @@ def model_readable_payload(event: AgentEvent, *, compact: bool = False) -> dict[
     if not event.model_visible or event.event_type in ADMIN_ONLY_EVENT_TYPES:
         return {}
     payload = load_event_payload(event)
+    if event.event_type == "user_input" and "host_author" in payload:
+        content = project_event_user_content(payload, speaker_id="", fallback_speaker="")
+        if content is None:
+            return {}
+        payload = {"content": content}
     readable: dict[str, object] = {}
     for key, value in payload.items():
         if key not in _PUBLIC_ROOTS:

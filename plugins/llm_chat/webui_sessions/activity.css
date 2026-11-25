@@ -56,7 +56,6 @@
 .companion-proposed-contact > strong, .companion-actual-contact > h4 { font-size: 12px; font-weight: 600; }
 .companion-contact-decision { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; font-size: 12px; }
 .companion-inspection .companion-contact { gap: 5px; padding-top: 7px; font-size: 12px; }
-.companion-inspection .partial-notice { margin-bottom: 0; padding: 5px 8px; }
 #native-body { display: grid; gap: 16px; }
 #native-body > button { justify-self: start; }
 #scope-review-history { margin-top: 16px; }
@@ -99,9 +98,7 @@
 .journal-full-message > .disclosure-content > p { margin: 0; }
 .journal-full-message > .disclosure-content > button { margin: 0; }
 .journal-message { min-width: 0; }
-.message-score { display: inline-block; padding: 0 5px; border: 1px solid var(--border); border-radius: 4px; color: var(--muted); background: var(--soft); font-size: 10px; line-height: 1.5; white-space: nowrap; }
-.message-score.is-admitted { color: var(--success); border-color: color-mix(in srgb, var(--success) 30%, transparent); background: var(--success-soft); }
-.message-score, .message-time { font-variant-numeric: tabular-nums; }
+.message-time { font-variant-numeric: tabular-nums; }
 .activity-question-state { display: grid; gap: 10px; min-width: 0; }
 .question-options { margin: 0; padding-left: 22px; overflow-wrap: anywhere; }
 .scope-page-controls { display: flex; align-items: center; gap: 3px; flex: 0 0 auto; }

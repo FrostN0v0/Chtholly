@@ -666,9 +666,10 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
     await initialize_product_store("pepe", session_factory=agent_store.session_factory)
 
     def reject_simulation(_connection, _cursor, statement, _parameters, _context, _many):
-        assert not any(table in statement.lower() for table in (
-            "chat_user_relations", "chat_user_affect", "chat_bot_state", "chat_companion_life",
-        )), "A real turn must not read or write retired simulation state"
+        assert not any(
+            name in statement.lower()
+            for name in ("chat_user_relations", "chat_user_affect", "chat_bot_state", "chat_companion_")
+        ), "A real turn must not read or write retired simulation state"
 
     event.listen(agent_store.engine.sync_engine, "before_cursor_execute", reject_simulation)
 
@@ -758,6 +759,10 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
             )
 
     started = await stored_events()
+    assert not any(event.event_type.startswith("companion_") for event in started)
+    policy = next(event for event in started if event.event_type == "scope_policy")
+    assert set(load_event_payload(policy)) == {"participation", "revision"}
+    assert "HOST_CONTACT_SNAPSHOT" not in prepared.system
     snapshots = [event for event in started if event.event_type == "context_snapshot"]
     assert len(snapshots) == 1
     captured = load_event_payload(snapshots[0])
@@ -968,6 +973,116 @@ async def test_steering_inputs_follow_complete_tool_batch_once(agent_store: Simp
     assert "private-" not in json.dumps(messages)
     handoff = await session_handoff._source_events(context_session, 20_000, scope_ref="scope-test")
     assert all(not item["type"].startswith("steer_") for item in handoff)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("purpose, trigger", [("companion", "autonomous"), ("companion_reflection", "reflection")])
+async def test_retired_origins_are_archived_without_entering_model_context(
+    agent_store: SimpleNamespace, purpose: str, trigger: str,
+) -> None:
+    scope, ordinary = await _scope_and_session()
+    with pytest.raises(ValueError, match="Unknown context session purpose"):
+        await session_manager.create_session(scope.id, _baseline(), start_reason="test", purpose=purpose)
+
+    async with agent_store.session_factory() as db:
+        legacy = ContextSession(scope_id=scope.id, sequence=2, purpose=purpose, status="closed")
+        db.add(legacy)
+        await db.flush()
+        retired = AgentTurn(
+            session_id=legacy.id, sequence=1, user_id="", user_name="", trigger_kind=trigger, status="completed"
+        )
+        db.add(retired)
+        await db.commit()
+
+    with pytest.raises(ValueError, match="Turn trigger must match"):
+        await session_manager.start_turn(
+            legacy, trigger_message_id="", user_id="", user_name="", conversation_user_id=None,
+            fresh_context=False, trigger_kind=trigger,
+        )
+    historical = AgentTurnRecorder()
+    historical.record_assistant_output("Retired host output")
+    await agent_events.persist_agent_events(retired.id, historical.events)
+    row = await session_manager.get_session_by_ref(legacy.session_ref, purpose=purpose)
+    assert row is not None and row.id == legacy.id
+    events = await agent_events.load_turn_events(retired.id)
+    assert load_event_payload(events[0])["content"] == "Retired host output"
+    retired_event = events[0]
+    await session_manager.pin_event(scope.id, retired_event.id, label="Retired contact", created_by_user_id="alice")
+    assert await session_handoff._source_events(legacy, 20_000, scope_ref=scope.scope_ref) == []
+
+    turn = await session_manager.start_turn(
+        ordinary, trigger_message_id="message-1", user_id="alice", user_name="Alice", conversation_user_id=None,
+        fresh_context=False,
+    )
+    recorder = AgentTurnRecorder()
+    recorder.append("user_input", payload={
+        "content": json.dumps({
+            "speaker": "Untrusted speaker", "content": "Actual past message",
+            "companion_participant_context": {"snapshot": "Retired snapshot"},
+        }),
+        "input_format": "structured_user_turn",
+        "host_author": {"version": 1, "user_id": "alice", "speaker_id": "m_alice", "display_name": "Alice"},
+    })
+    recorder.append("engagement_decision", payload={"content": "Retired scoring"}, model_visible=True)
+    recorder.record_assistant_output("Actual previous reply")
+    await agent_events.persist_agent_events(turn.id, recorder.events)
+    await session_manager.finish_turn(turn.id, status="completed", final_text="Actual previous reply")
+
+    selection = await context_builder.select_session_context(
+        ordinary, scope_ref=scope.scope_ref, current_user_id=None, system="system",
+        current_message={"role": "user", "content": "next"}, model_name="test-model", tool_parameters={},
+        max_input_tokens=100_000, output_reserve_tokens=1000, rollover_ratio=0.9, minimum_recent_turns=1,
+        inline_event_chars=512, fresh_context=False,
+    )
+    source = await session_handoff._source_events(ordinary, 20_000, scope_ref=scope.scope_ref)
+    assert json.loads(selection.messages[0]["content"])["speaker"] == source[0]["speaker"] == "Alice"
+    for projected in (selection.messages, source):
+        serialized = json.dumps(projected)
+        assert "Actual past message" in serialized and "Actual previous reply" in serialized
+        assert "Retired" not in serialized
+
+    legacy_user_input, legacy_scoring, _ = await agent_events.load_turn_events(turn.id)
+    for source_event, label in ((legacy_user_input, "Member message"), (legacy_scoring, "Retired score")):
+        await session_manager.pin_event(scope.id, source_event.id, label=label, created_by_user_id="alice")
+    raw_anchors = await session_manager.load_scope_anchors(scope.id)
+    assert {event.id for _, event in raw_anchors} == {retired_event.id, legacy_user_input.id, legacy_scoring.id}
+    safe_anchors = await session_manager.load_scope_anchors(scope.id, model_visible_only=True)
+    assert [event.id for _, event in safe_anchors] == [legacy_user_input.id]
+
+    raw_handoff = json.dumps({
+        "topic": "Retired contacts or scoring may be summarized here",
+        "anchors": [{"event_ref": retired_event.event_ref}],
+        "relevant_event_refs": [legacy_scoring.event_ref],
+    })
+    current = await session_manager.rollover_session(
+        scope, ordinary, _baseline(), reason="manual_rollover", handoff_json=raw_handoff
+    )
+    assert current.handoff_json == raw_handoff
+    assert await session_manager.load_model_handoff(current) == {}
+    next_turn = await session_manager.start_turn(
+        current, trigger_message_id="message-2", user_id="alice", user_name="Alice", conversation_user_id=None,
+        fresh_context=False,
+    )
+    grants = await context_builder.collect_context_read_grants(current, selection, raw_anchors, turn_id=next_turn.id)
+    assert {grant.event_ref for grant in grants} == {legacy_user_input.event_ref}
+    access = AgentAccessContext(
+        scope.id, current.id, next_turn.id, "alice",
+        allow_archived_sessions=True, allow_payload_delivery=True, allow_context_pin=True,
+    )
+    handoff_view = await agent_query.read_session_handoff_payload(access, current.session_ref)
+    assert handoff_view["handoff"] == {}
+    for event in (retired_event, legacy_scoring):
+        with pytest.raises(agent_query.AgentQueryError):
+            await agent_query.read_event_payload(access, event_ref=event.event_ref, path="content", max_chars=1000)
+        with pytest.raises(agent_query.AgentQueryError):
+            await agent_query.pin_context_payload(access, event_ref=event.event_ref, label="Not model context")
+    stored_message = await agent_query.read_event_payload(
+        access, event_ref=legacy_user_input.event_ref, path="content", max_chars=1000,
+    )
+    content = json.loads(stored_message["data"])
+    assert content["content"] == "Actual past message"
+    assert content["speaker"] == "Alice"
+    assert "companion_participant_context" not in content
 
 
 @pytest.mark.asyncio

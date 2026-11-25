@@ -9,10 +9,6 @@
   const MAX_OPEN = 12;
   const CONCURRENCY = 3;
   const KINDS = new Set(["message", "turn", "review", "reminder", "reminder_occurrence", "question"]);
-  const SCORE_STATUS = {
-    scored: "\u5df2\u8bc4\u5206", low_score: "\u4f4e\u4e8e\u9608\u503c", ineligible: "\u4e0d\u53c2\u4e0e\u8bc4\u5206",
-    unavailable: "\u8bc4\u5206\u4e0d\u53ef\u7528", refused: "\u8bc4\u5206\u670d\u52a1\u62d2\u7b54",
-  };
   const CALL_KINDS = new Set(["model", "tool", "model_attempt", "model_response"]);
   const CALL_STATUSES = new Set(["requested", "running", "pending", "succeeded", "failed", "cancelled", "rejected", "partial", "recorded", "not_recorded", "unknown"]);
   const READING_TOOL_DETAILS = new Set(["web_search", "generate_image", "edit_image"]);
@@ -246,7 +242,7 @@
     }
     async function review(scopeRef, reviewRef, signal, fresh = false) {
       return detail(`review:${scopeRef}:${reviewRef}`, async (signal) => {
-        const result = await request(`/scopes/${encodeURIComponent(scopeRef)}/companion/reviews/${encodeURIComponent(reviewRef)}`, { signal });
+        const result = await request(`/scopes/${encodeURIComponent(scopeRef)}/reviews/${encodeURIComponent(reviewRef)}`, { signal });
         return result.item;
       }, signal, fresh);
     }
@@ -357,11 +353,11 @@
     function metadata(item) {
       if (item.kind === "message") return item.message?.speaker?.name || "发言人未记录";
       if (item.kind === "question") return `等待用户确认 · ${item.question?.text || "问题未记录"}`;
-      if (item.kind === "review") return "复盘";
+      if (item.kind === "review") return "历史复盘";
       if (item.kind === "reminder") return `提醒计划 · ${item.reminder?.goal || ""}`;
       if (item.kind === "reminder_occurrence") return `提醒执行 #${item.occurrence?.sequence ?? "?"}`;
       if (item.relation === "reminder") return `提醒执行 · ${item.reminder?.goal || ""}`;
-      if (item.relation === "contact") return "主动联系";
+      if (item.relation === "contact") return "历史主动联系";
       return `模型轮次 #${item.turn?.sequence ?? "?"}`;
     }
     function firstUnread() {
@@ -456,16 +452,6 @@
       if (reminder.paused_reason) body.append(node("p", "partial-notice", reminder.paused_reason));
       if (reminder.source_turn_ref) body.append(button("查看创建轮次", () => hooks.evidence({ turn_ref: reminder.source_turn_ref, session_ref: item.session_ref })));
       return body;
-    }
-    function scoreBadge(decision) {
-      const known = typeof decision.score === "number" && Number.isFinite(decision.score);
-      const item = node("span", `message-score${known && decision.admitted ? " is-admitted" : ""}`, known ? `${decision.score}\u5206` : "\u2014");
-      item.dataset.decisionRef = decision.decision_ref || "";
-      const numeric = (value) => typeof value === "number" && Number.isFinite(value) ? String(value) : "\u672a\u8bb0\u5f55";
-      item.title = `${SCORE_STATUS[decision.status] || "\u8bc4\u5206\u672a\u8bb0\u5f55"}\n\u9608\u503c ${numeric(decision.threshold)} \u00b7 \u7f6e\u4fe1\u5ea6 ${numeric(decision.confidence)}\n${decision.batch_count ?? "?"} \u6761\u6d88\u606f\u7684\u5171\u540c\u8bc4\u5206`;
-      if (decision.fallback) item.title += "\n\u4e3b\u6a21\u578b\u56de\u9000\u5224\u5b9a";
-      item.setAttribute("aria-label", known ? `\u8bc4\u5206 ${decision.score}` : "\u8bc4\u5206\u672a\u8bb0\u5f55");
-      return item;
     }
     function renderFullMessage(record, message, textBody, setText) {
       const fold = disclosure("展开全文", "", "journal-full-message");
@@ -627,7 +613,6 @@
       if (message.edited) heading.append(node("span", "badge", "已编辑"));
       if (message.deleted) heading.append(node("span", "badge badge-danger", "已删除"));
       if (message.delivery === "legacy_unverified") heading.append(node("span", "badge", "历史摘要"));
-      for (const decision of message.decisions || []) heading.append(scoreBadge(decision));
       const bubble = node("div", "message-bubble");
       const expandable = !legacy && message.message_ref && message.content_truncated === true && message.content_available === true && !message.deleted;
       const display = { ...message, content: message.content_available === false ? "" : message.content, speaker: null, truncated: !expandable && message.content_truncated };
@@ -898,7 +883,7 @@
         else if (item.kind === "reminder_occurrence") {
           body.append(node("p", "partial-notice", item.recording_status === "invalid" ? "原生执行记录关联无效" : "本次执行未留存原生轮次记录"), badge(item.occurrence?.state), renderReminder(item));
         } else if (record.bundle || record.review) {
-          if (item.kind === "review" && record.review) body.append(renderReview(record.review, null, record.bundle));
+          if (item.kind === "review" && record.review) body.append(renderReview(record.review));
           else if (record.bundle) body.append(renderNative(record.bundle, { background: item.relation === "reminder" || item.relation === "contact", includeReview: false, destination: destination(item) }));
         } else if ((autoRead(record) || record.fold?.item.open) && !record.error) body.append(node("p", "activity-loading", record.pending ? "正在读取回复…" : "回复将在进入阅读区域后加载"));
         if (record.error) body.append(node("p", "error", record.error), button("重试读取", () => ensure(record, true)));
@@ -998,7 +983,8 @@
         const fold = disclosure(metadata(item), "", "record-card activity-disclosure");
         fold.item.dataset.detailKey = "activity-record";
         fold.summary.dataset.focusKey = `${item.key}:expand`;
-        fold.summary.append(badge(item.question?.status || item.review?.status || item.occurrence?.state || item.turn?.status || item.reminder?.status), node("span", "activity-record-time", date(item.review?.started_at || item.created_at)));
+        const reviewStatus = item.review?.status === "active" ? "archived_active" : item.review?.status;
+        fold.summary.append(badge(item.question?.status || reviewStatus || item.occurrence?.state || item.turn?.status || item.reminder?.status), node("span", "activity-record-time", date(item.review?.started_at || item.created_at)));
         record.fold = fold; record.body = fold.content; record.root.append(fold.item);
         fold.item.addEventListener("toggle", () => {
           if (fold.item.open) ensure(record).catch(showError);

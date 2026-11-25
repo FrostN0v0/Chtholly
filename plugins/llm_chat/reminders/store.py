@@ -19,7 +19,7 @@ from sqlalchemy import or_, func, text, exists, select, update
 from sqlalchemy.exc import IntegrityError
 from entari_plugin_database import get_session
 
-from ..models import ReminderTask, ReminderMutation, ReminderOccurrence, ReminderPreference
+from ..models import ReminderTask, ReminderMutation, ReminderOccurrence
 from .activity import record_reminder_change
 
 _claim_locks: dict[Any, asyncio.Lock] = {}
@@ -113,7 +113,7 @@ def _owner_clause(
     unified_user_id: str,
     platform_user_id: str | None = None,
 ):
-    clauses = [task.account_id == account_id, task.unified_user_id == unified_user_id]
+    clauses = [task.origin == "user", task.account_id == account_id, task.unified_user_id == unified_user_id]
     if platform is not None:
         clauses.append(task.platform == platform)
     if platform_user_id is not None:
@@ -158,7 +158,6 @@ async def create_task(
     goal: str,
     timezone_name: str = "UTC",
     mode: str = "once",
-    origin: str = "user",
     platform_user_id: str = "",
     source_scope_id: int | None = None,
     source_channel_id: str = "",
@@ -204,7 +203,6 @@ async def create_task(
     delivery_channel_id = _bounded(delivery_channel_id, 300, "delivery_channel_id")
     delivery_user_id = _bounded(delivery_user_id, 300, "delivery_user_id")
     mode = _bounded(mode, 32, "mode", required=True)
-    origin = _bounded(origin, 32, "origin", required=True)
 
     async with get_session() as db:
         if db.get_bind().dialect.name == "sqlite":
@@ -214,8 +212,8 @@ async def create_task(
             if not existing.task_ref:
                 raise ReminderConflict("create mutation has no task reference")
             task = await db.scalar(select(ReminderTask).where(ReminderTask.task_ref == existing.task_ref))
-            if task is None:
-                raise ReminderConflict("create mutation refers to a missing task")
+            if task is None or task.origin != "user":
+                raise ReminderConflict("create mutation does not refer to a delegated task")
             return task
 
         # The source execution reference is an additional stable idempotency
@@ -229,6 +227,8 @@ async def create_task(
                 )
             )
             if existing_task is not None:
+                if existing_task.origin != "user":
+                    raise ReminderConflict("execution belongs to a historical reminder")
                 db.add(
                     ReminderMutation(
                         operation_id=op,
@@ -252,6 +252,7 @@ async def create_task(
                 ReminderTask.platform == platform,
                 ReminderTask.account_id == account_id,
                 ReminderTask.unified_user_id == unified_user_id,
+                ReminderTask.origin == "user",
                 ReminderTask.status == "active",
             )
         )
@@ -269,7 +270,6 @@ async def create_task(
             delivery_channel_id=delivery_channel_id,
             delivery_user_id=delivery_user_id,
             dm_authorized=bool(dm_authorized),
-            origin=origin,
             mode=mode,
             goal=goal,
             background=background,
@@ -301,8 +301,8 @@ async def create_task(
             if mutation is None:
                 raise
             found = await db.scalar(select(ReminderTask).where(ReminderTask.task_ref == mutation.task_ref))
-            if found is None:
-                raise ReminderConflict("create mutation refers to a missing task")
+            if found is None or found.origin != "user":
+                raise ReminderConflict("create mutation does not refer to a delegated task")
             return found
         return task
 
@@ -326,6 +326,7 @@ async def expire_tasks() -> int:
         changed = await db.stream_scalars(
             update(ReminderTask)
             .where(
+                ReminderTask.origin == "user",
                 ReminderTask.status == "active",
                 ReminderTask.expires_at.is_not(None),
                 ReminderTask.expires_at <= now,
@@ -353,6 +354,7 @@ async def due_task_refs(*, platform: str, account_id: str, limit: int = 20) -> l
                     .where(
                         ReminderTask.platform == platform,
                         ReminderTask.account_id == account_id,
+                        ReminderTask.origin == "user",
                         ReminderTask.status == "active",
                         ReminderTask.due_at <= datetime.utcnow(),
                         or_(ReminderTask.expires_at.is_(None), ReminderTask.expires_at > datetime.utcnow()),
@@ -375,7 +377,7 @@ async def get_occurrence(claim: ReminderClaim) -> ReminderOccurrence | None:
 
 
 async def get_wakeup_history(task_ref: str) -> tuple[datetime, ...]:
-    """Read reached occurrence times for autonomous scheduling limits."""
+    """Read reached occurrence times for recurring-reminder limits."""
     async with get_session() as db:
         values = list(
             (
@@ -568,15 +570,6 @@ async def _mutate_task(
     async with get_session() as db:
         if db.get_bind().dialect.name == "sqlite":
             await db.execute(text("BEGIN IMMEDIATE"))
-        existing_mutation = await _mutation(db, op)
-        if existing_mutation is not None:
-            found = await db.scalar(select(ReminderTask).where(ReminderTask.task_ref == existing_mutation.task_ref))
-            if found is None:
-                raise ReminderConflict("mutation refers to a missing task")
-            if not _owner_matches(found, platform, account_id, unified_user_id, platform_user_id):
-                raise ReminderNotFound("task is not owned by this caller")
-            return found
-
         task = await _task_for_owner(
             db,
             task_ref,
@@ -587,6 +580,11 @@ async def _mutate_task(
         )
         if task is None:
             raise ReminderNotFound("task not found")
+        existing_mutation = await _mutation(db, op)
+        if existing_mutation is not None:
+            if existing_mutation.task_ref != task.task_ref:
+                raise ReminderConflict("mutation belongs to a different task")
+            return task
         effective_due = _utc_naive(due_at, "due_at") if due_at is not None else task.due_at
         effective_expiry = _utc_naive(expires_at, "expires_at") if expires_at is not None else task.expires_at
         if effective_expiry is not None and effective_expiry <= effective_due:
@@ -617,6 +615,7 @@ async def _mutate_task(
                     ReminderTask.platform == task.platform,
                     ReminderTask.account_id == account_id,
                     ReminderTask.unified_user_id == unified_user_id,
+                    ReminderTask.origin == "user",
                     ReminderTask.status == "active",
                 )
             )
@@ -695,15 +694,6 @@ async def _mutate_task(
         return found
 
 
-def _owner_matches(
-    task: ReminderTask, platform: str | None, account_id: str, unified_user_id: str, platform_user_id: str | None
-) -> bool:
-    return (
-        task.account_id == account_id
-        and task.unified_user_id == unified_user_id
-        and (platform is None or task.platform == platform)
-        and (platform_user_id is None or task.platform_user_id == platform_user_id)
-    )
 
 
 async def update_task(
@@ -813,69 +803,19 @@ async def resume_task(
     )
 
 
-async def set_preference(
-    *,
-    operation_id: str,
-    account_id: str,
-    unified_user_id: str,
-    enabled: bool,
-) -> ReminderPreference:
-    op = _operation_id(operation_id)
-    account_id = _bounded(account_id, 300, "account_id", required=True)
-    unified_user_id = _bounded(unified_user_id, 300, "unified_user_id", required=True)
-    async with get_session() as db:
-        mutation = await _mutation(db, op)
-        if mutation is not None:
-            pref = await db.get(ReminderPreference, (account_id, unified_user_id))
-            if pref is None:
-                raise ReminderConflict("preference mutation refers to a missing preference")
-            return pref
-        pref = await db.get(ReminderPreference, (account_id, unified_user_id))
-        if pref is None:
-            pref = ReminderPreference(account_id=account_id, unified_user_id=unified_user_id, enabled=bool(enabled))
-            db.add(pref)
-        else:
-            pref.enabled = bool(enabled)
-            pref.updated_at = datetime.utcnow()
-        db.add(
-            ReminderMutation(
-                operation_id=op,
-                task_ref=None,
-                action="preference",
-                revision=0,
-                outcome="enabled" if enabled else "disabled",
-            )
-        )
-        try:
-            await db.commit()
-        except IntegrityError:
-            await db.rollback()
-            mutation = await _mutation(db, op)
-            if mutation is None:
-                raise
-        return await db.get(ReminderPreference, (account_id, unified_user_id))
-
-
-async def get_preference(*, account_id: str, unified_user_id: str) -> ReminderPreference | None:
-    async with get_session() as db:
-        return await db.get(ReminderPreference, (account_id, unified_user_id))
-
-
 async def _recover_stale_in_session(db: Any, now: datetime) -> int:
-    rows = list(
-        (
-            await db.execute(
-                select(ReminderOccurrence).where(
-                    ReminderOccurrence.lease_deadline.is_not(None),
-                    ReminderOccurrence.lease_deadline < now,
-                    ReminderOccurrence.state.in_(CLAIM_STATES),
-                )
-            )
-        ).scalars()
+    rows = await db.execute(
+        select(ReminderOccurrence, ReminderTask)
+        .outerjoin(ReminderTask, ReminderTask.task_ref == ReminderOccurrence.task_ref)
+        .where(
+            ReminderOccurrence.lease_deadline.is_not(None),
+            ReminderOccurrence.lease_deadline < now,
+            ReminderOccurrence.state.in_(CLAIM_STATES),
+            or_(ReminderTask.id.is_(None), ReminderTask.origin == "user"),
+        )
     )
     recovered = 0
-    for occurrence in rows:
-        task = await db.scalar(select(ReminderTask).where(ReminderTask.task_ref == occurrence.task_ref))
+    for occurrence, task in rows:
         if task is None:
             occurrence.state = "unknown"
             occurrence.failure_reason = "task_missing"
@@ -952,6 +892,7 @@ async def try_claim_due(
             )
         )
         clauses = [
+            ReminderTask.origin == "user",
             ReminderTask.status == "active",
             ReminderTask.due_at <= now_naive,
             or_(ReminderTask.expires_at.is_(None), ReminderTask.expires_at > now_naive),

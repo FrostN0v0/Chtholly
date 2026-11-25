@@ -6,10 +6,10 @@ import re
 from typing import Any
 import asyncio
 from functools import partial
-from contextlib import suppress, nullcontext
+from contextlib import suppress
 
 from arclet.entari import At, Session, MessageCreatedEvent, plugin, plugin_config
-from arclet.letoderea import STOP, BLOCK, enter_if
+from arclet.letoderea import STOP, BLOCK
 from arclet.entari.config import EntariConfig
 from arclet.entari.filter import superusers
 from arclet.entari.logger import log
@@ -29,7 +29,7 @@ from utils.llm_model_core.snapshot import pin_main_model, main_model_scope
 
 from .config import LLMChatConfig
 from .identity import resolve_chat_identity, resolve_mentioned_participants
-from .steering import current_steering
+from .steering import SteeringState, current_steering
 from .generation import generate_chat_response
 from .core.errors import summarize_exception
 from .chat_context import (
@@ -47,11 +47,7 @@ from .reply_record import bind_reply_record
 from .steer_inputs import bind_steer_inputs
 from .tool_runtime import get_registered_tool_schemas
 from .channel_turns import steer_participant_turn, cancel_active_participant_turns
-from .memory.worker import (
-    cancel_pending_extractions,
-    schedule_memory_extraction,
-    schedule_participant_memory_extraction,
-)
+from .memory.worker import cancel_pending_extractions, schedule_memory_extraction
 from .reply_context import collect_reply_context
 from .delivery_audit import delivery_audit_scope, current_delivery_audit
 from .group_delivery import group_delivery_scope
@@ -60,7 +56,6 @@ from .forward_context import resolve_merged_forward_messages
 from .tools._delivery import send_with_delivery
 from .agent_turn_setup import PreparedAgentTurn, prepare_agent_turn
 from .agent_attachments import capture_user_input_images
-from .companion.runtime import record_companion_chat, interrupt_companion_for_input
 from .questions.runtime import close_question_runtime
 from .reaction_feedback import (
     ReactionFeedback,
@@ -69,9 +64,8 @@ from .reaction_feedback import (
     llm_chat_reaction_scope,
 )
 from .native_image_delivery import native_image_delivery_scope
-from .companion.participants import current_companion_participants
-from .companion.dialogue_control import dialogue_control_scope
-from .companion.dialogue_steering import DialogueSteeringState
+from .member_continuation import dialogue_control_scope, current_dialogue_control
+from .turn_lifecycle import settle_owned
 
 _LOGGER = log.wrapper("[llm_chat]")
 _CHAT_FAILURE_REPLY = "这次回复没有成功，请稍后重试。"
@@ -95,16 +89,6 @@ def _is_prefixed_command(text: str) -> bool:
     return bool(nickname and re.match(rf"^@?{re.escape(nickname)}[，,:\s]+", stripped))
 
 
-async def _should_handle_chat(
-    session: Session,
-    is_reply_me: bool = False,
-    is_notice_me: bool = False,
-) -> bool:
-    if _is_prefixed_command(session.elements.extract_plain_text()):
-        return False
-    return await _addressed_to_me(session, is_reply_me, is_notice_me)
-
-
 config = plugin_config(LLMChatConfig)
 plug = Plugin.current()
 
@@ -118,32 +102,9 @@ plugin.collect_disposes(close_chat_runtime)
 plugin.collect_disposes(cancel_pending_extractions)
 
 
-@plug.dispatch(MessageCreatedEvent).register(priority=825)
-async def on_question_answer(
-    session: Session,
-    ctx: Contexts,
-    is_reply_me: bool = False,
-    is_notice_me: bool = False,
-):
-    from .question_routing import try_resume_question
-
-    if _is_prefixed_command(session.elements.extract_plain_text()):
-        return None
-    directed = await _addressed_to_me(session, is_reply_me, is_notice_me)
-    if await try_resume_question(session, ctx, config=config, directed=directed):
-        return BLOCK
-    return None
-
-
-@plug.dispatch(MessageCreatedEvent).register(priority=900)
-@enter_if(_should_handle_chat)
 async def on_chat(session: Session, ctx: Contexts):
     if ctx.get("$llm_chat_member_admission") is None:
-        from .participation_admission import resolve_member_admission
-        admission = await resolve_member_admission(session, directed=True, config=config)
-        if admission is None:
-            return BLOCK
-        ctx["$llm_chat_member_admission"] = admission
+        return BLOCK
     return await _run_member_chat(session, ctx)
 
 
@@ -153,10 +114,9 @@ async def _run_member_chat(session: Session, ctx: Contexts):
     try:
         return await handle_chat_turn(session, ctx)
     finally:
-        if not getattr(state, "exchange_settled", False):
+        if state is None or not state.exchange_settled:
             admission = ctx.get("$llm_chat_member_admission")
             if admission is not None:
-                from .companion.internal import settle_owned
                 from .participant_exchanges import close_scope_exchanges
                 try:
                     await settle_owned(close_scope_exchanges(admission.policy.scope_id,
@@ -168,47 +128,34 @@ async def _run_member_chat(session: Session, ctx: Contexts):
 async def handle_chat_turn(
     session: Session,
     ctx: Contexts,
-    *,
-    quiet: bool = False,
-    turn_config: LLMChatConfig | None = None,
-    feedback: ReactionFeedback | None = None,
 ):
-    """Share native execution while companion admission remains scope-owned."""
+    """Run one admitted member message or verified question answer."""
     steering = current_steering()
-    if not isinstance(steering, DialogueSteeringState):
-        interrupt_companion_for_input(session)
-        from .companion.runtime import current_companion_service
-        runtime = current_companion_service()
-        if runtime is not None:
-            await runtime.settle_input_fence(session)
-    reaction = (
-        feedback if feedback is not None else (None if quiet else MessageReactionFeedback(session, _LOGGER.warning))
-    )
+    if steering is None or not steering.owns(session):
+        raise RuntimeError("Chat execution requires an admitted member owner")
+    if steering.closed:
+        raise asyncio.CancelledError("Member owner is no longer current")
+    reaction = MessageReactionFeedback(session, _LOGGER.warning)
     inputs = ImageInputs(warn=_LOGGER.warning)
     with (
-        group_delivery_scope(
-            session, scheduled_reminder=quiet, auto_reply=not isinstance(steering, DialogueSteeringState)
-        ),
-        delivery_audit_scope(session, _LOGGER.warning, scheduled_reminder=quiet),
-        llm_chat_reaction_scope(reaction) if reaction is not None else nullcontext(),
+        group_delivery_scope(session),
+        delivery_audit_scope(session, _LOGGER.warning),
+        llm_chat_reaction_scope(reaction),
         main_model_scope(),
         image_inputs_scope(inputs),
-        dialogue_control_scope() if not isinstance(steering, DialogueSteeringState) else nullcontext(),
+        dialogue_control_scope(),
     ):
         try:
-            if reaction is not None:
-                await reaction.set_stage("processing")
-            result = await _run_chat(session, ctx, reaction, turn_config=turn_config, allow_failure_reply=not quiet)
-            if reaction is not None and not reaction.terminal:
+            await reaction.set_stage("processing")
+            result = await _run_chat(session, ctx, reaction, steering)
+            if not reaction.terminal:
                 await reaction.finish("failed")
             return result
         except asyncio.CancelledError:
-            if reaction is not None:
-                await settle_reaction_update(reaction.clear_transient())
+            await settle_reaction_update(reaction.clear_transient())
             raise
         except Exception:
-            if reaction is not None:
-                await settle_reaction_update(reaction.finish("failed"))
+            await settle_reaction_update(reaction.finish("failed"))
             raise
         finally:
             close_task = asyncio.create_task(inputs.aclose())
@@ -222,12 +169,10 @@ async def handle_chat_turn(
 async def _run_chat(
     session: Session,
     ctx: Contexts,
-    reaction: ReactionFeedback | None,
-    *,
-    turn_config: LLMChatConfig | None = None,
-    allow_failure_reply: bool = True,
+    reaction: ReactionFeedback,
+    steering: SteeringState,
 ):
-    active_config = turn_config or config
+    active_config = config
     model_text = session.elements.extract_plain_text().strip()
     raw_user_text = model_text
     message_images = collect_message_images(session)
@@ -245,8 +190,7 @@ async def _run_chat(
         forwarded_messages = []
 
     if not model_text and not message_images and not forwarded_messages and reply_to is None:
-        if reaction is not None:
-            await reaction.finish("failed")
+        await reaction.finish("failed")
         return BLOCK
 
     try:
@@ -261,10 +205,8 @@ async def _run_chat(
         identity = await resolve_chat_identity(session)
     except Exception as exc:
         _LOGGER.warning(f"user identity resolve failed: {summarize_exception(exc)}")
-        if reaction is not None:
-            if allow_failure_reply:
-                await send_with_delivery(session, _CHAT_FAILURE_REPLY, None)
-            await reaction.finish("failed")
+        await send_with_delivery(session, _CHAT_FAILURE_REPLY, None)
+        await reaction.finish("failed")
         return BLOCK
     user_name = identity.display_name
     mentioned_participants = await resolve_mentioned_participants(session)
@@ -298,8 +240,7 @@ async def _run_chat(
         )
 
     if not content:
-        if reaction is not None:
-            await reaction.finish("failed")
+        await reaction.finish("failed")
         return BLOCK
     input_attachments = await capture_user_input_images(
         session,
@@ -325,53 +266,39 @@ async def _run_chat(
         is_operator=await _is_operator(session),
     )
     inputs.commit_input_audit()
-    steering = current_steering()
-    if steering is not None:
+    from .questions.runtime import current_question_resume
+    from .participant_exchanges import begin_exchange, settle_exchange
+
+    try:
+        if steering.closed or (steering.scope_policy is not None and steering.scope_policy != prepared.scope_policy):
+            raise asyncio.CancelledError("Member exchange policy changed before generation")
         steering.scope_policy = prepared.scope_policy
         bind_steer_inputs(steering, prepared, active_config, session, model_name=model_name, warn=_LOGGER.warning)
-    if steering is not None and not isinstance(steering, DialogueSteeringState):
-        from .questions.runtime import current_question_resume
-        from .companion.internal import settle_owned
-        from .participant_exchanges import begin_exchange, settle_exchange
-        try:
-            if current_question_resume() is None and prepared.lifecycle.agent_turn_id is not None:
-                prepared.lifecycle.exchange_claim = await settle_owned(begin_exchange(
-                    prepared.scope_policy, str(session.user.id), prepared.lifecycle.agent_turn_id))
-                task = asyncio.current_task()
-                if prepared.lifecycle.exchange_claim is None or (task is not None and task.cancelling()):
-                    raise asyncio.CancelledError("Member exchange policy changed before generation")
-        except BaseException as exc:
-            terminal = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-            if prepared.lifecycle.exchange_claim is not None:
-                await settle_owned(settle_exchange(prepared.lifecycle.exchange_claim, status=terminal,
-                    confirmed=0, attempts=0, continuation="end"))
-            await settle_owned(prepared.lifecycle.preserve_and_rollback())
-            await settle_owned(prepared.lifecycle.finalize_agent_turn(terminal))
-            raise
-    if isinstance(steering, DialogueSteeringState):
-        from .companion.internal import settle_owned
-
-        try:
-            await steering.prepare_first_request(prepared)
-        except BaseException as exc:
-            await settle_owned(prepared.lifecycle.preserve_and_rollback())
-            await settle_owned(
-                prepared.lifecycle.finalize_agent_turn(
-                    "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
-                )
+        if current_question_resume() is None and prepared.lifecycle.agent_turn_id is not None:
+            prepared.lifecycle.exchange_claim = await settle_owned(
+                begin_exchange(prepared.scope_policy, str(session.user.id), prepared.lifecycle.agent_turn_id)
             )
-            raise
-    status = await run_prepared_agent_turn(
+            task = asyncio.current_task()
+            if prepared.lifecycle.exchange_claim is None or steering.closed or (task is not None and task.cancelling()):
+                raise asyncio.CancelledError("Member exchange policy changed before generation")
+    except BaseException as exc:
+        terminal = "cancelled" if isinstance(exc, asyncio.CancelledError) else "failed"
+        if prepared.lifecycle.exchange_claim is not None:
+            await settle_owned(
+                settle_exchange(prepared.lifecycle.exchange_claim, status=terminal,
+                                confirmed=0, attempts=0, continuation="end")
+            )
+        await settle_owned(prepared.lifecycle.preserve_and_rollback())
+        await settle_owned(prepared.lifecycle.finalize_agent_turn(terminal))
+        raise
+    await run_prepared_agent_turn(
         session,
         ctx,
         prepared,
         model_name=model_name,
         turn_config=active_config,
         reaction=reaction,
-        allow_failure_reply=allow_failure_reply,
     )
-    if isinstance(steering, DialogueSteeringState):
-        steering.status = status
     return BLOCK
 
 
@@ -383,9 +310,8 @@ async def run_prepared_agent_turn(
     model_name: str | None,
     reaction: ReactionFeedback | None = None,
     turn_config: LLMChatConfig | None = None,
-    allow_failure_reply: bool = True,
 ) -> str:
-    """Run and finalize a prepared chat or scheduled turn; settlement belongs to the caller."""
+    """Run and finalize a prepared member turn or a claimed reminder."""
     active_config = turn_config or config
     user_id = prepared.agent_access.user_id
     channel_id = session.channel.id
@@ -450,7 +376,7 @@ async def run_prepared_agent_turn(
                 if reaction is not None:
                     await reaction.finish("partial" if delivery_state.confirmed_deliveries else "failed")
                 return "partial" if delivery_state.confirmed_deliveries else "failed"
-            if reaction is None or not allow_failure_reply:
+            if reaction is None:
                 await turn.preserve_and_rollback()
                 return "failed"
             failure_reply = _MEDIA_FAILURE_REPLY if media_requested else _CHAT_FAILURE_REPLY
@@ -484,71 +410,38 @@ async def run_prepared_agent_turn(
         async def finalize_with_delivery_audit() -> None:
             if delivery_audit is not None:
                 await delivery_audit.drain()
-            participants = current_companion_participants()
-            if participants is not None:
-                agent_events.append(
-                    "companion_participation",
-                    payload=participants.participation_payload(confirmed=bool(delivery_state.confirmed_deliveries)),
-                    model_visible=False,
-                )
             await turn.finalize_agent_turn(turn_status)
-            from .participant_exchanges import begin_exchange, settle_exchange
-            from .companion.dialogue_control import current_dialogue_control
+            from .participant_exchanges import settle_exchange
+
             control = current_dialogue_control()
-            continuation = control.decision.action if control is not None else "listen"
-            claim = getattr(turn, "exchange_claim", None)
+            continuation = control.continuation if control is not None else "listen"
+            claim = turn.exchange_claim
             if claim is not None:
                 await settle_exchange(claim, status=turn_status, confirmed=delivery_state.confirmed_deliveries,
                     attempts=delivery_state.delivery_attempts, continuation=continuation)
                 steering = current_steering()
                 if steering is not None:
                     steering.exchange_settled = True
-            elif (isinstance(current_steering(), DialogueSteeringState) and participants is not None
-                  and turn_status == "completed" and continuation == "listen"
-                  and delivery_state.confirmed_deliveries > 0
-                  and delivery_state.delivery_attempts == delivery_state.confirmed_deliveries):
-                for member_session, _identity in participants.engaged_members():
-                    member_claim = await begin_exchange(
-                        prepared.scope_policy, str(member_session.user.id), turn.agent_turn_id
-                    )
-                    if member_claim is not None:
-                        await settle_exchange(member_claim, status=turn_status,
-                            confirmed=delivery_state.confirmed_deliveries, attempts=delivery_state.delivery_attempts)
             if (
-                (
-                    agent_access.trigger_kind == "message"
-                    or (participants is not None and participants.evidence_members())
-                )
+                agent_access.trigger_kind == "message"
                 and turn_status in {"completed", "silent", "declined"}
                 and turn.agent_turn_id is not None
             ):
-                if participants is not None:
-                    schedule_participant_memory_extraction(
-                        active_config,
-                        turn_id=turn.agent_turn_id,
-                        persona_prompt=prepared.persona.prompt,
-                        warn=_LOGGER.warning,
-                    )
-                else:
-                    schedule_memory_extraction(
-                        active_config,
-                        turn_id=turn.agent_turn_id,
-                        user_id=user_id,
-                        channel_id=channel_id,
-                        persona_prompt=prepared.persona.prompt,
-                        warn=_LOGGER.warning,
-                    )
-                try:
-                    await record_companion_chat(session, prepared)
-                except Exception as exc:
-                    _LOGGER.warning(f"companion chat observation failed: {type(exc).__name__}")
+                schedule_memory_extraction(
+                    active_config,
+                    turn_id=turn.agent_turn_id,
+                    user_id=user_id,
+                    channel_id=channel_id,
+                    persona_prompt=prepared.persona.prompt,
+                    warn=_LOGGER.warning,
+                )
 
         finalize_task = asyncio.create_task(finalize_with_delivery_audit())
         try:
             await asyncio.shield(finalize_task)
         except asyncio.CancelledError:
             with suppress(asyncio.CancelledError):
-                await finalize_task
+                await settle_owned(finalize_task)
             raise
 
 

@@ -517,7 +517,7 @@ test("visible rounds are readable without an expand action while archived review
   const review = { kind: "review", key: "review:r", scope_ref: "scope", session_ref: "ordinary", created_at: "2026-10-28T00:00:01Z", review: { review_ref: "r", status: "completed" } };
   const reminder = { ...activityTurn("scheduled", "2026-10-28T00:00:02Z", "reminder"), reminder: { goal: "remember", delivery: "dm", status: "active", destination: { type: "dm", platform_user_id: "user", is_source_scope: false } } };
   const uiFeed = activityPage(ui, { request(path) {
-    if (path.includes("/companion/reviews/")) return { item: { review_ref: "r", native_turn: { turn_ref: "reflection" } } };
+    if (path.includes("/reviews/")) return { item: { review_ref: "r", native_turn: { turn_ref: "reflection" } } };
     return { items: [activityTurn("first"), review, reminder], next_cursor: null };
   }, fetchTurn: async (ref) => nativeBundle(ref, ref === "reflection" ? "companion_reflection" : ref === "scheduled" ? "reminder" : "chat") });
   await uiFeed.controller.open(uiFeed.target, { session_ref: "ordinary" }); await flush();
@@ -526,7 +526,7 @@ test("visible rounds are readable without an expand action while archived review
   assert.deepEqual(uiFeed.nativeCalls.sort(), ["first", "scheduled"]);
   uiFeed.target.querySelector(".model-record").open = true;
   assert.match(uiFeed.target.querySelector(".model-record").textContent, /generated/);
-  assert.equal(uiFeed.calls.some((path) => path.includes("/companion/reviews/")), false);
+  assert.equal(uiFeed.calls.some((path) => path.includes("/reviews/")), false);
   const reviewDetails = uiFeed.target.querySelector(".activity-review details");
   reviewDetails.open = true; reviewDetails.dispatchEvent(new Event("toggle")); await flush();
   assert.match(reviewDetails.textContent, /review detail r/);
@@ -540,7 +540,7 @@ test("visible rounds are readable without an expand action while archived review
 
 test("a conversation opened while hidden loads when it becomes visible", async () => {
   const ui = page();
-  const feed = activityPage(ui, { items: [journalMessage("foreground", 75)] });
+  const feed = activityPage(ui, { items: [journalMessage("foreground")] });
   ui.document.hidden = true;
   await feed.controller.open(feed.target, { session_ref: "ordinary" });
   assert.equal(feed.calls.length, 0);
@@ -850,19 +850,18 @@ test("expanded review contains only a concise conclusion, contact outcome, commi
   assert.doesNotMatch(review.textContent, /RAW_|life_version|1\. |2\. |3\. /);
 });
 
-test("review preserves explicit unknown and missing outcomes without disabled source buttons or invented zero receipts", () => {
+test("review renders recorded outcomes without implying an active workflow or inventing receipts", () => {
   const ui = page();
-  const review = ui.panel.review({ review_ref: "missing", status: "unknown", contacts_truncated: true,
+  const review = ui.panel.review({ review_ref: "missing", status: "active", contacts_truncated: true,
     contacts: [{ attempt_ref: "unknown", status: "unknown", confirmed_count: null }] });
-  assert.match(review.textContent, /\u672a\u77e5/);
-  assert.match(review.textContent, /\u672a\u8bb0\u5f55/);
-  assert.match(review.textContent, /\u539f\u751f\u8f6e\u6b21\u672a\u5173\u8054/);
-  assert.ok(review.querySelectorAll(".partial-notice").length >= 3);
+  assert.match(review.textContent, /归档时未完结/);
+  assert.match(review.textContent, /结果未知/);
+  assert.doesNotMatch(review.textContent, /进行中|未记录|截断/);
   assert.equal(review.querySelectorAll("button").length, 0);
   assert.equal(review.querySelector(".companion-contact-outcome"), null);
   const fallback = ui.panel.review(null, { decision_summary: "Captured conclusion" });
-  assert.match(fallback.textContent, /\u72ec\u7acb\u590d\u76d8\u8bb0\u5f55\u7f3a\u5931/);
-  assert.match(fallback.querySelector(".companion-transaction").textContent, /\u672a\u8bb0\u5f55/);
+  assert.match(fallback.textContent, /Captured conclusion/);
+  assert.equal(fallback.querySelector(".companion-transaction"), null);
 });
 
 test("conversation suppresses only successful send calls matched to displayed confirmed deliveries", () => {
@@ -938,23 +937,19 @@ test("review native action opens model and tool calls rather than revealing its 
   assert.deepEqual(opened, ["native-review-turn"]);
 });
 
-function journalMessage(ref, score = null, extra = {}) {
+function journalMessage(ref, extra = {}) {
   return { kind: "message", key: `message:${ref}`, revision: 1, scope_ref: "scope", session_ref: "ordinary", created_at: "2026-10-28T00:00:00Z",
     message: { message_ref: ref, direction: "incoming", speaker: { name: "Alice", role: "participant" }, content: `ordinary ${ref}`, content_available: true, content_truncated: false,
-      decisions: [{ decision_ref: `batch:${ref}`, status: "low_score", score, threshold: 0.5, confidence: null, admitted: false, batch_count: 2 }], ...extra } };
+      ...extra } };
 }
 
-test("ordinary low-score messages remain visible and null scores never become zero", async () => {
+test("ordinary messages remain visible without a model turn or scoring badges", async () => {
   const ui = page();
-  const feed = activityPage(ui, { items: [journalMessage("zero", 0), journalMessage("missing", null)] });
+  const feed = activityPage(ui, { items: [journalMessage("first"), journalMessage("second")] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
-  const cards = feed.target.querySelectorAll(".message-score");
-  assert.equal(cards.length, 2);
-  const zero = cards.find((item) => item.dataset.decisionRef === "batch:zero");
-  const missing = cards.find((item) => item.dataset.decisionRef === "batch:missing");
-  assert.equal(Number.parseFloat(zero.textContent), 0);
-  assert.ok(Number.isNaN(Number.parseFloat(missing.textContent)));
-  assert.match(feed.target.textContent, /ordinary zero/);
+  assert.equal(feed.target.querySelectorAll(".message-score").length, 0);
+  assert.match(feed.target.textContent, /ordinary first/);
+  assert.match(feed.target.textContent, /ordinary second/);
   assert.equal(feed.nativeCalls.length, 0);
   assert.equal(feed.calls.filter((path) => path.includes("/messages/")).length, 0);
 });
@@ -963,7 +958,7 @@ test("visible long text replaces only its preview and keeps images, focus and ca
   const ui = page();
   const prefix = "Preview prefix " + "x".repeat(785);
   const fullText = `${prefix}\n\n[图片 1] Full-text tail`;
-  const preview = journalMessage("long", null, {
+  const preview = journalMessage("long", {
     source_revision: 1, content: prefix, content_truncated: true, content_chars: fullText.length,
     images: [{ index: 0, loadable: true }], reply_to: { speaker: "Bob", content: "Quoted reply" },
   });
@@ -1115,7 +1110,7 @@ test("visible journal images load exact revisions without an explicit click and 
     assert.equal(options.responseType, "blob"); downloads.push(path);
     return pngBlob();
   });
-  const feed = activityPage(ui, { view: "conversation", items: [journalMessage("private-image", null, { source_revision: 3, images: [{ index: 0, loadable: true }] })] });
+  const feed = activityPage(ui, { view: "conversation", items: [journalMessage("private-image", { source_revision: 3, images: [{ index: 0, loadable: true }] })] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   assert.deepEqual(downloads, []);
   const image = feed.target.querySelector(".journal-images button");
@@ -1141,7 +1136,7 @@ test("outgoing image origins travel with their own image, not the previous searc
     { index: 1, loadable: true, origin: { kind: "web", site: "lake.example", prompt: "wrong field" } },
     { index: 2, loadable: true },
   ];
-  const feed = activityPage(ui, { view: "conversation", items: [turn, journalMessage("postcards", null, {
+  const feed = activityPage(ui, { view: "conversation", items: [turn, journalMessage("postcards", {
     source_revision: 2, direction: "outgoing", content: "Drawing [Image] Photo [Image] Old [Image]", image_count: 3, images,
   })] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
@@ -1210,9 +1205,9 @@ test("partial outgoing coverage filters exact delivery refs in both conversation
 
 test("ID-only outgoing receipts never borrow native request text as per-receipt content", async () => {
   const ui = page();
-  const feed = activityPage(ui, { items: [journalMessage("receipt-only", null, {
+  const feed = activityPage(ui, { items: [journalMessage("receipt-only", {
     direction: "outgoing", speaker: { name: "Bot", role: "assistant" }, content_available: false,
-    content: "Never copy a delivery request into this receipt", decisions: [],
+    content: "Never copy a delivery request into this receipt",
   })] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   const message = feed.target.querySelector(".journal-message");
@@ -1362,7 +1357,7 @@ test("filtered sessions locate exact legacy events and open only the requested j
   assert.equal(calls.some((path) => path.includes("/bundle") || path.includes("/messages/")), false);
   const result = ui.document.getElementById("turn-list").querySelector("button");
   match = { message_ref: "recent", content: "Actual revised journal match" };
-  recent = { ...journalMessage("recent", null, { content: match.content }), revision: 2 };
+  recent = { ...journalMessage("recent", { content: match.content }), revision: 2 };
   ui.advanceTime(60000); await ui.panel.pollActivity();
   assert.equal(ui.document.getElementById("turn-list").querySelector("button"), result);
   assert.match(result.textContent, /Actual revised journal match/);
@@ -1420,7 +1415,7 @@ test("switching sessions aborts stale reads without borrowing the receive-sessio
   const feed = activityPage(ui, { view: "conversation", request(path, { signal }) {
     if (path.includes("/sessions/old/")) { oldSignal = signal; return new Promise((resolve) => { resolveOld = resolve; }); }
     if (path.includes("/messages/linked")) return { item: { ...journalMessage("linked").message, content: "Full linked message", content_truncated: false } };
-    return { items: [{ ...journalMessage("linked", null, { content_truncated: true }), session_ref: "receive-session" }], change_cursor: "new:1" };
+    return { items: [{ ...journalMessage("linked", { content_truncated: true }), session_ref: "receive-session" }], change_cursor: "new:1" };
   } });
   const old = feed.controller.open(feed.target, { session_ref: "old" }); await flush();
   await feed.controller.open(feed.target, { session_ref: "selected" }); await flush();
@@ -1559,12 +1554,12 @@ test("late authentication failures do not restore the previous scope selection",
 test("short, deleted or unavailable bodies do not fetch and authorized quote images are independent", async () => {
   const ui = page();
   const items = [
-    journalMessage("short", null, { source_revision: 3, content: "Short quoted text [图片1]", images: [{ index: 0, loadable: true }, { index: 1, loadable: false }] }),
-    journalMessage("photo", null, { content: "", source_revision: 1, images: [{ index: 0, loadable: true }] }),
-    { ...journalMessage("reply", null, { reply_to_message_ref: "short" }), session_ref: "receive-session" },
-    journalMessage("edited", null, { edited: true }),
-    journalMessage("deleted", null, { deleted: true, content_truncated: true }),
-    journalMessage("unretained", null, { content_available: false, content_truncated: true, content: "Internal receipt marker" }),
+    journalMessage("short", { source_revision: 3, content: "Short quoted text [图片1]", images: [{ index: 0, loadable: true }, { index: 1, loadable: false }] }),
+    journalMessage("photo", { content: "", source_revision: 1, images: [{ index: 0, loadable: true }] }),
+    { ...journalMessage("reply", { reply_to_message_ref: "short" }), session_ref: "receive-session" },
+    journalMessage("edited", { edited: true }),
+    journalMessage("deleted", { deleted: true, content_truncated: true }),
+    journalMessage("unretained", { content_available: false, content_truncated: true, content: "Internal receipt marker" }),
   ];
   const downloads = [];
   ui.panel.configureRequest(async (path) => { downloads.push(path); return pngBlob(); });
@@ -1620,9 +1615,9 @@ test("captured native replies and forwards are readable immediately with their s
 
 test("target revisions clear hydrated quotes and deleted or denied quotes never display retained bodies", async () => {
   const ui = page();
-  let target = journalMessage("quoted", null, { source_revision: 1, content: "Old quoted text" });
-  const reply = journalMessage("replier", null, { reply_to_message_ref: "quoted" });
-  const denied = journalMessage("denied-reply", null, { reply_to_message_ref: "denied" });
+  let target = journalMessage("quoted", { source_revision: 1, content: "Old quoted text" });
+  const reply = journalMessage("replier", { reply_to_message_ref: "quoted" });
+  const denied = journalMessage("denied-reply", { reply_to_message_ref: "denied" });
   const feed = activityPage(ui, { view: "conversation", request(path) {
     if (path.includes("/messages/denied")) throw new Error("Access denied");
     if (path.includes("/messages/quoted")) return { item: { message: target.message } };
@@ -1648,7 +1643,7 @@ test("target revisions clear hydrated quotes and deleted or denied quotes never 
 test("full-text reads cancel offscreen and when hidden, reject stale source revisions and retry locally", async () => {
   const ui = page();
   const pending = [];
-  let row = journalMessage("changing-text", null, { source_revision: 1, content_truncated: true });
+  let row = journalMessage("changing-text", { source_revision: 1, content_truncated: true });
   const feed = activityPage(ui, { view: "conversation", request(path, { signal }) {
     if (path.includes("/messages/")) return new Promise((resolve) => pending.push({ signal, resolve }));
     return { items: [row, journalMessage("unchanged")] };
@@ -1691,8 +1686,8 @@ test("revoked or unversioned journal images never borrow native audit attachment
   const ui = page(); const downloads = [];
   ui.panel.configureRequest(async (path) => { downloads.push(path); throw new Error("Unexpected image read"); });
   const feed = activityPage(ui, { items: [
-    journalMessage("revoked", null, { source_revision: 4, images: [{ index: 0, loadable: false, url: `/api/llm-chat/sessions/events/input/attachments/input_${"a".repeat(32)}` }] }),
-    journalMessage("unversioned", null, { images: [{ index: 0, loadable: true }] }),
+    journalMessage("revoked", { source_revision: 4, images: [{ index: 0, loadable: false, url: `/api/llm-chat/sessions/events/input/attachments/input_${"a".repeat(32)}` }] }),
+    journalMessage("unversioned", { images: [{ index: 0, loadable: true }] }),
   ] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   assert.equal(feed.target.querySelectorAll(".journal-images button").length, 0);
@@ -1703,7 +1698,7 @@ test("indexed native images retain their own event attachment path", async () =>
   const ui = page(); const downloads = [];
   const attachment = `input_${"a".repeat(32)}`;
   ui.panel.configureRequest(async (path, options) => { assert.equal(options.responseType, "blob"); downloads.push(path); return pngBlob(); });
-  const feed = activityPage(ui, { items: [journalMessage("legacy-indexed", null, {
+  const feed = activityPage(ui, { items: [journalMessage("legacy-indexed", {
     event_ref: "native-input", images: [{ event_ref: "native-input", index: 1, mime: "image/png", name: "Original image",
       url: `https://manage.example/api/llm-chat/sessions/events/native-input/attachments/${attachment}` }],
   })] });
@@ -1715,7 +1710,7 @@ test("indexed native images retain their own event attachment path", async () =>
 test("closing zoom leaves the visible thumbnail intact without downloading it again", async () => {
   const ui = page(); const downloads = [];
   ui.panel.configureRequest(async (path) => { downloads.push(path); return pngBlob(); });
-  const feed = activityPage(ui, { items: [journalMessage("close", null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+  const feed = activityPage(ui, { items: [journalMessage("close", { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   const thumb = feed.target.querySelector(".journal-images button");
   ui.visibility(thumb, true); await flush();
@@ -1737,7 +1732,7 @@ test("message revisions discard the old preview and never reuse its Blob for the
   let revision = 1;
   ui.panel.configureRequest(async (path) => { downloads.push(path); return pngBlob(); });
   const feed = activityPage(ui, { request() {
-    return { items: [{ ...journalMessage("changing-image", null, { source_revision: revision, images: [{ index: 0, loadable: revision < 3 }] }), revision }], change_cursor: `image:${revision}` };
+    return { items: [{ ...journalMessage("changing-image", { source_revision: revision, images: [{ index: 0, loadable: revision < 3 }] }), revision }], change_cursor: `image:${revision}` };
   } });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   const first = feed.target.querySelector(".journal-images button");
@@ -1760,7 +1755,7 @@ test("offscreen and detached thumbnails abort reads and discard late image bytes
   for (const detach of [false, true]) {
     const ui = page(); let resolveImage, imageSignal;
     ui.panel.configureRequest((_path, { signal }) => { imageSignal = signal; return new Promise((resolve) => { resolveImage = resolve; }); });
-    const feed = activityPage(ui, { items: [journalMessage("pending", null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+    const feed = activityPage(ui, { items: [journalMessage("pending", { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
     await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
     const thumb = feed.target.querySelector(".journal-images button");
     ui.visibility(thumb, true); await flush();
@@ -1777,7 +1772,7 @@ test("offscreen and detached thumbnails abort reads and discard late image bytes
 test("image reads stay bounded and hiding the page cancels both active and queued work", async () => {
   const ui = page(); const pending = [];
   ui.panel.configureRequest((_path, { signal }) => new Promise((resolve) => { pending.push({ signal, resolve }); }));
-  const feed = activityPage(ui, { items: [journalMessage("many", null, { source_revision: 2, images: Array.from({ length: 8 }, (_, index) => ({ index, loadable: true })) })] });
+  const feed = activityPage(ui, { items: [journalMessage("many", { source_revision: 2, images: Array.from({ length: 8 }, (_, index) => ({ index, loadable: true })) })] });
   await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
   for (const thumb of feed.target.querySelectorAll(".journal-images button")) ui.visibility(thumb, true);
   await flush();
@@ -1795,7 +1790,7 @@ test("refreshing or leaving a session releases displayed image URLs", async () =
     const ui = page();
     ui.panel.showWorkspace();
     ui.panel.configureRequest(async (_path, options = {}) => options.responseType === "blob" ? pngBlob() : { items: [] });
-    const feed = activityPage(ui, { items: [journalMessage(action, null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+    const feed = activityPage(ui, { items: [journalMessage(action, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
     await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
     const thumb = feed.target.querySelector(".journal-images button"); ui.visibility(thumb, true); await flush();
     const source = thumb.querySelector("img").src;
@@ -1834,7 +1829,7 @@ test("image authentication errors and invalid responses never create a usable pr
       if (response === "denied") throw new Error("Authentication required");
       return new Blob(["not an image"], { type: "image/png" });
     });
-    const feed = activityPage(ui, { items: [journalMessage(response, null, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
+    const feed = activityPage(ui, { items: [journalMessage(response, { source_revision: 1, images: [{ index: 0, loadable: true }] })] });
     await feed.controller.open(feed.target, { session_ref: "ordinary" }); await flush();
     const thumb = feed.target.querySelector(".journal-images button");
     ui.visibility(thumb, true); await flush();
@@ -1849,7 +1844,7 @@ test("scope settings preserve inheritance, require CAS, and keep conflicts visib
   const ui = page();
   const target = new ui.Element("section"); ui.document.body.append(target);
   const owner = { scope_ref: "scope" }, calls = [];
-  const original = { persona_key: "alpha", persona_inherited: true, personas: [{ key: "alpha", name: "Alpha" }], participation: "followup", proactive_contact: false, etag: '"revision:1"', channel_kind: "text" };
+  const original = { persona_key: "alpha", persona_inherited: true, personas: [{ key: "alpha", name: "Alpha" }], participation: "followup", etag: '"revision:1"', channel_kind: "text" };
   let conflict = false, saved = 0;
   const editor = ui.settings.create({ ...ui.panel.hooks, async request(path, options = {}) {
     calls.push({ path, options });
@@ -1858,11 +1853,13 @@ test("scope settings preserve inheritance, require CAS, and keep conflicts visib
     return { item: { ...original, participation: "directed", etag: '"revision:2"' } };
   }, saved() { ++saved; } });
   await editor.open(target, owner);
+  assert.deepEqual(target.querySelectorAll("select")[1].querySelectorAll("option").map((option) => option.value), ["directed", "followup"]);
+  assert.equal(target.querySelector("input"), null);
   target.querySelectorAll("select")[1].value = "directed";
   await click(target.querySelectorAll("button").find((item) => item.textContent === "保存频道设置"));
   assert.equal(calls[1].options.method, "PUT");
   assert.equal(calls[1].options.headers["If-Match"], original.etag);
-  assert.equal(Object.hasOwn(JSON.parse(calls[1].options.body), "persona_key"), false);
+  assert.deepEqual(JSON.parse(calls[1].options.body), { participation: "directed" });
   assert.equal(saved, 1);
   assert.match(target.textContent, /频道设置已保存/);
   conflict = true;
@@ -1876,7 +1873,7 @@ test("scope settings preserve inheritance, require CAS, and keep conflicts visib
 test("late scope settings reads and writes cannot replace the newly selected scope", async () => {
   const ui = page(); const target = new ui.Element("section"); ui.document.body.append(target);
   let finishRead, finishWrite, saved = 0;
-  const item = (key) => ({ persona_key: key, personas: [{ key, name: key }], participation: "followup", proactive_contact: false, etag: '"v1"', channel_kind: key === "new" ? "direct" : "text" });
+  const item = (key) => ({ persona_key: key, personas: [{ key, name: key }], participation: "followup", etag: '"v1"', channel_kind: key === "new" ? "direct" : "text" });
   const editor = ui.settings.create({ ...ui.panel.hooks, request(path, options = {}) {
     if (path.includes("/slow/")) return new Promise((resolve) => { finishRead = resolve; });
     if (options.method === "PUT") return new Promise((resolve) => { finishWrite = resolve; });
@@ -2151,7 +2148,7 @@ test("the timeline shows the searched phrase and model prose; source titles wait
     { kind: "model_attempt", event_ref: "aggregate", sequence: 7, number: null, status: "unknown" },
   ];
   turn.call_steps_truncated = true;
-  const receipt = journalMessage("covered", null, { direction: "outgoing", content_available: false, delivery_event_refs: ["progress"] });
+  const receipt = journalMessage("covered", { direction: "outgoing", content_available: false, delivery_event_refs: ["progress"] });
   const feed = activityPage(ui, { view: "conversation", openNative: (ref) => evidence.push(ref), request(path) {
     if (path.includes("/sessions/")) return { items: [turn, receipt, journalMessage("before")] };
     const url = new URL(path, "https://example.test");
@@ -2291,8 +2288,8 @@ test("explicit and passive model-output consumers share work and release it inde
 
 test("one visible detail budget covers long text, quotes and calls and releases queued work offscreen", async () => {
   const ui = page(), pending = [];
-  const long = journalMessage("long-budget", null, { content_truncated: true, source_revision: 1 });
-  const reply = journalMessage("reply-budget", null, { reply_to_message_ref: "quote-budget" });
+  const long = journalMessage("long-budget", { content_truncated: true, source_revision: 1 });
+  const reply = journalMessage("reply-budget", { reply_to_message_ref: "quote-budget" });
   const turn = { ...activityTurn("budget"), call_steps: Array.from({ length: 4 }, (_, index) => ({
     kind: "model", event_ref: `model-${index}`, number: index + 1, sequence: index + 1, status: "succeeded",
   })) };

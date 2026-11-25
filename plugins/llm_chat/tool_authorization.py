@@ -4,26 +4,24 @@ from __future__ import annotations
 
 from typing import Any
 
-from agno.tools import Function
-from arclet.entari import Session
 from arclet.letoderea import Subscriber
 from entari_plugin_llm.runtime import ToolExecutors
 from entari_plugin_llm.tools import RegisteredTool, available_functions
 
 from utils.capability_catalog import registered_tool_is_active
 from .agent_context import current_agent_access
+from .member_continuation import current_dialogue_control
 from .core.workshop_records import WORKSHOP_TOOLS
 
 _SCHEDULED_ALLOWED_TOOLS = frozenset(
     {
-        "reminder", "send_msg", "prepare_image", "prepare_image_ref", "prepare_external_media",
+        "reminder", "send_msg", "finish_turn", "prepare_image", "prepare_image_ref", "prepare_external_media",
         "prepare_audio", "prepare_merged_forward", "generate_image", "edit_image", "html2pic",
         "jinja2pic", "markdown2pic", "synthesize_speech", "get_channel_avatar", "inspect_image",
         "find_channel_participants", "read_channel_messages", "get_local_time", "list_image_resources",
         "list_prepared_media", "read_web_page", "web_search",
     }
 )
-_AUTONOMOUS_ALLOWED_TOOLS = (_SCHEDULED_ALLOWED_TOOLS - {"reminder"}) | {"finish_turn"}
 _PARTICIPANT_REFERENCE_TOOLS = frozenset(
     {"get_channel_avatar", "inspect_image", "find_channel_participants", "read_channel_messages",
      "prepare_image_ref", "prepare_merged_forward", "send_msg"}
@@ -57,6 +55,8 @@ def tool_is_authorized(name: str) -> bool:
     access = current_agent_access()
     if name == "list_capabilities":
         return True
+    if access is not None and access.trigger_kind not in {"message", "question_answer", "scheduled"}:
+        return False
     if name == "call_plugin":
         from .tools.call_plugin import command_actor_is_authorized
 
@@ -74,10 +74,7 @@ def tool_is_authorized(name: str) -> bool:
             access is not None
             and access.trigger_kind == "message"
             and access.raw_user_text.strip()
-            and "companion.ambient" not in access.capability_names
         )
-    if access is not None and access.trigger_kind == "message" and "companion.ambient" in access.capability_names:
-        return name in _AUTONOMOUS_ALLOWED_TOOLS and "send_msg" in access.capability_names
     if name in WORKSHOP_TOOLS:
         from .core.delivery import DeliveryError
         from .tools._workshop import authorized_workshop_actor
@@ -87,8 +84,6 @@ def tool_is_authorized(name: str) -> bool:
         except DeliveryError:
             return False
         return True
-    if access is not None and access.trigger_kind == "autonomous":
-        return name in _AUTONOMOUS_ALLOWED_TOOLS and "send_msg" in access.capability_names
     if access is not None and access.trigger_kind == "scheduled":
         if name not in _SCHEDULED_ALLOWED_TOOLS:
             return False
@@ -110,64 +105,44 @@ def freeze_authorized_tools() -> dict[str, RegisteredTool]:
     }
 
 
-def _omit_arguments(function: Function, *names: str) -> None:
-    # The per-run Function is a shallow copy; never change a shared registration in place.
+def scope_turn_tool_arguments(executors: ToolExecutors) -> None:
+    """Expose member continuation only while its owning turn is live."""
+    if current_dialogue_control() is not None or (finish := executors.get("finish_turn")) is None:
+        return
+    # The Function is a shallow per-run copy; leave the shared registration untouched.
+    function = finish[1]
     function.parameters = {
         **function.parameters,
-        "properties": {name: value for name, value in function.parameters["properties"].items() if name not in names},
-        "required": [name for name in function.parameters.get("required", ()) if name not in names],
+        "properties": {name: value for name, value in function.parameters["properties"].items() if name != "continuation"},
+        "required": [name for name in function.parameters.get("required", ()) if name != "continuation"],
     }
-
-
-def scope_turn_tool_arguments(executors: ToolExecutors, session: Session | None) -> None:
-    """Declare only live quote, continuation and engagement arguments to this run."""
-    from .companion.dialogue_control import current_dialogue_control
-    from .companion.participants import current_companion_participants
-
-    registry = current_companion_participants()
-    if (send := executors.get("send_msg")) is not None and (
-        session is None or registry is None or not registry.has_reply_targets(session)
-    ):
-        _omit_arguments(send[1], "reply_to_ref")
-    if (finish := executors.get("finish_turn")) is not None:
-        if current_dialogue_control() is None:
-            _omit_arguments(finish[1], "continuation", "engaged_speakers")
-        elif session is None or registry is None or not registry.has_ambient_inputs(session):
-            _omit_arguments(finish[1], "engaged_speakers")
 
 
 def validate_tool_arguments(name: str, arguments: dict[str, Any], parameters: dict[str, Any]) -> None:
     if arguments_have_private_references(name, arguments):
         raise ValueError("Invalid internal reference for this tool")
     properties = parameters.get("properties", {})
-    if name == "send_msg" and "reply_to_ref" in arguments and "reply_to_ref" not in properties:
-        from .core.delivery import DeliveryRejected
-
-        raise DeliveryRejected(
-            "This run does not allow an explicit quote target in send_msg. Nothing was sent by this call. "
-            "If default message attribution is appropriate, submit only the fields in the current schema."
-        )
     if any(key not in properties for key in arguments) or any(
         key not in arguments for key in parameters.get("required", [])
     ):
         required = ", ".join(parameters.get("required", [])) or "none"
         allowed = ", ".join(properties) or "none"
-        raise ValueError(
-            f"Invalid arguments for this tool. Required top-level fields: {required}. "
-            f"Allowed top-level fields: {allowed}. Pass these fields directly, not inside an arguments wrapper."
+        guidance = (
+            f"Required top-level fields: {required}. Allowed top-level fields: {allowed}. "
+            "Pass these fields directly, not inside an arguments wrapper."
         )
+        if name == "send_msg":
+            from .core.delivery import DeliveryRejected
+
+            raise DeliveryRejected(f"Invalid arguments for send_msg. Nothing was sent. {guidance}")
+        raise ValueError(f"Invalid arguments for this tool. {guidance}")
 
 
 def arguments_have_private_references(name: str, arguments: dict[str, Any]) -> bool:
     """Exclude invalid private reference payloads from durable tool-start audits."""
     from .core.delivery import contains_internal_image_reference, contains_internal_participant_reference
 
-    image_arguments = (
-        {key: value for key, value in arguments.items() if key != "reply_to_ref"}
-        if name == "send_msg"
-        else arguments
-    )
     return bool(
         name not in _PARTICIPANT_REFERENCE_TOOLS and contains_internal_participant_reference(arguments)
-        or name not in _IMAGE_REFERENCE_TOOLS and contains_internal_image_reference(image_arguments)
+        or name not in _IMAGE_REFERENCE_TOOLS and contains_internal_image_reference(arguments)
     )

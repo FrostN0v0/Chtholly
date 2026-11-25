@@ -83,7 +83,7 @@ from plugins.llm_chat.image_inputs import (
 from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
 from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
 from plugins.llm_chat.prepared_media import prepared_media_scope
-from companion_helpers import product_tool_scope
+from native_chat_helpers import product_tool_scope
 from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
 from plugins.llm_chat.image_resources import blobs, store as resource_store
 from plugins.llm_chat.runtime_context import llm_chat_context_scope

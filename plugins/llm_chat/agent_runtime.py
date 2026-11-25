@@ -47,7 +47,7 @@ async def initialize_agent_store() -> None:
         if imported:
             _LOGGER.info(f"imported {imported} legacy conversation rows into agent sessions")
         if migrated:
-            _LOGGER.info("migrated factual memory, scope permissions and contact credentials")
+            _LOGGER.info("migrated factual memory and passive scope participation")
 
 
 @plugin.listen(Ready, priority=-90)

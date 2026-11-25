@@ -293,12 +293,10 @@ async def test_identity_name_change_and_message_lifecycle_are_consistent(percept
     )
 
     messages, next_cursor = await queries_module.get_recent_messages(scope, limit=20)
-    ambient = await queries_module.get_ambient_context(scope, max_messages=8, max_chars=4000)
     old_name_matches = await queries_module.find_participants(scope, "First Card", limit=5)
 
     assert next_cursor == ""
     assert [message["content"] for message in messages] == ["current topic"]
-    assert [item["content"] for item in ambient] == ["current topic"]
     assert old_name_matches == [
         {
             "participant_ref": first.public_ref,

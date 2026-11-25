@@ -59,14 +59,6 @@ class ChannelPerceptionLike(Protocol):
 
     async def message_image_sources(self, session: Session, cursor: str) -> list[str]: ...
 
-    async def ambient_context(
-        self,
-        session: Session,
-        *,
-        max_messages: int,
-        max_chars: int,
-        exclude_message_id: str = "",
-    ) -> list[dict[str, object]]: ...
 
     async def find_participants(
         self,

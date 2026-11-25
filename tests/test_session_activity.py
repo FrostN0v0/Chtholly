@@ -35,7 +35,9 @@ from plugins.llm_chat.models import (
 from plugins.llm_chat.agent_admin import AgentAdminError, AgentAdminService
 from plugins.llm_chat.agent_webui_api import create_agent_sessions_router
 from plugins.llm_chat.activity_changes import record_activity_change, initialize_activity_changes
-from plugins.llm_chat.companion.models import CompanionMember, CompanionReview, CompanionContact, CompanionChatEvidence
+from plugins.llm_chat.legacy_companion_models import (
+    CompanionMember, CompanionReview, CompanionContact, LegacyCompanionBase, CompanionChatEvidence, ContactReview,
+)
 from plugins.llm_chat.questions.models import PendingQuestion
 from plugins.llm_chat.conversation_journal import store as journal_store
 from plugins.llm_chat.conversation_journal.models import JournalMessage, JournalTurnSource, JournalMessageVersion
@@ -52,6 +54,7 @@ async def activity_db(monkeypatch):
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await connection.run_sync(LegacyCompanionBase.metadata.create_all)
     for module in (agent_admin, agent_events, personality, session_inspection, session_manager):
         monkeypatch.setattr(module, "get_session", factory)
     async with factory() as db:
@@ -1401,7 +1404,7 @@ async def test_session_search_preserves_legacy_depth_and_structured_literal_cont
 
 @pytest.mark.asyncio
 async def test_scope_settings_are_read_only_on_get_and_require_origin_and_cas(activity_db):
-    from plugins.llm_chat.models import ReminderPreference, MigrationState, ScopePersonaSelection
+    from plugins.llm_chat.models import MigrationState, ScopePersonaSelection
     from plugins.llm_chat.scope_policy_models import ScopePolicy
     from plugins.llm_chat.scope_policy_migration import MIGRATION_KEY
 
@@ -1417,27 +1420,26 @@ async def test_scope_settings_are_read_only_on_get_and_require_origin_and_cas(ac
         assert response.status_code == 200
         item = response.json()["item"]
         assert item["participation"] == "followup"
-        assert item["proactive_contact"] is False
+        assert "proactive_contact" not in item
         assert response.headers["etag"] == item["etag"]
         async with factory() as db:
             assert await db.get(ScopePolicy, scope.id) is None
             assert await db.get(ScopePersonaSelection, scope.id) is None
-        payload = {"participation": "directed", "proactive_contact": True}
+        payload = {"participation": "directed"}
         assert (await client.put(path, json=payload, headers={"Origin": "http://test"})).status_code == 428
         assert (await client.put(path, json=payload, headers={"Origin": "http://evil", "If-Match": item["etag"]})).status_code == 403
         headers = {"Origin": "http://test", "If-Match": item["etag"]}
-        invalid = await client.put(path, json={**payload, "consent": True}, headers=headers)
-        assert invalid.status_code == 400
+        for obsolete in ({**payload, "proactive_contact": True}, {"participation": "ambient"}):
+            assert (await client.put(path, json=obsolete, headers=headers)).status_code == 400
         saved = await client.put(path, json=payload, headers=headers)
         assert saved.status_code == 200
         updated = saved.json()["item"]
-        assert updated["participation"] == "directed" and updated["proactive_contact"] is True
+        assert updated["participation"] == "directed" and "proactive_contact" not in updated
         assert updated["revision"] == item["revision"] + 1
         assert updated["persona_inherited"] is True
         assert (await client.put(path, json=payload, headers=headers)).status_code == 409
         async with factory() as db:
             assert await db.get(ScopePersonaSelection, scope.id) is None
-            assert await db.scalar(select(func.count()).select_from(ReminderPreference)) == 0
             # An old range with missing migrated policy must not inherit new permissions.
             row = await db.get(ScopePolicy, scope.id)
             await db.delete(row)
@@ -1449,8 +1451,6 @@ async def test_scope_settings_are_read_only_on_get_and_require_origin_and_cas(ac
 
 @pytest.mark.asyncio
 async def test_life_free_reviews_use_stable_session_keys_and_committed_reference_changes(activity_db):
-    from plugins.llm_chat.companion.models import ContactReview
-
     factory, service = activity_db
     async with factory() as db:
         scope = await _scope(db)

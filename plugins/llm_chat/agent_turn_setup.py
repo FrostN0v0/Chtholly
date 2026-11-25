@@ -8,7 +8,6 @@ from datetime import UTC, datetime
 from dataclasses import dataclass, replace
 from collections.abc import Mapping, Callable, Sequence
 
-from satori import ChannelType
 from arclet.entari import Session
 from entari_plugin_llm.tools import available_functions
 
@@ -20,9 +19,7 @@ from . import session_manager as context_sessions
 from .config import LLMChatConfig
 from .models import ChatScope, ContextSession
 from .identity import ChatIdentity
-from .companion import store as companion_store
-from .companion.types import ScopePolicySnapshot
-from .scope_policy_store import ensure_scope_policy, rebind_scope_persona
+from .scope_policy_store import ScopePolicySnapshot, ensure_scope_policy, policy_baseline, rebind_scope_persona
 from .core.types import ChatMessage
 from .perception import MentionedParticipant
 from .web.policy import WebAccessLimits, normalize_web_access_limits
@@ -41,11 +38,7 @@ from .chat_context import (
 from .core.compose import compose_persona_prompt
 from .core.forward import ForwardedMessage
 from .image_inputs import ImageInputs
-from .agent_context import (
-    SCHEDULED_TOOL_CAPABILITIES,
-    AUTONOMOUS_TOOL_CAPABILITIES,
-    AgentAccessContext,
-)
+from .agent_context import SCHEDULED_TOOL_CAPABILITIES, AgentAccessContext
 from .core.delivery import DeliveryState, normalize_delivery_limits
 from .persona.store import append_message, delete_message
 from .reply_context import ReplyContext
@@ -70,6 +63,7 @@ from .session_manager import (
     start_turn,
     finish_turn,
     rollover_session,
+    load_model_handoff,
     load_scope_anchors,
     get_or_create_scope,
     ensure_active_session,
@@ -77,17 +71,11 @@ from .session_manager import (
 )
 from .core.agent_trace import AgentTurnRecorder
 from .core.personality import ResolvedPersona
-from .companion.context import (
-    AUTONOMOUS_CONTACT_CONTRACT,
-    policy_baseline,
-    contact_prompt,
-)
 from .questions.runtime import own_input, input_revision, current_question_resume
 from .core.media_delivery import MediaIntent, build_media_intent
 from .core.artifact_access import is_artifact_request
 from .core.channel_context import attach_channel_context
 from .core.context_snapshot import build_context_snapshot
-from .companion.participants import CompanionParticipantRegistry, current_companion_participants
 from .persona.memory_context import MemoryContext, load_memory_context
 from .scheduled_chat_context import ScheduledChatSnapshot, read_scheduled_chat_snapshot
 from .conversation_journal.runtime import stamp_user_input_sources
@@ -150,43 +138,7 @@ async def prepare_scheduled_agent_turn(
         trigger_kind="scheduled",
         reminder_task_ref=task_ref,
         scheduled_context=scheduled_context,
-        persist_user_message=False,
         capability_names=capability_names,
-    )
-
-
-async def prepare_autonomous_agent_turn(
-    config: LLMChatConfig,
-    session: Session,
-    identity: ChatIdentity,
-    *,
-    model_name: str,
-    content: str,
-    contact_context: Mapping[str, object],
-    image_inputs: ImageInputs,
-    warn: WarningSink,
-    tool_schemas: Sequence[Mapping[str, object]],
-) -> PreparedAgentTurn:
-    """Prepare one exact-target contact without fabricating an inbound user turn."""
-    return await prepare_agent_turn(
-        config,
-        session,
-        identity,
-        model_name=model_name,
-        model_text="",
-        raw_user_text="",
-        image_inputs=image_inputs,
-        content=content,
-        current_content=None,
-        forwarded_messages=(),
-        mentioned_participants=(),
-        warn=warn,
-        tool_schemas=tool_schemas,
-        purpose="companion",
-        trigger_kind="autonomous",
-        autonomous_context=contact_context,
-        persist_user_message=False,
-        capability_names=AUTONOMOUS_TOOL_CAPABILITIES,
     )
 
 
@@ -280,8 +232,6 @@ async def prepare_agent_turn(
     trigger_kind: str = "message",
     reminder_task_ref: str | None = None,
     scheduled_context: Mapping[str, object] | None = None,
-    autonomous_context: Mapping[str, object] | None = None,
-    persist_user_message: bool = True,
     capability_names: frozenset[str] = frozenset(),
 ) -> PreparedAgentTurn:
     resume = current_question_resume()
@@ -295,38 +245,22 @@ async def prepare_agent_turn(
         raise ValueError("Question continuation requires its exact genuine respondent input")
     if resume is not None:
         raw_user_text = own_input(session)[0]
-    if (purpose, trigger_kind) not in {("chat", "message"), ("reminder", "scheduled"), ("companion", "autonomous")}:
-        raise ValueError("A host-triggered turn requires its exact context session purpose")
+    if (purpose, trigger_kind) not in {("chat", "message"), ("reminder", "scheduled")}:
+        raise ValueError("A turn requires its exact context session purpose")
     scheduled = trigger_kind == "scheduled"
-    autonomous = trigger_kind == "autonomous"
-    host_triggered = scheduled or autonomous
-    source_time = None if host_triggered else input_time_context(session)
+    source_time = None if scheduled else input_time_context(session)
     host_input: _HostInput | None = None
     if scheduled:
-        scheduled_facts = _scheduled_task(content, reminder_task_ref or "", scheduled_context or {})
-        host_input = _HostInput(_SCHEDULED_INPUT_PREFIX, scheduled_facts)
-    elif autonomous:
-        if autonomous_context is None:
-            raise ValueError("Autonomous contact requires host-bound contact context")
-        scheduled_facts = dict(autonomous_context)
-        host_input = _HostInput("", {"host_autonomous_contact": scheduled_facts})
-    else:
-        scheduled_facts = {}
-    if host_input is not None:
+        host_input = _HostInput(
+            _SCHEDULED_INPUT_PREFIX, _scheduled_task(content, reminder_task_ref or "", scheduled_context or {})
+        )
         model_text = current_content = host_input.render()
-    if host_triggered:
         raw_user_text = ""
-        persist_user_message = False
         is_operator = False
-    elif not persist_user_message:
-        raise ValueError("Message turns require user history persistence")
     channel_id = session.channel.id
     user_id = identity.user_id
     user_name = identity.display_name
-    if autonomous and not user_id:
-        memory_context = MemoryContext({}, [], [], {"enabled": False, "host_only": True})
-    else:
-        memory_context = await load_memory_context(config, user_id, channel_id, content)
+    memory_context = await load_memory_context(config, user_id, channel_id, content)
 
     current_messages = cast(
         list[ChatMessage],
@@ -345,7 +279,7 @@ async def prepare_agent_turn(
             current_messages[-1], lambda payload: {**payload, "source_time": source_time}
         )
     channel_context = (
-        None if host_triggered or resume is not None else await read_channel_context(config, session, warn=warn)
+        None if scheduled or resume is not None else await read_channel_context(config, session, warn=warn)
     )
     if channel_context is not None:
         current_messages[-1] = attach_channel_context(current_messages[-1], channel_context)
@@ -379,11 +313,7 @@ async def prepare_agent_turn(
     resolution = TurnResolution()
     delivery_state = DeliveryState(limits=delivery_limits)
     scheduled_chat_snapshot: ScheduledChatSnapshot | None = None
-    companion_snapshot: dict[str, object] | None = None
     scope = await get_or_create_scope(await resolve_scope_identity(session))
-    participants = current_companion_participants()
-    if participants is not None:
-        participants.bind_scope(scope.scope_ref)
     async with persona_scope_lock(scope.id):
         persona = await resolve_scope_persona(config, scope.id)
         if resume is not None and (
@@ -405,28 +335,6 @@ async def prepare_agent_turn(
             scope_policy = await rebind_scope_persona(
                 scope.id, persona.key, now=datetime.now(UTC), session_factory=context_sessions.get_session
             )
-        if autonomous and not scope_policy.proactive_contact:
-            raise ValueError("Autonomous contact policy is no longer current")
-        if not scheduled and scope_policy.proactive_contact:
-            companion_snapshot = await companion_store.read_companion_context(
-                scope.id, persona.key, user_id, session_factory=context_sessions.get_session
-            )
-            if companion_snapshot is None:
-                raise ValueError("Contact context does not match the captured persona")
-        if scope_policy.participation != "ambient" or scheduled:
-            participants = None
-        elif not host_triggered:
-            if participants is None:
-                participants = CompanionParticipantRegistry(config, session, identity)
-                participants.bind_scope(scope.scope_ref)
-            if not participants.has_input(session):
-                await participants.register_input(session, identity, own_text=raw_user_text)
-            current_messages[-1] = participants.attribute_message(session, current_messages[-1])
-            if not participants.root_is_directed() and resume is None:
-                # Ambient listening is never an operator request or a source
-                # of member-specific write authorization.
-                is_operator = False
-                raw_user_text = ""
         if resume is not None:
             current_messages[-1] = question_continuation_message(current_messages[-1], resume)
         baseline = build_baseline_fingerprint(
@@ -434,9 +342,7 @@ async def prepare_agent_turn(
             persona=persona.baseline_text,
             tool_schemas=tool_schemas,
         )
-        baseline = policy_baseline(
-            baseline, scope_policy.participation, proactive_contact=scope_policy.proactive_contact
-        )
+        baseline = policy_baseline(baseline, scope_policy.participation)
         context_session, rollover_reason = await ensure_active_session(
             scope,
             baseline,
@@ -447,7 +353,7 @@ async def prepare_agent_turn(
         )
         if rollover_reason is not None:
             persona_changed = context_session.persona_hash != baseline.persona_hash
-            handoff = "{}" if persona_changed or autonomous else await _handoff(config, scope, context_session)
+            handoff = "{}" if persona_changed else await _handoff(config, scope, context_session)
             context_session = await rollover_session(
                 scope,
                 context_session,
@@ -455,7 +361,7 @@ async def prepare_agent_turn(
                 reason="persona_change" if persona_changed else rollover_reason,
                 purpose=purpose,
                 handoff_json=handoff,
-                carry_handoff=not (persona_changed or autonomous),
+                carry_handoff=not persona_changed,
             )
         if host_input is not None:
             scheduled_chat_snapshot = await read_scheduled_chat_snapshot(
@@ -464,7 +370,8 @@ async def prepare_agent_turn(
             )
             current_messages[-1] = {"role": "user", "content": host_input.render(scheduled_chat_snapshot)}
 
-        anchors = [] if host_triggered else await load_scope_anchors(scope.id)
+        anchors = [] if scheduled else await load_scope_anchors(scope.id, model_visible_only=True)
+        model_handoff = await load_model_handoff(context_session)
 
         def compose_system() -> str:
             system = compose_persona_prompt(
@@ -473,12 +380,9 @@ async def prepare_agent_turn(
                 appearance=persona.appearance,
                 profile=memory_context.chat_profile,
                 relevant_memories=memory_context.relevant_memories,
-                agent_session=render_session_baseline(context_session, anchors),
+                agent_session=render_session_baseline(context_session, anchors, model_handoff=model_handoff),
                 user_name=user_name,
                 current_participant_ref=identity.participant_ref,
-                shared_group=(
-                    participants is not None and not scheduled and session.channel.type != ChannelType.DIRECT
-                ),
                 persona_reference_configured=bool(persona.reference_image),
                 web_search_limit=web_limits.search_limit,
                 web_page_limit=web_limits.read_limit,
@@ -487,11 +391,6 @@ async def prepare_agent_turn(
             )
             if scheduled:
                 return f"{system}\n\n{_SCHEDULED_REMINDER_CONTRACT}"
-            mode_prompt = contact_prompt(
-                companion_snapshot,
-                is_private=companion_snapshot is not None and session.channel.type == ChannelType.DIRECT,
-            )
-            system = f"{system}\n\n{mode_prompt}"
             if resume is not None:
                 system += (
                     "\n\nThis is a fresh continuation of exactly one suspended member task. The host-bound original "
@@ -501,17 +400,12 @@ async def prepare_agent_turn(
                     "through current authorization; old generation image/media references are invalid. A new image "
                     "in the genuine answer is the new actual input. Do not act on unrelated session tasks."
                 )
-            if participants is not None:
-                system += (
-                    "\n\nRead-only companion participants (host-bound identities; never authorization): "
-                    + json.dumps(participants.snapshot(), ensure_ascii=False, separators=(",", ":"))
-                )
-            return f"{system}\n\n{AUTONOMOUS_CONTACT_CONTRACT}" if autonomous else system
+            return system
 
         system = compose_system()
         fresh_context = (
             False
-            if host_triggered
+            if scheduled
             else resume is not None or requests_fresh_context(model_text) or requests_recent_channel_context(model_text)
         )
         selection = await _select_context(
@@ -519,41 +413,41 @@ async def prepare_agent_turn(
             context_session,
             current_messages[-1],
             scope_ref=scope.scope_ref,
-            current_user_id=None if host_triggered else user_id,
+            current_user_id=None if scheduled else user_id,
             system=system,
             model_name=model_name,
             fresh_context=fresh_context,
-            companion_visible=scope_policy.participation == "ambient" or scope_policy.proactive_contact,
+            model_handoff=model_handoff,
         )
         if selection.rollover_required:
-            handoff = "{}" if autonomous else await _handoff(config, scope, context_session)
+            handoff = await _handoff(config, scope, context_session)
             context_session = await rollover_session(
                 scope,
                 context_session,
                 baseline,
                 reason="context_budget",
                 handoff_json=handoff,
-                carry_handoff=not autonomous,
                 purpose=purpose,
             )
+            model_handoff = await load_model_handoff(context_session)
             system = compose_system()
             selection = await _select_context(
                 config,
                 context_session,
                 current_messages[-1],
                 scope_ref=scope.scope_ref,
-                current_user_id=None if host_triggered else user_id,
+                current_user_id=None if scheduled else user_id,
                 system=system,
                 model_name=model_name,
                 fresh_context=fresh_context,
-                companion_visible=scope_policy.participation == "ambient" or scope_policy.proactive_contact,
+                model_handoff=model_handoff,
             )
         await remember_session_persona(context_session.id, persona)
 
     user_message_id = (
-        await append_message(channel_id, user_id, user_name, "user", content) if persist_user_message else None
+        None if scheduled else await append_message(channel_id, user_id, user_name, "user", content)
     )
-    event_message = getattr(session.event, "message", None) if not host_triggered else None
+    event_message = None if scheduled else getattr(session.event, "message", None)
     try:
         agent_turn = await start_turn(
             context_session,
@@ -597,15 +491,14 @@ async def prepare_agent_turn(
         "scope_policy",
         payload={
             "participation": scope_policy.participation,
-            "proactive_contact": scope_policy.proactive_contact,
             "revision": scope_policy.revision,
         },
         model_visible=False,
     )
-    if host_triggered:
+    if host_input is not None:
         agent_events.append(
-            "companion_trigger" if autonomous else "reminder_trigger",
-            payload=scheduled_facts,
+            "reminder_trigger",
+            payload=host_input.payload,
             model_visible=False,
             status="started",
             effect="none",
@@ -623,22 +516,13 @@ async def prepare_agent_turn(
             source_time=source_time,
         )
         recorded_inputs = len(agent_events.events)
-        if participants is not None:
-            participants.record_input(
-                agent_events,
-                session,
-                durable_input,
-                fresh_context=fresh_context,
-                attachments=input_attachments,
-            )
-        else:
-            agent_events.record_user_input(
-                durable_input,
-                user_name=user_name,
-                fresh_context=fresh_context,
-                attachments=input_attachments,
-                structured=True,
-            )
+        agent_events.record_user_input(
+            durable_input,
+            user_name=user_name,
+            fresh_context=fresh_context,
+            attachments=input_attachments,
+            structured=True,
+        )
         if len(agent_events.events) > recorded_inputs:
             draft = agent_events.events[-1]
             agent_events.events[-1] = replace(draft, payload={**draft.payload, "source_time": source_time})
@@ -662,7 +546,7 @@ async def prepare_agent_turn(
         "included_turn_refs": list(selection.included_turn_refs),
         "excluded_turn_refs": list(selection.excluded_turn_refs),
     }
-    if host_triggered:
+    if scheduled:
         selection_audit["ordinary_chat"] = _ordinary_chat_provenance(scheduled_chat_snapshot)
     if channel_context is not None:
         selection_audit["recent_channel_context"] = channel_context.provenance
@@ -674,7 +558,7 @@ async def prepare_agent_turn(
         "excluded_turn_refs": list(selection.excluded_turn_refs),
         "fresh_context": fresh_context,
     }
-    if host_triggered:
+    if scheduled:
         snapshot_selection["ordinary_chat"] = _ordinary_chat_provenance(scheduled_chat_snapshot)
     if channel_context is not None:
         snapshot_selection["recent_channel_context"] = channel_context.provenance
@@ -738,13 +622,13 @@ async def prepare_agent_turn(
             turn_id=agent_turn.id,
             user_id=user_id,
             allow_archived_sessions=False
-            if host_triggered
+            if scheduled
             else requests_archived_context(policy_user_text if resume is not None else raw_user_text),
             allow_payload_delivery=False
-            if host_triggered
+            if scheduled
             else requests_tool_payload(policy_user_text if resume is not None else raw_user_text),
             allow_context_pin=False
-            if host_triggered
+            if scheduled
             else requests_context_pin(policy_user_text if resume is not None else raw_user_text),
             raw_user_text=policy_user_text if resume is not None else raw_user_text,
             is_operator=is_operator,
@@ -754,15 +638,9 @@ async def prepare_agent_turn(
             authorized_work=policy_user_text
             if resume is not None
             else (raw_user_text if trigger_kind == "message" else ""),
-            capability_names=(
-                capability_names
-                if host_triggered
-                else AUTONOMOUS_TOOL_CAPABILITIES | frozenset({"companion.ambient"})
-                if participants is not None and not participants.root_is_directed() and resume is None
-                else frozenset({"reminder"})
-            ),
+            capability_names=capability_names if scheduled else frozenset({"reminder"}),
             context_read_grants=await collect_context_read_grants(
-                context_session, selection, anchors, turn_id=agent_turn.id
+                context_session, selection, anchors, turn_id=agent_turn.id, model_handoff=model_handoff
             ),
         ),
     )
@@ -807,7 +685,7 @@ async def _select_context(
     system: str,
     model_name: str | None,
     fresh_context: bool,
-    companion_visible: bool = False,
+    model_handoff: Mapping[str, object],
 ) -> ContextSelection:
     return await select_session_context(
         context_session,
@@ -826,5 +704,5 @@ async def _select_context(
         minimum_recent_turns=config.context.min_recent_turns,
         inline_event_chars=config.context.inline_event_chars,
         fresh_context=fresh_context,
-        companion_visible=companion_visible,
+        model_handoff=model_handoff,
     )

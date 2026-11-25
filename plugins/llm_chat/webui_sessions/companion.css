@@ -8,7 +8,6 @@
 .companion-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0; }
 .companion-heading h3, .companion-heading h4 { margin: 0; font-weight: 600; }
 .companion-heading h3 { font-size: 14px; }
-.companion-status[data-status="missing"], .companion-status[data-status="unknown"] { color: var(--pending); }
 .companion-decision-summary {
   margin: 0;
   padding: 10px 12px;
@@ -19,27 +18,12 @@
   line-height: 1.7;
   white-space: pre-wrap;
 }
-.companion-stages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; margin: 0; padding: 0; list-style: none; }
-.companion-stage { display: grid; align-content: start; justify-items: start; gap: 6px; min-width: 0; padding: 0 0 0 12px; border-left: 1px solid var(--border); }
-.companion-stage h4 { margin: 0; font-size: 12px; color: var(--muted); font-weight: 500; }
-.companion-stage p { margin: 0; }
 .companion-transaction { margin: 0; font-size: 12px; font-variant-numeric: tabular-nums; }
-.companion-navigation button, .companion-contact > button, .companion-disclosure .disclosure-content > button { min-height: 28px; max-width: 100%; padding: 3px 7px; font-size: 12px; text-align: left; }
-.companion-inspection .companion-disclosure { margin: 0; }
-.companion-disclosure > .disclosure-summary { max-width: 100%; padding: 2px 0; }
-.companion-disclosure > .disclosure-summary .disclosure-title { font-size: 13px; }
-.companion-disclosure > .disclosure-summary .disclosure-note { font-size: 11px; }
-.companion-disclosure > .disclosure-content { min-width: 0; }
-.companion-disclosure .invocation-content { min-width: 0; max-width: 100%; }
-.companion-disclosure .disclosure-content > button { margin: 0 6px 6px 0; }
+.companion-navigation button, .companion-contact > button { min-height: 28px; max-width: 100%; padding: 3px 7px; font-size: 12px; text-align: left; }
 .companion-contact { display: grid; gap: 8px; min-width: 0; padding-top: 12px; border-top: 1px solid var(--border); }
 .companion-contact > p { margin: 0; }
 .companion-contact > button { justify-self: start; }
-.companion-facts { display: grid; grid-template-columns: minmax(100px, 1fr) minmax(0, 1fr); gap: 6px 12px; margin: 0; font-size: 12px; }
-.companion-facts dt { color: var(--muted); }
-.companion-facts dd { margin: 0; min-width: 0; font-variant-numeric: tabular-nums; }
 @media (max-width: 700px) {
-  .companion-stages { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .companion-decision-summary { font-size: 14px; }
   .companion-navigation { align-items: stretch; }
   .companion-navigation button { flex: 1 1 auto; }

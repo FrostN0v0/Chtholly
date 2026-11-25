@@ -10,7 +10,7 @@ import pytest
 from arclet.entari import Session
 from arclet.entari.const import ITEM_SESSION
 from arclet.letoderea import Contexts
-from companion_helpers import native_tools, product_tool_scope, response, tool_call
+from native_chat_helpers import native_tools, product_tool_scope, response, tool_call
 from entari_plugin_llm.config import ScopedModel
 from entari_plugin_llm.runtime import RunOptions
 from entari_plugin_llm.service import LLMService
@@ -24,7 +24,7 @@ from agno.models.message import Message
 from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
 from plugins.llm_chat.native_image_delivery import capture_native_images_scope, native_image_delivery_scope
 
-pytest_plugins = ["companion_helpers"]
+pytest_plugins = ["native_chat_helpers"]
 
 
 def _model(**overrides):
@@ -371,7 +371,7 @@ def test_native_state_failed_replace_preserves_original(tmp_path, monkeypatch):
 
 
 async def test_handler_rejection_can_be_corrected_in_same_native_run(native_transport, monkeypatch):
-    from companion_helpers import install_provider
+    from native_chat_helpers import install_provider
     from plugins.llm_chat.core.delivery import DeliveryRejected, DeliveryState
     from plugins.llm_chat.generation import generate_chat_response
     from plugins.llm_chat.web.policy import WebAccessLimits
@@ -415,7 +415,7 @@ async def test_handler_rejection_can_be_corrected_in_same_native_run(native_tran
 
 
 async def test_four_research_results_return_host_notice_through_native_continuation(native_transport, monkeypatch):
-    from companion_helpers import install_provider
+    from native_chat_helpers import install_provider
     from plugins.llm_chat.agent_context import AgentAccessContext
     from plugins.llm_chat.core.delivery import DeliveryState
     from plugins.llm_chat.generation import generate_chat_response
@@ -457,7 +457,7 @@ async def test_four_research_results_return_host_notice_through_native_continuat
 
 
 async def test_actual_moderation_empty_choices_retries_only_isolated_current_input(native_transport, monkeypatch):
-    from companion_helpers import install_provider
+    from native_chat_helpers import install_provider
     from plugins.llm_chat.core.delivery import DeliveryState
     from plugins.llm_chat.generation import generate_chat_response
     from plugins.llm_chat.web.policy import WebAccessLimits

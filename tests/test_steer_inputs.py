@@ -25,13 +25,12 @@ if not hasattr(EntariConfig, "instance"):
 from entari_plugin_database import Base
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from plugins.llm_chat import identity, agent_events, steer_inputs, session_manager
+from plugins.llm_chat import db, identity, agent_events, steer_inputs, session_manager
 from plugins.llm_chat.config import LLMChatConfig
 from plugins.llm_chat.models import Conversation
 from plugins.llm_chat.persona import store as history_store
 from plugins.llm_chat.identity import ChatIdentity
 from plugins.llm_chat.steering import SteeringState, steering_scope
-from plugins.llm_chat.companion import store as companion_store
 from plugins.llm_chat.web.policy import (
     WebAccessError,
     WebAccessLimits,
@@ -94,7 +93,7 @@ async def input_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
-    for module in (history_store, agent_events, session_manager, companion_store, resource_store):
+    for module in (db, history_store, agent_events, session_manager, resource_store):
         monkeypatch.setattr(module, "get_session", session_factory)
     root = tmp_path / "work-blobs"
     original_root = blobs.resource_root

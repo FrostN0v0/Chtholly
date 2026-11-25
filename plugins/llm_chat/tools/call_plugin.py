@@ -28,7 +28,6 @@ def command_actor_is_authorized() -> bool:
     return bool(
         access is not None and current_agent_access_is_live()
         and access.trigger_kind == "message" and access.raw_user_text.strip()
-        and "companion.ambient" not in access.capability_names
         and access.reminder_task_ref is None
     )
 

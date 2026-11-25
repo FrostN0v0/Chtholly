@@ -467,7 +467,6 @@ def test_native_webui_preserves_root_configuration_and_atomic_reload(
                 "llm_chat": {
                     "chat": {"model": "offline-model"},
                     "memory": {"enabled": False},
-                    "proactive_contact": {"daily_limit": 0},
                     "media": {"images": {"tagging": {"enabled": False}}},
                     "web": {"enabled": False},
                 },

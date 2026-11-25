@@ -56,7 +56,6 @@ from .agent_attachments import (
     resolve_agent_attachment,
     event_attachment_metadata,
 )
-from .companion.context import policy_baseline
 from .participant_evidence import has_member_inputs
 from .session_inspection import (
     turn_events,
@@ -74,17 +73,17 @@ from .session_inspection import (
 from .conversation_journal import store as journal_store
 from .message_images.runtime import MessageImageReader
 from .canonical_identity import resolve_canonical_owners
-from .scope_policy_store import ensure_scope_policy, invalidate_scope_participation
+from .scope_policy_store import (
+    policy_baseline, load_scope_policy, ScopePolicyConflict, ensure_scope_policy, update_scope_policy,
+    invalidate_scope_participation,
+)
 from .companion_admin_queries import companion_reviews, companion_review_detail
-from .companion_admin_overview import companion_overview
 from .companion_admin_projection import CompanionAdminError, project_companion
 from .session_activity_companion import review_activity_sources_many
 from .session_search import SessionFilters, message_candidates, candidate_summary, display_summary
-from .scope_policy_store import load_scope_policy, update_scope_policy
 from .scope_policy_migration import MIGRATION_KEY as POLICY_MIGRATION_KEY
-from .companion.types import CompanionConflict
 from .core.self_reference import resolve_self_reference_image
-from .companion.scope_kind_models import CompanionScopeKind
+from .scope_policy_models import ScopeChannelKind
 
 
 class AgentAdminError(ValueError):
@@ -140,7 +139,7 @@ class AgentAdminService:
         )
         async with get_session() as db, db.begin():
             policy = await ensure_scope_policy(db, scope, persona.key, default_mode=self.config.participation.default_mode)
-        return policy_baseline(baseline, policy.participation, proactive_contact=policy.proactive_contact)
+        return policy_baseline(baseline, policy.participation)
 
     async def list_scopes(self, limit: int = 40, *, cursor: str = "", search: str = "") -> dict[str, object]:
         maximum = max(1, min(100, limit))
@@ -274,7 +273,7 @@ class AgentAdminService:
             async with get_session() as db:
                 policy = await load_scope_policy(db, scope.id)
                 selection = await db.get(ScopePersonaSelection, scope.id)
-                channel_kind = await db.get(CompanionScopeKind, scope.id)
+                channel_kind = await db.get(ScopeChannelKind, scope.id)
                 if policy is None:
                     marker = await db.get(MigrationState, POLICY_MIGRATION_KEY)
                     details = self._json_object(marker.details_json) if marker else {}
@@ -284,9 +283,8 @@ class AgentAdminService:
                         raise AgentAdminError("范围策略尚未完成迁移，不能修改", code="policy_unavailable", status=409)
             revision = policy.revision if policy else 0
             participation = policy.participation if policy else self.config.participation.default_mode
-            proactive = policy.proactive_contact if policy else False
             fingerprint = sha256(json.dumps([
-                scope.scope_ref, revision, participation, proactive, persona.baseline_text,
+                scope.scope_ref, revision, participation, persona.baseline_text,
                 selection.persona_key if selection else None,
             ], ensure_ascii=False).encode()).hexdigest()[:24]
             try:
@@ -296,20 +294,18 @@ class AgentAdminService:
             return {
                 "scope_ref": scope.scope_ref, "persona_key": persona.key,
                 "persona_inherited": selection is None, "participation": participation,
-                "proactive_contact": proactive, "revision": revision,
+                "revision": revision,
                 "channel_kind": channel_kind.kind if channel_kind is not None else "unknown",
                 "etag": f'"{scope.scope_ref}:{revision}:{fingerprint}"',
                 "personas": [{"key": key, "name": definition.name} for key, definition in self.config.persona.personas.items()],
                 "model": model,
-                "contact_notice": "仅控制无人输入时的主动联系；成员原有联系偏好与私聊许可仍需满足，管理员不能代为同意。明确提醒不受此开关影响。",
             }
 
     async def update_scope_settings(self, scope_ref: str, payload: dict[str, object], *, etag: str) -> dict[str, object]:
-        allowed = {"persona_key", "participation", "proactive_contact"}
-        if set(payload) - allowed or not {"participation", "proactive_contact"} <= set(payload):
+        if set(payload) - {"persona_key", "participation"} or "participation" not in payload:
             raise AgentAdminError("设置字段无效", code="invalid_settings")
-        if payload["participation"] not in ("directed", "followup", "ambient") or type(payload["proactive_contact"]) is not bool:
-            raise AgentAdminError("参与方式或主动联系值无效", code="invalid_settings")
+        if payload["participation"] not in ("directed", "followup"):
+            raise AgentAdminError("参与方式无效", code="invalid_settings")
         explicit = "persona_key" in payload
         if explicit and (not isinstance(payload["persona_key"], str) or payload["persona_key"] not in self.config.persona.personas):
             raise AgentAdminError("角色不存在", code="invalid_persona")
@@ -336,13 +332,13 @@ class AgentAdminService:
             try:
                 policy = await update_scope_policy(
                     scope.id, expected_revision=before["revision"], participation=payload["participation"],
-                    proactive_contact=payload["proactive_contact"], persona_key=persona.key,
+                    persona_key=persona.key,
                     explicit_persona=explicit, session_factory=get_session,
                 )
-            except CompanionConflict as exc:
+            except ScopePolicyConflict as exc:
                 raise AgentAdminError("频道设置已被其他操作修改，请重新读取后保存", code="settings_conflict", status=409) from exc
             if persona_changed:
-                baseline = policy_baseline(baseline, policy.participation, proactive_contact=policy.proactive_contact)
+                baseline = policy_baseline(baseline, policy.participation)
                 current = await get_active_session(scope.id)
                 if current is None:
                     created = await create_session(scope.id, baseline, start_reason="persona_change")
@@ -353,12 +349,6 @@ class AgentAdminService:
         if persona_changed:
             await channel_turns.cancel_resumed_participant_turns(scope.id)
         return await self.scope_settings(scope_ref)
-
-    async def companion_overview(self, scope_ref: str) -> dict[str, object]:
-        try:
-            return await companion_overview(self.config, scope_ref, session_factory=get_session)
-        except CompanionAdminError as exc:
-            raise AgentAdminError(str(exc), code=exc.code, status=exc.status) from exc
 
     async def companion_reviews(
         self, scope_ref: str, *, limit: int = 30, cursor: str = "", persona_key: str = "", status: str = ""
@@ -598,7 +588,6 @@ class AgentAdminService:
                 "persona": None,
                 "context": None,
                 "tool_calls": reading_tool_calls(events, reading_paths, turn_status=turn.status),
-                "companion": project_companion(events),
                 "evidence_turns": [],
             }
         relationship = project_relationship_views(events)
@@ -1014,9 +1003,17 @@ class AgentAdminService:
     async def pin(self, scope_ref: str, event_ref: str, label: str) -> dict[str, object]:
         scope = await self._scope(scope_ref)
         event = await self._event(event_ref)
-        event_scope = await self._event_scope(event.id)
-        if event_scope != scope.id:
+        owner = await self._event_owner(event.id)
+        if owner is None or owner[0] != scope.id:
             raise AgentAdminError("Event does not belong to scope", code="scope_mismatch", status=409)
+        _, purpose, trigger = owner
+        if (
+            purpose in {"companion", "companion_reflection"}
+            or trigger in {"autonomous", "reflection"}
+            or event.event_type.startswith("companion_")
+            or event.event_type in {"conversation_mode", "engagement_decision", "response_decision"}
+        ):
+            raise AgentAdminError("Historical audit events are read-only", code="unsupported_purpose", status=409)
         anchor = await pin_event(scope.id, event.id, label=label, created_by_user_id="webui")
         return {"event_ref": event.event_ref, "label": anchor.label, "active": True}
 
@@ -1194,11 +1191,12 @@ class AgentAdminService:
         return event
 
     @staticmethod
-    async def _event_scope(event_id: int) -> int | None:
+    async def _event_owner(event_id: int) -> tuple[int, str, str] | None:
         async with get_session() as db:
-            return await db.scalar(
-                select(ContextSession.scope_id)
+            owner = (await db.execute(
+                select(ContextSession.scope_id, ContextSession.purpose, AgentTurn.trigger_kind)
                 .join(AgentTurn, AgentTurn.session_id == ContextSession.id)
                 .join(AgentEvent, AgentEvent.turn_id == AgentTurn.id)
                 .where(AgentEvent.id == event_id)
-            )
+            )).one_or_none()
+        return (owner.scope_id, owner.purpose, owner.trigger_kind) if owner is not None else None

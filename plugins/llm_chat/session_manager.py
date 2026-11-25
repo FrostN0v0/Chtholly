@@ -2,21 +2,38 @@
 
 from __future__ import annotations
 
+import json
 import asyncio
 from datetime import datetime, timedelta
 from dataclasses import replace, dataclass
 
-from sqlalchemy import func, text, select
+from sqlalchemy import and_, func, or_, select, text, tuple_
 from arclet.entari import Session
 from entari_plugin_database import get_session
 
 from .models import AgentTurn, ChatScope, AgentEvent, ContextAnchor, ContextSession
 from .activity_changes import record_turn_change
+from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 
 _DISPLAY_NAME_CACHE: dict[tuple[str, str, str], str] = {}
 _NAME_LOOKUP_BACKOFF: dict[tuple[str, str, str], datetime] = {}
 _NAME_LOOKUP_RETRY = timedelta(minutes=30)
 _TURN_ORIGIN_MIGRATION_LOCK = asyncio.Lock()
+_TURN_TRIGGERS = {"chat": "message", "reminder": "scheduled"}
+_TURN_ORIGINS = tuple(_TURN_TRIGGERS.items())
+
+
+def matches_turn_origin(purpose: str, trigger_kind: str) -> bool:
+    expected = _TURN_TRIGGERS.get(purpose)
+    return expected is not None and trigger_kind == expected
+
+
+def model_history_filter():
+    return and_(
+        tuple_(ContextSession.purpose, AgentTurn.trigger_kind).in_(_TURN_ORIGINS),
+        AgentEvent.model_visible.is_(True),
+        AgentEvent.event_type.not_in(ADMIN_ONLY_EVENT_TYPES),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -156,7 +173,7 @@ async def get_scope_by_ref(scope_ref: str) -> ChatScope | None:
 
 
 def _session_owner(purpose: str, reminder_task_ref: str) -> tuple[str, str]:
-    if purpose not in {"chat", "reminder", "companion", "companion_reflection"}:
+    if purpose not in _TURN_TRIGGERS:
         raise ValueError("Unknown context session purpose")
     if purpose == "reminder" and not reminder_task_ref:
         raise ValueError("Reminder sessions require a task reference")
@@ -224,6 +241,7 @@ async def get_active_session(
 
 
 async def get_session_by_ref(session_ref: str, *, purpose: str = "chat") -> ContextSession | None:
+    """Look up historical sessions without allowing new runs for retired purposes."""
     if purpose not in {"chat", "reminder", "companion", "companion_reflection"}:
         raise ValueError("Unknown context session purpose")
     async with get_session() as db:
@@ -351,13 +369,7 @@ async def start_turn(
     fresh_context: bool,
     trigger_kind: str = "message",
 ) -> AgentTurn:
-    expected_trigger = {
-        "chat": "message",
-        "reminder": "scheduled",
-        "companion": "autonomous",
-        "companion_reflection": "reflection",
-    }.get(context_session.purpose)
-    if expected_trigger is None or trigger_kind != expected_trigger:
+    if not matches_turn_origin(context_session.purpose, trigger_kind):
         raise ValueError("Turn trigger must match its session purpose")
     async with get_session() as db:
         sequence = (
@@ -415,15 +427,84 @@ async def list_scopes(*, limit: int = 100) -> list[ChatScope]:
         )
 
 
-async def load_scope_anchors(scope_id: int) -> list[tuple[ContextAnchor, AgentEvent]]:
-    async with get_session() as db:
-        rows = await db.execute(
-            select(ContextAnchor, AgentEvent)
-            .join(AgentEvent, AgentEvent.id == ContextAnchor.event_id)
-            .where(ContextAnchor.scope_id == scope_id, ContextAnchor.active.is_(True))
-            .order_by(ContextAnchor.created_at.asc())
+async def load_scope_anchors(
+    scope_id: int, *, model_visible_only: bool = False
+) -> list[tuple[ContextAnchor, AgentEvent]]:
+    statement = (
+        select(ContextAnchor, AgentEvent)
+        .join(AgentEvent, AgentEvent.id == ContextAnchor.event_id)
+        .where(ContextAnchor.scope_id == scope_id, ContextAnchor.active.is_(True))
+        .order_by(ContextAnchor.created_at.asc())
+    )
+    if model_visible_only:
+        statement = (
+            statement.join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+            .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+            .where(ContextSession.scope_id == scope_id, ContextSession.status != "sealed", model_history_filter())
         )
-        return [(anchor, event) for anchor, event in rows.all()]
+    async with get_session() as db:
+        return [(anchor, event) for anchor, event in (await db.execute(statement)).all()]
+
+
+async def load_model_handoff(context_session: ContextSession, *, session_factory=None) -> dict[str, object]:
+    """Do not expose old summaries that cite retired or private archive events."""
+    if context_session.purpose not in _TURN_TRIGGERS or context_session.status == "sealed":
+        return {}
+    try:
+        handoff = json.loads(context_session.handoff_json)
+    except ValueError:
+        return {}
+    if not isinstance(handoff, dict) or not handoff:
+        return {}
+
+    refs: set[str] = set()
+    pending = [handoff]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(value for value in item if isinstance(value, (dict, list)))
+            continue
+        for key, value in item.items():
+            if key == "event_ref" and isinstance(value, str):
+                refs.add(value)
+            elif key in {"relevant_event_refs", "source_refs", "confirmed_deliveries"} and isinstance(value, list):
+                refs.update(ref.rsplit(":", 1)[-1] for ref in value if isinstance(ref, str))
+            elif key == "source_time_index" and isinstance(value, dict):
+                refs.update(value)
+            elif isinstance(value, (dict, list)):
+                pending.append(value)
+        if len(refs) > 512:
+            return {}
+
+    previous_id = context_session.previous_session_id
+    blocked = []
+    if previous_id is not None:
+        blocked.append(
+            select(ContextSession.id).where(
+                ContextSession.id == previous_id,
+                or_(
+                    ContextSession.scope_id != context_session.scope_id,
+                    ContextSession.purpose.not_in(_TURN_TRIGGERS),
+                    ContextSession.status == "sealed",
+                ),
+            ).exists()
+        )
+    if refs:
+        blocked.append(
+            select(AgentEvent.id)
+            .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+            .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+            .where(
+                AgentEvent.event_ref.in_(refs),
+                or_(ContextSession.status == "sealed", ~model_history_filter()),
+            ).exists()
+        )
+    if blocked:
+        async with (session_factory or get_session)() as db:
+            if await db.scalar(select(or_(*blocked))):
+                # Prose may already paraphrase a forbidden source; keep it only in the archive.
+                return {}
+    return handoff
 
 
 async def pin_event(

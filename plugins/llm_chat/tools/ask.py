@@ -59,7 +59,7 @@ def register_ask_tool(
         if access is None or not current_agent_access_is_live() or resolution is None or resolution.explicit:
             raise DeliveryRejected("ask requires an active unfinished native member generation")
         if access.trigger_kind not in {"message", "question_answer"} or not access.raw_user_text.strip():
-            raise DeliveryRejected("ask cannot borrow a scheduled/autonomous or ambient principal")
+            raise DeliveryRejected("ask requires current member input, not a scheduled or unknown trigger")
         if state.delivery_attempts > state.confirmed_deliveries:
             raise DeliveryRejected("Cannot ask after an unknown send; do not replay it")
         if not isinstance(question, str) or not question.strip() or len(question) > 2000:

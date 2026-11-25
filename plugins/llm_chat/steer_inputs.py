@@ -46,7 +46,6 @@ from .core.media_delivery import (
     current_media_requirements,
 )
 from .core.artifact_access import is_artifact_request
-from .companion.participants import current_companion_participants
 from .core.tool_trace_safety import compact_text
 from .conversation_journal.runtime import stamp_user_input_sources
 
@@ -104,10 +103,9 @@ def bind_steer_inputs(
     state.request_input_budget = max(1024, int(captured.context.max_input_tokens) - max(0, int(captured.context.output_reserve_tokens)))
     recorder = prepared.agent_events
     original_access = prepared.agent_access
-    participants = current_companion_participants()
     inputs = prepared.image_inputs
     inputs.admit_input(root_session, state=state)
-    original_messages = list(prepared.chat_messages)
+    base_messages: list[ChatMessage] = [{"role": "system", "content": prepared.system}, *prepared.chat_messages]
     applied_messages: dict[int, ChatMessage] = {}
     received: set[int] = set()
     terminal: set[int] = set()
@@ -162,19 +160,6 @@ def bind_steer_inputs(
                 "text_chars": len(text),
                 "text_truncated": len(text) > _MAX_RECEIPT_TEXT,
                 "source_message_id": compact_text(getattr(event_message, "id", ""), 256),
-                **(
-                    {
-                        "source_author": {
-                            "platform": str(item.session.account.platform),
-                            "self_id": str(item.session.account.self_id),
-                            "channel_id": str(item.session.channel.id),
-                            "platform_user_id": str(item.session.user.id),
-                        },
-                        "directed": bool(getattr(state, "directed")(item.session)),
-                    }
-                    if participants is not None
-                    else {}
-                ),
             },
             model_visible=False,
             status="received",
@@ -203,21 +188,10 @@ def bind_steer_inputs(
             await recorder.flush()
 
     def check_budget(message: ChatMessage) -> None:
-        snapshot = state.request_budget_snapshot
-        if snapshot is None:
-            base_messages = [{"role": "system", "content": prepared.system}, *original_messages]
-            baseline_sequences = frozenset({1})
-        else:
-            baseline_sequences, base_messages = snapshot
-        messages: list[ChatMessage] = [
-            *base_messages,
-            *(value for sequence, value in applied_messages.items() if sequence not in baseline_sequences),
-            message,
-        ]
-        if estimate_tokens(model_name, messages) > cast(int, state.request_input_budget):
+        if estimate_tokens(model_name, [*base_messages, *applied_messages.values(), message]) > state.request_input_budget:
             raise SteerInputRejected("input_budget_exceeded")
 
-    async def process(item: SteerInput) -> ChatMessage | None:
+    async def process(item: SteerInput) -> ChatMessage:
         existing = applied_messages.get(item.sequence)
         if existing is not None:
             return existing
@@ -226,10 +200,6 @@ def bind_steer_inputs(
         if item.sequence in terminal:
             raise SteerInputRejected("input_already_refused")
         on_receive(item)
-        if state.defer_input(item.session):
-            inputs.discard_unapplied_input(item.session)
-            await reject(item, "ordered_after_budget_overflow", status="deferred")
-            return None
         session = item.session
         raw_text = session.elements.extract_plain_text().strip()
         try:
@@ -246,16 +216,8 @@ def bind_steer_inputs(
                 if not raw_text and not collect_message_images(session) and not forwarded and reply_to is None:
                     raise SteerInputRejected("empty_input")
                 identity = await resolve_chat_identity(session)
-                if identity.user_id != original_access.user_id and participants is None:
+                if identity.user_id != original_access.user_id:
                     raise SteerInputRejected("participant_identity_changed")
-                if participants is not None:
-                    await participants.register_input(
-                        session,
-                        identity,
-                        own_text=raw_text,
-                        directed=bool(getattr(state, "directed")(session)),
-                        received_at=item.received_at,
-                    )
                 mentioned = await resolve_mentioned_participants(session)
                 model_text = raw_text
                 if inputs.supports_image_input:
@@ -281,15 +243,12 @@ def bind_steer_inputs(
                 message: ChatMessage = {"role": "user", "content": current_content}
                 source_time = input_time_context(session, observed_at=item.received_at)
                 message = update_user_payload(message, lambda payload: {**payload, "source_time": source_time})
-                if participants is not None:
-                    message = participants.attribute_message(session, message)
-                else:
-                    message = update_user_payload(
-                        message,
-                        lambda payload: attribute_user_payload(
-                            payload, speaker_id=prepared.speaker_id, fallback_speaker=identity.display_name
-                        ),
-                    )
+                message = update_user_payload(
+                    message,
+                    lambda payload: attribute_user_payload(
+                        payload, speaker_id=prepared.speaker_id, fallback_speaker=identity.display_name
+                    ),
+                )
                 check_budget(message)
                 attachments = await capture_user_input_images(session, inputs, warn=warn)
             message_id = await prepared.lifecycle.append_history(
@@ -307,56 +266,36 @@ def bind_steer_inputs(
                 durable=True,
                 source_time=source_time,
             )
-            recorded_inputs = len(recorder.events)
-            if participants is not None:
-                participants.record_input(
-                    recorder,
-                    session,
-                    stored_content,
-                    attachments=attachments,
-                    created_at=applied_at,
-                    steer_sequence=item.sequence,
-                )
-            else:
-                recorder.append(
-                    "user_input",
-                    role="user",
-                    payload={
-                        "content": stored_content,
-                        "speaker": identity.display_name,
-                        "input_format": "structured_user_turn",
-                        "fresh_context": False,
-                        "attachments": attachments,
-                        "steer_sequence": item.sequence,
-                        "received_at": item.received_at.isoformat(),
-                        "applied_at": applied_at.isoformat(),
-                        "raw_user_text": raw_text,
-                    },
-                    status="applied",
-                    model_visible=True,
-                    created_at=applied_at,
-                )
-            if len(recorder.events) > recorded_inputs:
-                draft = recorder.events[-1]
-                recorder.events[-1] = replace(draft, payload={**draft.payload, "source_time": source_time})
+            recorder.append(
+                "user_input",
+                role="user",
+                payload={
+                    "content": stored_content,
+                    "speaker": identity.display_name,
+                    "input_format": "structured_user_turn",
+                    "fresh_context": False,
+                    "attachments": attachments,
+                    "steer_sequence": item.sequence,
+                    "received_at": item.received_at.isoformat(),
+                    "applied_at": applied_at.isoformat(),
+                    "raw_user_text": raw_text,
+                    "source_time": source_time,
+                },
+                status="applied",
+                model_visible=True,
+                created_at=applied_at,
+            )
             inputs.commit_input_audit(session=session)
-            if len(recorder.events) > recorded_inputs:
-                await stamp_user_input_sources(recorder, session)
+            await stamp_user_input_sources(recorder, session)
             if not await recorder.flush():
                 raise SteerInputRejected("input_audit_persistence_failed")
             applied_messages[item.sequence] = message
-            if participants is None or (
-                identity.user_id == original_access.user_id and bool(getattr(state, "directed")(session))
-            ):
-                own_clauses.extend(request_clauses(raw_text))
-                own_authorized_inputs.append(raw_text)
-                refresh_policy("\n;\n".join(request_clauses(raw_text)))
+            clauses = request_clauses(raw_text)
+            own_clauses.extend(clauses)
+            own_authorized_inputs.append(raw_text)
+            refresh_policy("\n;\n".join(clauses))
             return message
         except SteerInputRejected as exc:
-            if exc.reason == "input_budget_exceeded" and state.defer_input(session, budget_exceeded=True):
-                inputs.discard_unapplied_input(session)
-                await reject(item, exc.reason, status="deferred")
-                return None
             await reject(item, exc.reason)
             raise
         except Exception as exc:
@@ -367,11 +306,7 @@ def bind_steer_inputs(
     async def on_close() -> None:
         for item in state.inputs:
             if not state.input_applied(item) and item.sequence not in terminal:
-                if state.input_deferred(item):
-                    inputs.discard_unapplied_input(item.session)
-                    await reject(item, "preparation_closed_before_application", status="deferred")
-                else:
-                    await reject(item, "task_closed_before_application", status="unapplied")
+                await reject(item, "task_closed_before_application", status="unapplied")
         await recorder.flush()
 
     state.on_receive = on_receive

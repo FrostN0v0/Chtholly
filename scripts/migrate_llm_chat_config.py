@@ -1,5 +1,8 @@
 """Migrate llm_chat nodes; default dry-run, explicit native $files and whole-set rollback.
 
+Retired proactive contact/review and Decisions settings are removed. An old
+ambient default becomes directed. Other explicit values and templates are kept.
+
 Examples:
     uv run python scripts/migrate_llm_chat_config.py entari.local.yml
     uv run python scripts/migrate_llm_chat_config.py entari.local.yml --apply
@@ -10,6 +13,8 @@ Examples:
 External target directories must already exist. A backup contains complete before/
 and after/ snapshots: restore uses the recorded after state for CAS, never treats
 arbitrary current contents as permission to overwrite them.
+Use the same root path spelling for migration and rollback, including Windows
+short names; the backup records a file set, not just the root file's contents.
 """
 
 from __future__ import annotations
@@ -20,11 +25,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import io
 import json
-import os
+from os.path import abspath
 from pathlib import Path
 import sys
 from uuid import uuid4
 
+from arclet.entari.config.env import load_env_with_environment
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from ruamel.yaml.error import YAMLError
@@ -33,7 +39,14 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
-from utils.llm_chat_config_migration import FLAT_TO_NESTED, NESTED_GROUPS
+from utils.llm_chat_config_migration import (
+    FLAT_TO_NESTED,
+    NESTED_GROUPS,
+    RETIRED_CONTACT_KEYS,
+    RETIRED_FLAT_KEYS,
+    RETIRED_PARTICIPATION_KEYS,
+    RETIRED_REVIEW_KEYS,
+)
 from utils.webui_config_core.file_set import (
     ConfigSetConflict,
     ConfigSetError,
@@ -46,6 +59,7 @@ from utils.webui_config_core.file_set import (
     restore_config_set,
     save_config_set,
 )
+from utils.webui_config_core.templates import interpolate_config_values
 from utils.webui_config_core.validation import ConfigValidationError, validate_config
 
 
@@ -63,6 +77,9 @@ class MigrationPlan:
     @property
     def changed(self) -> bool:
         return self.before.digest != self.candidate.digest
+
+
+_MIGRATABLE_KEYS = FLAT_TO_NESTED.keys() | NESTED_GROUPS | RETIRED_FLAT_KEYS | {"proactive_contact"}
 
 
 def _yaml(content: bytes) -> YAML:
@@ -125,15 +142,10 @@ def _is_chat(key: str) -> bool:
     return key.lstrip("~?") in {"llm_chat", "plugins.llm_chat"}
 
 
-def migrate_plugin_nodes(plugin: CommentedMap) -> tuple[str, ...]:
-    """Move existing round-trip YAML nodes; add no defaults or runtime aliases."""
+def migrate_plugin_nodes(plugin: CommentedMap, *, env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+    """Move retained YAML nodes and remove retired ones without expanding templates."""
     old_keys = [key for key in plugin if key in FLAT_TO_NESTED]
-    unknown = [
-        key for key in plugin
-        if not isinstance(key, str)
-        or (not key.startswith("$") and key not in FLAT_TO_NESTED and key not in NESTED_GROUPS)
-    ]
-    if unknown:
+    if any(not isinstance(key, str) or (not key.startswith("$") and key not in _MIGRATABLE_KEYS) for key in plugin):
         raise MigrationError("Unknown llm_chat key; resolve it before migration")
     if old_keys and any(key in NESTED_GROUPS for key in plugin):
         raise MigrationError("Old and nested llm_chat keys coexist; resolve them before migration")
@@ -143,6 +155,14 @@ def migrate_plugin_nodes(plugin: CommentedMap) -> tuple[str, ...]:
         if path in destinations:
             raise MigrationError("Multiple old keys target the same nested field")
         destinations.add(path)
+    if "proactive_contact" in plugin:
+        contact = plugin["proactive_contact"]
+        if not isinstance(contact, Mapping) or contact.keys() - RETIRED_CONTACT_KEYS:
+            raise MigrationError("Invalid or unknown settings in llm_chat.proactive_contact")
+        if "review" in contact:
+            review = contact["review"]
+            if not isinstance(review, Mapping) or review.keys() - RETIRED_REVIEW_KEYS:
+                raise MigrationError("Invalid or unknown settings in llm_chat.proactive_contact.review")
     for old_key in old_keys:
         path = FLAT_TO_NESTED[old_key]
         index = list(plugin).index(old_key)
@@ -160,7 +180,24 @@ def migrate_plugin_nodes(plugin: CommentedMap) -> tuple[str, ...]:
         target[path[-1]] = value
         if comment is not None:
             target.ca.items[path[-1]] = comment
-    return tuple(old_keys)
+    changed = list(old_keys)
+    for key in tuple(plugin):
+        if key == "proactive_contact" or key in RETIRED_FLAT_KEYS:
+            plugin.ca.items.pop(key, None)
+            del plugin[key]
+            changed.append(key)
+    participation = plugin.get("participation")
+    if isinstance(participation, CommentedMap):
+        for key in tuple(participation):
+            if key in RETIRED_PARTICIPATION_KEYS:
+                participation.ca.items.pop(key, None)
+                del participation[key]
+                changed.append(f"participation.{key}")
+        mode = participation.get("default_mode")
+        if isinstance(mode, str) and interpolate_config_values(mode, env or {}) == "ambient":
+            participation["default_mode"] = "directed"
+            changed.append("participation.default_mode")
+    return tuple(changed)
 
 
 def _resolve_externalizations(values: list[str]) -> dict[str, Path]:
@@ -251,7 +288,8 @@ def prepare_migration(
     env: Mapping[str, str] | None = None,
     readonly: bool = True,
 ) -> MigrationPlan:
-    before = capture_config_set(path, readonly=readonly, env_vars=env)
+    environment = load_env_with_environment() if env is None else env
+    before = capture_config_set(path, readonly=readonly, env_vars=environment)
     documents: dict[Path, CommentedMap] = {}
     changed: set[Path] = set()
     moved: list[str] = []
@@ -262,7 +300,7 @@ def prepare_migration(
         if isinstance(key, str) and _is_chat(key):
             if not isinstance(plugin, CommentedMap):
                 raise MigrationError("llm_chat configuration must be an object")
-            keys = migrate_plugin_nodes(plugin)
+            keys = migrate_plugin_nodes(plugin, env=environment)
             if keys:
                 changed.add(before.root)
                 moved.extend(keys)
@@ -271,7 +309,7 @@ def prepare_migration(
             continue
         document = _load(before.files[source].content, source)
         documents[source] = document
-        keys = migrate_plugin_nodes(document)
+        keys = migrate_plugin_nodes(document, env=environment)
         if keys:
             changed.add(source)
             moved.extend(keys)
@@ -286,7 +324,7 @@ def prepare_migration(
     candidate = prepare_config_set(before, replacements, allow_create=bool(externalized))
     # The shared validator is the sole schema/constraint/secret authority, applied
     # to the native merged view, never to an external plugin as if it were root.
-    validate_config(candidate.effective, os.environ if env is None else env)
+    validate_config(candidate.effective, environment)
     return MigrationPlan(before, candidate, tuple(moved), externalized)
 
 
@@ -303,12 +341,15 @@ def apply_migration(plan: MigrationPlan, backup: Path) -> Path | None:
 
 
 def restore_migration(path: Path, backup: Path, *, apply: bool = False) -> bool:
+    # File-set snapshots use lexical absolute paths. On Windows, resolve()
+    # can expand short names and compare unequal to the captured spelling.
+    root = Path(abspath(path))
     before = load_config_set(backup / "before")
     after = load_config_set(backup / "after")
-    if before.root != path.resolve() or after.root != before.root:
+    if before.root != root or after.root != root:
         raise MigrationError("Backup belongs to a different root configuration")
-    recovered = recover_config_set(path) if apply else False
-    current = capture_config_set(path, readonly=not apply)
+    recovered = recover_config_set(root) if apply else False
+    current = capture_config_set(root, readonly=not apply)
     if current.digest == before.digest:
         return recovered
     if current.digest != after.digest:
@@ -336,8 +377,8 @@ def main(argv: list[str] | None = None) -> int:
             requested = _resolve_externalizations(args.externalize)
             plan = prepare_migration(args.path, externalize=requested, readonly=not args.apply)
             if plan.changed and args.apply:
-                backup = args.backup_dir or args.path.resolve().with_name(
-                    args.path.name + ".pre-llm-chat-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
+                backup = args.backup_dir or plan.before.root.with_name(
+                    plan.before.root.name + ".pre-llm-chat-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid4().hex[:8]
                 )
                 apply_migration(plan, backup)
                 sys.stdout.write(f"backup: {backup}\n")

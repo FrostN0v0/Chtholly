@@ -134,26 +134,11 @@ class MemorySettings(ConfigSection):
 
 
 class ParticipationSettings(ConfigSection):
-    decision_api_key: str | None = Field(default=None, title="OpenAI Decisions API 密钥", description="仅访问 OpenAI 官方 Decisions API，不复用聊天网关；使用 OPENAI_DECISIONS_API_KEY 环境变量引用。", json_schema_extra={"format": "password", "writeOnly": True}, repr=False)
-    speaking_threshold: float = Field(default=75.0, title='旁观接话阈值', description='越高越安静；仅自由参与群聊的旁人话题使用。')
-    decision_timeout: float = Field(default=5.0, title='旁观接话判断超时', description='上下文读取与官方 Decisions API 的总期限（秒）；失败交由主模型判断。')
-    default_mode: Literal["directed", "followup", "ambient"] = Field(default="followup", title="新群聊参与方式", description="只用于迁移后首次创建的范围；已有范围保留原权限。", json_schema_extra={"x-enum-titles": ["仅点名回应", "连续对话", "自由参与"]})
-
-
-class ContactReviewSettings(ConfigSection):
-    model: str | None = Field(default=None, title='话题规划模型', description='仅在范围独立启用主动联系时规划真实话题；null 跟随主聊天模型。', json_schema_extra={'x-model-reference': True})
-    request_timeout: float = Field(default=60.0, title='自主复盘请求超时', description='单次内部模型请求超时（秒）；不自动重试。')
-    interval_minutes: int = Field(default=60, title='默认内部复盘间隔', description='已启用范围的默认复盘间隔（分钟）；复盘不等于发送。')
-    daily_limit: int = Field(default=12, title='每日自主复盘上限', description='按上海时区持久记录的每范围每日复盘模型请求上限。')
-    input_chars: int = Field(default=32000, title='话题规划输入上限', description='真实成员证据与话题上下文的合计字符上限。')
-    output_tokens: int = Field(default=4096, title='自主复盘输出上限', description='单次内部结构化复盘的输出 Token 上限。')
-
-
-class ProactiveContactSettings(ConfigSection):
-    daily_limit: int = Field(default=24, title='每日自主联系上限', description='每成员每范围的每日主动联系次数，默认 24 次，包含结果未知的发送；0 仅关闭主动联系。')
-    min_interval_minutes: int = Field(default=5, title='自主联系最小间隔', description='出站联系最小间隔（分钟）；只用于短时防重复，不因未回复延长。')
-    member_idle_days: int = Field(default=14, title='自主联系交互有效期', description='只考虑此天数内有真实交互的成员。')
-    review: ContactReviewSettings = Field(default_factory=ContactReviewSettings, title='真实话题规划', json_schema_extra={"x-ui-collapsed": True})
+    default_mode: Literal["directed", "followup"] = Field(
+        default="followup", title="新群聊参与方式",
+        description="仅用于首次创建的群聊范围。仅点名回应模式处理点名或回复；连续对话模式还允许同一成员在当前会话中继续发言。",
+        json_schema_extra={"x-enum-titles": ["仅点名回应", "连续对话"]},
+    )
 
 
 class ImageGenerationSettings(ConfigSection):
@@ -248,15 +233,14 @@ class ToolSettings(ConfigSection):
 
 
 class LLMChatConfig(ConfigSection):
-    """Native grouped configuration; old flat keys require the explicit migration CLI."""
+    """Native grouped configuration; retired settings require explicit migration."""
 
-    model_config = ConfigDict(title="LLM 聊天配置")
+    model_config = ConfigDict(title="LLM 聊天配置", hide_input_in_errors=True)
     persona: PersonaSettings = Field(default_factory=PersonaSettings, title='角色')
     chat: ChatSettings = Field(default_factory=ChatSettings, title='聊天')
     context: ContextSettings = Field(default_factory=ContextSettings, title='上下文', json_schema_extra={"x-ui-collapsed": True})
     memory: MemorySettings = Field(default_factory=MemorySettings, title='事实记忆')
     participation: ParticipationSettings = Field(default_factory=ParticipationSettings, title='群聊参与')
-    proactive_contact: ProactiveContactSettings = Field(default_factory=ProactiveContactSettings, title='主动联系')
     media: MediaSettings = Field(default_factory=MediaSettings, title='媒体')
     web: WebSettings = Field(default_factory=WebSettings, title='网页')
     delivery: DeliverySettings = Field(default_factory=DeliverySettings, title='消息交付', json_schema_extra={"x-ui-collapsed": True})
@@ -264,7 +248,7 @@ class LLMChatConfig(ConfigSection):
 
     @model_validator(mode="before")
     @classmethod
-    def reject_flat_config(cls, values: object) -> object:
+    def reject_legacy_config(cls, values: object) -> object:
         if isinstance(values, Mapping):
             diagnostic = legacy_config_diagnostic(values)
             if diagnostic:

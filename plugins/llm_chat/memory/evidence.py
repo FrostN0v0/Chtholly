@@ -22,13 +22,15 @@ from ..temporal import turn_time_evidence
 
 _ELIGIBLE_OUTCOMES = frozenset({"completed", "silent", "declined"})
 
-async def capture_member_inputs(db, turn: AgentTurn, events, subject: str, owner: str) -> list[dict[str, object]]:
+async def capture_member_inputs(
+    db, turn: AgentTurn, events, subject: str, owner: str, *, native_chat: bool = True,
+) -> list[dict[str, object]]:
     """Bind each admitted own text to its exact input event, preserving repeated messages."""
     time_index = {item["event_ref"]: item for item in (await turn_time_evidence(db, [turn.id]))[turn.id]}
     candidates = [(json.loads(event.payload_json), event.event_ref) for event in events
                   if event.event_type == "user_input" and event.model_visible]
     captured = []
-    for payload, author in eligible_member_inputs(events, turn.user_id if turn.trigger_kind == "message" else ""):
+    for payload, author in eligible_member_inputs(events, turn.user_id if native_chat else ""):
         if author != subject:
             continue
         text = member_input_text(payload)
@@ -67,7 +69,7 @@ async def enqueue_memory_evidence(
             return False
         turn, scope, context_session = row
         if (
-            (turn.trigger_kind, context_session.purpose) not in {("message", "chat"), ("autonomous", "companion")}
+            turn.trigger_kind != "message" or context_session.purpose != "chat"
             or turn.status not in _ELIGIBLE_OUTCOMES
             or turn.finished_at is None
         ):
@@ -156,10 +158,10 @@ async def enqueue_memory_evidence(
 
 
 async def enqueue_participant_memory_evidence(*, turn_id: int, persona_prompt: str, model: str) -> int:
-    """Capture only directed/confirmed-engaged authors, not a whole ambient batch."""
+    """Capture only attributable real member inputs from a native chat turn."""
     async with get_session() as db:
         turn = await db.get(AgentTurn, turn_id)
-        if turn is None:
+        if turn is None or turn.trigger_kind != "message":
             return 0
         events = await member_input_events(db, turn_id)
         channel = await db.scalar(
@@ -168,7 +170,7 @@ async def enqueue_participant_memory_evidence(*, turn_id: int, persona_prompt: s
             .where(ContextSession.id == turn.session_id)
         )
         subjects = {author for _, author in eligible_member_inputs(
-            events, turn.user_id if turn.trigger_kind == "message" else "",
+            events, turn.user_id,
         )}
     if channel is None:
         return 0

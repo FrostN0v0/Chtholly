@@ -15,12 +15,13 @@ from sqlalchemy.orm import defer
 from .models import AgentTurn, ChatScope, AgentEvent, ReminderTask, ContextSession, ReminderOccurrence
 from .questions import store as question_store
 from .activity_changes import activity_changes, activity_revisions
-from .companion.models import CompanionReview, CompanionContact, ContactReview
+from .legacy_companion_models import CompanionReview, CompanionContact, ContactReview
 from .conversation_journal import store as journal_store
 from .reminder_admin_queries import _project, _source_rows
 from .reminder_admin_inspection import _occurrence_projection
 from .companion_admin_projection import CompanionAdminError, utc
 from .session_activity_companion import CompanionActivity
+from .session_review_records import archive_tables
 
 _SCAN_LIMIT = 100
 _SNAPSHOT_MODELS = (AgentTurn, AgentEvent, ReminderTask, ReminderOccurrence, CompanionReview, CompanionContact, ContactReview)
@@ -141,18 +142,19 @@ def _candidate_queries(
         )
     )
     if refs is None:
-        return union_all(direct, reviews, current_reviews, contacts, reminders, occurrences).subquery()
+        return union_all(direct, *(query for maximum, query in (
+            (review_max, reviews), (maxima[6], current_reviews), (contact_max, contacts),
+        ) if maximum), reminders, occurrences).subquery()
     queries = []
     if refs.get("turn"):
-        queries.extend((
-            direct.where(AgentTurn.turn_ref.in_(refs["turn"])),
-            contacts.where(AgentTurn.turn_ref.in_(refs["turn"])),
-        ))
+        queries.append(direct.where(AgentTurn.turn_ref.in_(refs["turn"])))
+        if contact_max:
+            queries.append(contacts.where(AgentTurn.turn_ref.in_(refs["turn"])))
     if refs.get("review"):
-        queries.extend((
-            reviews.where(CompanionReview.lease_token.in_(refs["review"])),
-            current_reviews.where(ContactReview.lease_token.in_(refs["review"])),
-        ))
+        if review_max:
+            queries.append(reviews.where(CompanionReview.lease_token.in_(refs["review"])))
+        if maxima[6]:
+            queries.append(current_reviews.where(ContactReview.lease_token.in_(refs["review"])))
     if refs.get("reminder"):
         queries.append(reminders.where(ReminderTask.task_ref.in_(refs["reminder"])))
     occurrence_refs = [*refs.get("reminder_occurrence", []), *refs.get("occurrence", [])]
@@ -242,6 +244,7 @@ async def conversation_activity(
                 "coverage": coverage,
                 "_turns": {},
             }
+        tables = await archive_tables(db)
         if cursor:
             maxima, position, change_cursor = _decode(cursor, source)
             retained = await activity_changes(source, after=change_cursor, limit=1, session_factory=session_factory)
@@ -256,6 +259,9 @@ async def conversation_activity(
                     "coverage": coverage,
                     "_turns": {},
                 }
+            for index in range(4, 7):
+                if _SNAPSHOT_MODELS[index].__tablename__ not in tables:
+                    maxima[index] = 0
         else:
             maxima = list(
                 (
@@ -263,7 +269,8 @@ async def conversation_activity(
                         select(
                             *(
                                 select(func.coalesce(func.max(_row_id(model)), 0)).select_from(model).scalar_subquery()
-                                for model in _SNAPSHOT_MODELS
+                                if index < 4 or model.__tablename__ in tables else literal(0)
+                                for index, model in enumerate(_SNAPSHOT_MODELS)
                             )
                         )
                     )
@@ -275,7 +282,7 @@ async def conversation_activity(
             ]
             position = None
         if refs is not None:
-            if refs.get("review"):
+            if refs.get("review") and maxima[6]:
                 aliases = (await db.execute(select(ContactReview.lease_token).where(
                     ContactReview.scope_id == source.scope_id,
                     ContactReview.committed_ref.in_(refs["review"]),
@@ -411,11 +418,11 @@ async def conversation_activity(
                     )
                 ).all()
             )
-        companion = CompanionActivity(db, source, event_max=maxima[1], turn_max=maxima[0])
-        await companion.prefetch(
-            [item.ref for item in batch if item.kind == "review"],
-            [item.ref for item in batch if item.kind == "contact"],
-        )
+        companion = CompanionActivity(db, source, tables=tables, event_max=maxima[1], turn_max=maxima[0])
+        reviews = [item.ref for item in batch if item.kind == "review"]
+        contacts = [item.ref for item in batch if item.kind == "contact"]
+        if reviews or contacts:
+            await companion.prefetch(reviews, contacts)
         items: list[dict[str, object]] = []
         turns: dict[int, tuple[AgentTurn, ContextSession]] = {}
         processed = 0

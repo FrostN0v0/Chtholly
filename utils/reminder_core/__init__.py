@@ -11,7 +11,7 @@ from .policy import (
     InvalidTaskStateError,
     parse_schedule,
     validate_task_text,
-    schedule_autonomous,
+    schedule_next_occurrence,
 )
 
 __all__ = [
@@ -27,6 +27,6 @@ __all__ = [
     "TaskState",
     "WakeupHistoryEntry",
     "parse_schedule",
-    "schedule_autonomous",
+    "schedule_next_occurrence",
     "validate_task_text",
 ]

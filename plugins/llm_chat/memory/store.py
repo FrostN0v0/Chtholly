@@ -22,7 +22,7 @@ from .sqlite import begin_sqlite_write, commit_memory_write
 from .types import MemoryBatch, MemoryClaimDeferred, MemoryConflict
 from .provenance import captured_sources, item_sources
 from .evidence import capture_member_inputs
-from ..models import AgentTurn
+from ..models import AgentTurn, ContextSession
 from ..participant_evidence import member_input_events
 
 _MAX_BATCH_CHARS = 96_000
@@ -70,43 +70,58 @@ async def claim_memory_extraction(
             )
             .distinct().order_by(MemoryEvidence.turn_id).limit(batch_size)
         )
-        candidates = list((await db.scalars(
-            select(MemoryEvidence).where(
+        candidates = (await db.execute(
+            select(MemoryEvidence, (AgentTurn.trigger_kind == "message") & (ContextSession.purpose == "chat"))
+            .outerjoin(AgentTurn, AgentTurn.id == MemoryEvidence.turn_id)
+            .outerjoin(ContextSession, ContextSession.id == AgentTurn.session_id)
+            .where(
                 MemoryEvidence.user_id == user_id,
                 MemoryEvidence.channel_id == channel_id,
                 MemoryEvidence.status.in_(("pending", "failed")),
                 MemoryEvidence.turn_id.in_(turn_ids),
             ).order_by(MemoryEvidence.turn_id, MemoryEvidence.subject_user_id)
-        )).all())
+        )).all()
         if not candidates:
             return None
         owner = await ensure_memory_owner(db, user_id, channel_id)
         if owner.claim_ref:
             raise MemoryClaimDeferred
-        grouped: dict[int, list[MemoryEvidence]] = {}
-        for evidence in candidates:
-            grouped.setdefault(evidence.turn_id, []).append(evidence)
+        grouped: dict[int, list[tuple[MemoryEvidence, bool | None]]] = {}
+        for evidence, native_chat in candidates:
+            grouped.setdefault(evidence.turn_id, []).append((evidence, native_chat))
         selected: list[MemoryEvidence] = []
         episodes: list[dict[str, JSONType]] = []
         characters = 0
-        for rows in grouped.values():
-            if any(row.persona_prompt != candidates[0].persona_prompt for row in rows):
+        for group in grouped.values():
+            rows = [row for row, _ in group]
+            if any(row.persona_prompt != candidates[0][0].persona_prompt for row in rows):
                 break
             size = sum(len(row.payload_json) for row in rows)
             if selected and characters + size > _MAX_BATCH_CHARS:
                 break
+            native_chat = group[0][1] is True
             sources = []
+            legacy_source = None
             for row in rows:
                 payload = json.loads(row.payload_json)
                 if not isinstance(payload, dict) or payload.get("turn_id") != row.turn_id or not isinstance(payload.get("user"), str):
                     raise ValueError("Memory evidence has an invalid captured episode")
-                if "inputs" not in payload:
-                    turn = await db.get(AgentTurn, row.turn_id)
-                    if turn is None:
-                        raise ValueError("Legacy memory evidence has no source turn")
-                    events = await member_input_events(db, row.turn_id)
-                    payload["inputs"] = await capture_member_inputs(db, turn, events, row.subject_user_id, user_id)
-                    payload["turn_created_at"] = payload.pop("received_at", None)
+                if not native_chat or "inputs" not in payload:
+                    # Rebuild historical input from exact native events, not simulated prose.
+                    if legacy_source is None:
+                        turn = await db.get(AgentTurn, row.turn_id)
+                        if turn is None:
+                            raise ValueError("Legacy memory evidence has no source turn")
+                        legacy_source = turn, await member_input_events(db, row.turn_id)
+                    turn, events = legacy_source
+                    inputs = await capture_member_inputs(
+                        db, turn, events, row.subject_user_id, user_id, native_chat=native_chat,
+                    )
+                    payload["inputs"] = inputs
+                    payload["user"] = "\n\n".join(str(item["text"]) for item in inputs)
+                    payload.pop("assistant", None)
+                    if "received_at" in payload:
+                        payload["turn_created_at"] = payload.pop("received_at")
                 sources.append(cast(dict[str, JSONType], payload))
             episode = dict(sources[0])
             if len(sources) > 1:

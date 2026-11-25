@@ -5,14 +5,15 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from sqlalchemy import case, func, insert, select, literal
+from sqlalchemy import case, column, func, insert, inspect, literal, select, table
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import ChatScope, MigrationState, ScopePersonaSelection
-from .companion.models import CompanionMode
+from .legacy_companion_models import CompanionMode
 from .scope_policy_models import ScopePolicy
 
-MIGRATION_KEY = "scope_policy_v1"
+MIGRATION_KEY = "scope_policy_v2"
+_V1 = table("chat_scope_policies", *(column(name) for name in ("scope_id", "participation", "revision", "persona_key")))
 
 
 async def migrate_scope_policies(db: AsyncSession, *, now: datetime, default_persona: str) -> int:
@@ -21,55 +22,35 @@ async def migrate_scope_policies(db: AsyncSession, *, now: datetime, default_per
     state = await db.get(MigrationState, MIGRATION_KEY)
     if state is not None and state.status == "completed":
         return 0
-    invalid_scope = await db.scalar(
-        select(CompanionMode.scope_id)
-        .join(ChatScope, ChatScope.id == CompanionMode.scope_id)
-        .where(CompanionMode.mode.not_in(("normal", "companion")))
-        .limit(1)
+    connection = await db.connection()
+    has_v1, has_companion = await connection.run_sync(
+        lambda conn: (inspect(conn).has_table(_V1.name), inspect(conn).has_table(CompanionMode.__tablename__))
     )
-    if invalid_scope is not None:
-        raise ValueError("Cannot migrate an unrecognized historical scope mode")
-
     missing_policy = ~select(ScopePolicy.scope_id).where(ScopePolicy.scope_id == ChatScope.id).exists()
     count = int(await db.scalar(select(func.count()).select_from(ChatScope).where(missing_policy)) or 0)
     high_water = int(await db.scalar(select(func.max(ChatScope.id))) or 0)
-    companion = CompanionMode.mode == "companion"
-    source = (
-        select(
-            ChatScope.id,
-            case((companion, "ambient"), else_="directed"),
-            case((companion, True), else_=False),
-            func.coalesce(CompanionMode.revision, 0) + 1,
-            func.coalesce(CompanionMode.persona_key, ScopePersonaSelection.persona_key, default_persona),
-            func.coalesce(CompanionMode.context_revision, 0),
-            CompanionMode.next_review_at,
-            literal(None),
-            literal(None),
-            literal(now),
-        )
-        .select_from(ChatScope)
-        .outerjoin(CompanionMode, CompanionMode.scope_id == ChatScope.id)
-        .outerjoin(ScopePersonaSelection, ScopePersonaSelection.scope_id == ChatScope.id)
-        .where(missing_policy)
-    )
-    await db.execute(
-        insert(ScopePolicy).from_select(
-            (
-                "scope_id",
-                "participation",
-                "proactive_contact",
-                "revision",
-                "persona_key",
-                "context_revision",
-                "next_review_at",
-                "review_token",
-                "review_deadline",
-                "updated_at",
-            ),
-            source,
-            include_defaults=False,
-        )
-    )
+    sources = ChatScope.__table__.outerjoin(ScopePersonaSelection.__table__, ScopePersonaSelection.scope_id == ChatScope.id)
+    participation = literal("directed")
+    revisions = []
+    personas = [ScopePersonaSelection.persona_key]
+    if has_v1:
+        sources = sources.outerjoin(_V1, _V1.c.scope_id == ChatScope.id)
+        participation = case((_V1.c.participation == "followup", "followup"), else_="directed")
+        revisions.append(_V1.c.revision)
+        personas.append(_V1.c.persona_key)
+    if has_companion:
+        sources = sources.outerjoin(CompanionMode.__table__, CompanionMode.scope_id == ChatScope.id)
+        revisions.append(CompanionMode.revision)
+        personas.append(CompanionMode.persona_key)
+
+    # No exchange from before the cutover can continue under the migrated epoch.
+    revision = func.coalesce(*revisions, 0) + 1 if revisions else literal(1)
+    source = select(
+        ChatScope.id, participation, revision, func.coalesce(*personas, default_persona), literal(now)
+    ).select_from(sources).where(missing_policy)
+    await db.execute(insert(ScopePolicy).from_select(
+        ("scope_id", "participation", "revision", "persona_key", "updated_at"), source, include_defaults=False
+    ))
     if state is None:
         state = MigrationState(key=MIGRATION_KEY)
         db.add(state)

@@ -39,8 +39,6 @@ async def apply_model_steering(messages: list[Message]) -> None:
         return
     token = _APPLYING.set(True)
     try:
-        if state.on_request is not None:
-            state.on_request(project_model_messages(messages))
         additions = await state.drain()
         messages.extend(normalize_model_messages(additions))
         if additions:
@@ -85,19 +83,10 @@ async def invoke_with_steering(
                     )
                     await recorder.flush()
                 raise RuntimeError("Steered request exceeds the captured input budget")
-        revision = state.application_revision
-        applied = getattr(state, "model_request_applied", None)
-        if applied is not None:
-            await applied()
+        revision = state.applied_revision
         response = await invoke(messages, *args, **kwargs)
         if not state.pending:
             return response
-        if state.on_request is not None:
-            # Companion overflow returns only unapplied sources. Keep this exact
-            # candidate if no fitting correction changed the model transcript.
-            await apply_model_steering(messages)
-            if state.application_revision == revision:
-                return response
         # Nothing from this candidate has crossed the external-tool boundary.
         discard_pending_native_images()
         recorder = current_model_audit()

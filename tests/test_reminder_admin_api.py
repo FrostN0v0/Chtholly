@@ -79,6 +79,7 @@ async def seed(
     ref: str = "task_a",
     due_minutes: int = 30,
     status: str = "active",
+    origin: str = "user",
 ) -> None:
     async with factory() as db:
         db.add(
@@ -92,6 +93,7 @@ async def seed(
                 goal="Original goal",
                 due_at=datetime.utcnow() + timedelta(minutes=due_minutes),
                 status=status,
+                origin=origin,
             )
         )
         await db.commit()
@@ -279,6 +281,20 @@ async def test_confirmed_or_unknown_past_due_requires_future_reschedule(
         )
         assert resumed.status_code == 200
         assert resumed.json()["item"]["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_archived_reminder_can_be_read_but_not_cancelled(admin):
+    app, factory, (first, _) = admin
+    await seed(factory, first, origin="autonomous")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
+        path = "/api/llm-chat/reminders/tasks/task_a"
+        response = await client.post(
+            f"{path}/manage", json={"scope_ref": "scope_first", "revision": 0, "action": "cancel"}, headers=headers()
+        )
+        assert response.status_code == 409
+        item = (await client.get(path)).json()["item"]
+        assert (item["origin"], item["status"], item["revision"]) == ("autonomous", "active", 0)
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,7 @@ def candidate_queries(source: ContextSession, maximum: int) -> tuple[Any, Any]:
 async def messages(
     db: Any, source: ContextSession, scope: ChatScope, *, ids: list[int] | None = None, refs: list[str] | None = None
 ) -> list[dict[str, Any]]:
-    """Hydrate selected message revisions, never admission histories or batch sources."""
+    """Hydrate only the selected message revisions."""
     if not ids and not refs:
         return []
     rows = (await db.execute(
@@ -66,7 +66,6 @@ async def coverage(db: Any) -> dict[str, object]:
         "collection_started_at": utc(state.started_at) if state else None,
         "archive_complete": False,
         "legacy_complete": False,
-        "legacy_scores_available": False,
         "status": "collecting" if state and journal_ready() else "not_ready",
         "gaps": json.loads(state.gaps_json) if state else [],
     }

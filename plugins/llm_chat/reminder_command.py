@@ -119,7 +119,7 @@ async def reminder_list(session: Session, page: int = 1) -> str:
     if not 1 <= page <= 50:
         return "页码应在 1 到 50 之间。"
     tasks = await store.list_tasks(**owner.task_scope(), limit=11, offset=(page - 1) * 10)
-    header = "明确提醒（不随主动联系偏好关闭）"
+    header = "我的提醒"
     if not tasks:
         return header + ("\n本页暂无提醒。" if page > 1 else "\n暂无提醒。")
     lines = [header, f"提醒第 {page} 页：", *(_line(task) for task in tasks[:10])]

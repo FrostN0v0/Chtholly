@@ -14,12 +14,10 @@ from sqlalchemy.orm import defer
 from entari_plugin_database import get_session
 
 from .models import AgentTurn, ChatScope, AgentEvent, ContextSession
-from .companion.types import CompanionCorruptState
-from .companion.models import CompanionMember, CompanionContact, CompanionChatEvidence
+from .legacy_companion_models import CompanionMember, CompanionContact, CompanionChatEvidence
 from .core.personality import validate_persona_key
 from .participant_evidence import has_member_inputs
 from .session_inspection import summarize_usage, project_model_calls
-from .companion.persistence import receipts
 from .companion_admin_projection import (
     REVIEW_STATUSES,
     CompanionAdminError,
@@ -29,7 +27,7 @@ from .companion_admin_projection import (
     bounded_value,
     reflection_records,
 )
-from .session_review_records import ReviewRecord, review_records, review_record
+from .session_review_records import ReviewRecord, archive_tables, review_records, review_record
 
 _MAX_EVENTS = 64
 _MAX_CONTACTS = 20
@@ -316,11 +314,23 @@ async def _contact_links(db: Any, contacts: Sequence[CompanionContact]) -> dict[
     }
 
 
-def _contact_item(row: CompanionContact, links: Mapping[str, object], *, detail: bool = False) -> dict[str, object]:
+def _confirmed_receipt_count(raw: str) -> int | None:
+    """Count only well-formed historical receipts; never expose their IDs."""
     try:
-        count = len(receipts(row))
-    except CompanionCorruptState:
-        count = None
+        values = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if (
+        not isinstance(values, list)
+        or any(not isinstance(value, str) or not value.strip() or len(value) > 200 for value in values)
+        or len(values) != len(set(values))
+    ):
+        return None
+    return len(values)
+
+
+def _contact_item(row: CompanionContact, links: Mapping[str, object], *, detail: bool = False) -> dict[str, object]:
+    count = _confirmed_receipt_count(row.confirmed_receipts_json)
     proposal = json_object(row.proposal_json)
     target = proposal.get("target", "member") if proposal is not None else None
     item: dict[str, object] = {
@@ -422,7 +432,12 @@ async def companion_reviews(
             raise CompanionAdminError("Invalid persona_key") from None
     async with (session_factory or get_session)() as db:
         scope = await scoped_scope(db, scope_ref)
-        records = review_records()
+        tables = await archive_tables(db)
+        records = review_records(tables)
+        if records is None:
+            if cursor:
+                raise CompanionAdminError("Invalid review cursor", code="invalid_cursor")
+            return {"items": [], "next_cursor": None}
         query = select(records).where(records.c.scope_id == scope.id)
         if persona_key:
             query = query.where(records.c.persona_key == persona_key)
@@ -447,14 +462,16 @@ async def companion_reviews(
         more, rows = len(rows) > limit, rows[:limit]
         native = await _native_turns(db, scope.id, rows)
         audit, audit_truncated = await _audits(db, [turn.id for turn, _ in native.values()])
-        contacts, contacts_truncated = await _contacts(db, scope.id, rows)
+        contacts, contacts_truncated = (
+            await _contacts(db, scope.id, rows) if CompanionContact.__tablename__ in tables else ({}, set())
+        )
         links = await _contact_links(db, [contact for rows_ in contacts.values() for contact in rows_])
         items = []
         for row in rows:
             linked = native.get(row.lease_token)
             events = audit.get(linked[0].id, []) if linked else []
             item = _summary(
-                row, linked, events, [_contact_item(contact, links) for contact in contacts[row.lease_token]]
+                row, linked, events, [_contact_item(contact, links) for contact in contacts.get(row.lease_token, [])]
             )
             item["audit_truncated"] = bool(linked and linked[0].id in audit_truncated)
             item["contacts_truncated"] = row.lease_token in contacts_truncated
@@ -502,11 +519,12 @@ async def _evidence_links(
     review: ReviewRecord,
     pairs: set[tuple[str, int]],
     *,
+    tables: frozenset[str],
     source_session_id: int | None = None,
     events_by_turn: Mapping[int, Sequence[AgentEvent]] | None = None,
     include_finished_at: bool = False,
 ) -> list[dict[str, object]]:
-    if not pairs:
+    if not pairs or not {CompanionChatEvidence.__tablename__, CompanionMember.__tablename__} <= tables:
         return []
     rows = (
         await db.execute(
@@ -585,7 +603,10 @@ async def companion_review_detail(
         raise CompanionAdminError("Unknown review_ref", code="review_not_found", status=404)
     async with (session_factory or get_session)() as db:
         scope = await scoped_scope(db, scope_ref)
-        candidates = review_records()
+        tables = await archive_tables(db)
+        candidates = review_records(tables)
+        if candidates is None:
+            raise CompanionAdminError("Unknown review_ref", code="review_not_found", status=404)
         row = review_record((await db.execute(select(candidates).where(
             candidates.c.scope_id == scope.id,
             (candidates.c.lease_token == review_ref) | (candidates.c.committed_ref == review_ref),
@@ -602,8 +623,10 @@ async def companion_review_detail(
         else:
             grouped, audit_truncated = await _audits(db, [native[0].id] if native else [])
             events = grouped.get(native[0].id, []) if native else []
-        grouped_contacts, contact_truncated = await _contacts(db, scope.id, [row])
-        contacts = grouped_contacts[row.lease_token]
+        grouped_contacts, contact_truncated = (
+            await _contacts(db, scope.id, [row]) if CompanionContact.__tablename__ in tables else ({}, set())
+        )
+        contacts = grouped_contacts.get(row.lease_token, [])
         links = await _contact_links(db, contacts)
         item = _summary(row, native, events, [_contact_item(contact, links, detail=True) for contact in contacts])
         records = reflection_records(events, review_ref=row.committed_ref or row.lease_token)
@@ -627,6 +650,7 @@ async def companion_review_detail(
                     db,
                     row,
                     _evidence_pairs(state, proposal, contacts),
+                    tables=tables,
                     events_by_turn={native[0].id: events} if native else None,
                 ),
                 "changes": {

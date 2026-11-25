@@ -1,28 +1,59 @@
-"""Read-only snapshots and CAS mutations for independent scope permissions."""
+"""Read-only policy snapshots and CAS mutations for passive participation."""
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from sqlalchemy import update
+from typing import TYPE_CHECKING
 
-from .models import MigrationState, ScopePersonaSelection
-from .scope_policy_models import ScopePolicy
+from satori import Channel, ChannelType
+from sqlalchemy import select, update
+
+from .db import session, transaction
+from .models import ChatScope, MigrationState, ScopePersonaSelection
+from .scope_policy_models import ScopeChannelKind, ScopePolicy
 from .scope_policy_migration import MIGRATION_KEY
-from .companion.persistence import policy_snapshot, transaction, naive, invalidate
-from .companion.types import ScopePolicySnapshot, CompanionConflict
+
+if TYPE_CHECKING:
+    from .session_manager import BaselineFingerprint
+
+_PARTICIPATION = frozenset({"directed", "followup"})
+
+
+@dataclass(frozen=True, slots=True)
+class ScopePolicySnapshot:
+    scope_id: int
+    participation: str
+    revision: int
+    persona_key: str
+
+
+class ScopePolicyConflict(RuntimeError):
+    """A native scope or its policy changed before a mutation."""
+
+
+def policy_baseline(baseline: BaselineFingerprint, participation: str) -> BaselineFingerprint:
+    if participation not in _PARTICIPATION:
+        raise ValueError("Unknown participation policy")
+    return replace(baseline, policy_version=f"{baseline.policy_version}:participation:{participation}:v2")
+
+
+def _snapshot(row: ScopePolicy) -> ScopePolicySnapshot:
+    return ScopePolicySnapshot(row.scope_id, row.participation, row.revision, row.persona_key)
 
 
 def _now(now):
-    return naive(now or datetime.now(UTC))
+    value = now or datetime.now(UTC)
+    return value.astimezone(UTC).replace(tzinfo=None) if value.tzinfo is not None else value
 
 
 async def load_scope_policy(db, scope_id: int) -> ScopePolicySnapshot | None:
     row = await db.get(ScopePolicy, scope_id)
-    return policy_snapshot(row, scope_id) if row is not None else None
+    return _snapshot(row) if row is not None else None
 
 
 async def ensure_scope_policy(db, scope, persona_key: str, *, default_mode: str = "followup", now=None) -> ScopePolicySnapshot:
-    if default_mode not in {"directed", "followup", "ambient"}:
+    if default_mode not in _PARTICIPATION:
         raise ValueError("Invalid default participation")
     existing = await load_scope_policy(db, scope.id)
     if existing is not None:
@@ -39,36 +70,32 @@ async def ensure_scope_policy(db, scope, persona_key: str, *, default_mode: str 
         raise RuntimeError("Scope policy migration boundary is invalid")
     if scope.id <= high_water:
         raise RuntimeError("Historical scope is missing its migrated policy")
-    row = ScopePolicy(scope_id=scope.id, participation=default_mode, proactive_contact=False,
-                      revision=0, persona_key=persona_key, context_revision=0, updated_at=_now(now))
+    row = ScopePolicy(scope_id=scope.id, participation=default_mode, revision=0, persona_key=persona_key,
+                      updated_at=_now(now))
     db.add(row)
     await db.flush()
-    return policy_snapshot(row, scope.id)
+    return _snapshot(row)
 
 
 async def invalidate_scope_participation(scope_id: int, *, session_factory=None) -> None:
-    """Fence before awaiting any old receipts; no database lock spans settlement."""
+    """Fence the live owner and clear durable continuation for a reset or policy change."""
     from .channel_turns import fence_participant_scope
-    from .companion.runtime import current_companion_service
     from .participant_exchanges import close_scope_exchanges
 
     fence_participant_scope(scope_id)
-    runtime = current_companion_service()
-    if runtime is not None:
-        await runtime.cancel_scope(scope_id)
     await close_scope_exchanges(scope_id, session_factory=session_factory)
 
 
 async def _update_scope_policy(scope_id: int, *, expected_revision: int, participation: str,
-                              proactive_contact: bool, persona_key: str, now=None,
-                              session_factory=None, explicit_persona: bool = False) -> ScopePolicySnapshot:
-    if participation not in {"directed", "followup", "ambient"} or type(proactive_contact) is not bool or not persona_key:
+                              persona_key: str, now=None, session_factory=None,
+                              explicit_persona: bool = False) -> ScopePolicySnapshot:
+    if participation not in _PARTICIPATION or not persona_key:
         raise ValueError("Invalid scope policy")
     async with transaction(session_factory) as db:
         row = await db.get(ScopePolicy, scope_id)
         if row is None or row.revision != expected_revision:
-            raise CompanionConflict("Scope policy revision changed")
-        current = policy_snapshot(row, scope_id)
+            raise ScopePolicyConflict("Scope policy revision changed")
+        current = _snapshot(row)
         selection_changed = False
         if explicit_persona:
             selection = await db.get(ScopePersonaSelection, scope_id)
@@ -79,44 +106,66 @@ async def _update_scope_policy(scope_id: int, *, expected_revision: int, partici
             elif selection_changed:
                 selection.persona_key = persona_key
                 selection.updated_at = _now(now)
-        if not selection_changed and (current.participation, current.proactive_contact, current.persona_key) == (participation, proactive_contact, persona_key):
+        if not selection_changed and (current.participation, current.persona_key) == (participation, persona_key):
             return current
-        await invalidate(db, row, _now(now), "scope_policy_changed")
         result = await db.execute(update(ScopePolicy).where(
             ScopePolicy.scope_id == scope_id, ScopePolicy.revision == expected_revision
-        ).values(participation=participation, proactive_contact=proactive_contact, persona_key=persona_key,
-                 revision=expected_revision + 1, context_revision=ScopePolicy.context_revision + 1,
-                 next_review_at=(_now(now) if proactive_contact and not current.proactive_contact
-                                 and current.next_review_at is None else
-                                 (naive(current.next_review_at) if current.next_review_at is not None else None)),
-                 review_token=None, review_deadline=None, updated_at=_now(now)))
+        ).values(participation=participation, persona_key=persona_key, revision=expected_revision + 1,
+                 updated_at=_now(now)))
         if result.rowcount != 1:
-            raise CompanionConflict("Scope policy revision changed")
-        await db.flush()
-        db.expire_all()
-        snapshot = await load_scope_policy(db, scope_id)
+            raise ScopePolicyConflict("Scope policy revision changed")
     await invalidate_scope_participation(scope_id, session_factory=session_factory)
-    return snapshot
+    return ScopePolicySnapshot(scope_id, participation, expected_revision + 1, persona_key)
 
 
 async def update_scope_policy(scope_id: int, *, expected_revision: int, participation: str,
-                              proactive_contact: bool, persona_key: str, now=None,
-                              session_factory=None, explicit_persona: bool = False) -> ScopePolicySnapshot:
+                              persona_key: str, now=None, session_factory=None,
+                              explicit_persona: bool = False) -> ScopePolicySnapshot:
     from .personality import persona_scope_lock
     async with persona_scope_lock(scope_id):
         return await _update_scope_policy(scope_id, expected_revision=expected_revision,
-            participation=participation, proactive_contact=proactive_contact, persona_key=persona_key,
+            participation=participation, persona_key=persona_key,
             now=now, session_factory=session_factory, explicit_persona=explicit_persona)
 
 
 async def rebind_scope_persona(scope_id: int, persona_key: str, *, now=None, session_factory=None,
                                explicit_persona: bool = False) -> ScopePolicySnapshot:
-    from .companion.persistence import session
     async with session(session_factory) as db:
         current = await load_scope_policy(db, scope_id)
     if current is None:
         raise ValueError("Scope policy does not exist")
     return await update_scope_policy(scope_id, expected_revision=current.revision,
-                                    participation=current.participation, proactive_contact=current.proactive_contact,
+                                    participation=current.participation,
                                     persona_key=persona_key, now=now, session_factory=session_factory,
                                     explicit_persona=explicit_persona)
+
+
+async def bind_scope_channel(scope: ChatScope, channel: Channel, *, session_factory=None) -> None:
+    """Remember a channel kind only from its matching native channel observation."""
+    if not isinstance(channel, Channel) or channel.id != scope.channel_id:
+        raise ScopePolicyConflict("Native channel does not match its scope")
+    if channel.type not in {ChannelType.TEXT, ChannelType.DIRECT}:
+        raise ScopePolicyConflict("Scope requires a native text or direct channel")
+    kind = "direct" if channel.type == ChannelType.DIRECT else "text"
+    query = (
+        select(ChatScope.platform, ChatScope.account_id, ChatScope.channel_id, ScopeChannelKind.kind)
+        .outerjoin(ScopeChannelKind, ScopeChannelKind.scope_id == ChatScope.id)
+        .where(ChatScope.id == scope.id)
+    )
+
+    async def already_bound(db) -> bool:
+        row = (await db.execute(query)).one_or_none()
+        if row is None or (row.platform, row.account_id, row.channel_id) != (
+            scope.platform, scope.account_id, scope.channel_id
+        ):
+            raise ScopePolicyConflict("Native channel scope changed before binding")
+        if row.kind is not None and row.kind != kind:
+            raise ScopePolicyConflict("Native channel kind changed")
+        return row.kind is not None
+
+    async with session(session_factory) as db:
+        if await already_bound(db):
+            return
+    async with transaction(session_factory) as db:
+        if not await already_bound(db):
+            db.add(ScopeChannelKind(scope_id=scope.id, kind=kind))

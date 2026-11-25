@@ -1,7 +1,8 @@
 # Advanced opt-in example; this is not the default startup configuration.
 # Copy to entari.local.yml, remove unwanted plugin/adapter sections, and fill .env.
 # Replace the sample model catalog with models your own provider supports.
-# Migrate existing settings with scripts/migrate_llm_chat_config.py (dry-run by default).
+# Upgrade older llm_chat settings: uv run python scripts/migrate_llm_chat_config.py entari.local.yml
+# Review the dry-run first, then append --apply to back up and update the configuration.
 # Split plugins only through explicit --externalize PLUGIN=config/PLUGIN.yml and native plugins.$files.
 basic:
   ignore_self_message: true
@@ -211,9 +212,6 @@ plugins:
         request_timeout: 60.0
         batch_size: 8
         debounce_seconds: 2.0
-      # New scopes follow up after addressed replies; proactive contact stays independently opt-in.
-      # Optional official OpenAI Decisions scoring for unaddressed ambient-group input.
-      # Missing credentials or an unavailable score defer to the main model's reply decision.
         profile_fact_limit: 50
       enabled: true
       embedding:
@@ -249,22 +247,8 @@ plugins:
             tags 给出 6-12 个简短的情绪、语气、主体、动作和风格标签。
             不要仅因角色在微笑、起床或背景明亮就标记早安；是否适合问候必须服从文字本意。
     participation:
+      # Follow up only with the same member in an ongoing addressed conversation.
       default_mode: followup
-      decision_api_key: ${{ env.get('OPENAI_DECISIONS_API_KEY', '') }}
-      speaking_threshold: 75.0
-      decision_timeout: 5.0
-      # This model selects bounded real-topic contact review, not ordinary conversation.
-    proactive_contact:
-      review:
-        model:
-        request_timeout: 60.0
-        interval_minutes: 60
-        daily_limit: 12
-        input_chars: 32000
-        output_tokens: 4096
-      daily_limit: 24
-      min_interval_minutes: 5
-      member_idle_days: 14
   server:
     direct_adapter: true
     token: ${{ env.ONEBOT_TOKEN }}

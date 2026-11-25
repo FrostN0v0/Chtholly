@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
+from satori import ChannelType
 from sqlalchemy import select
 from arclet.entari import Session, command, plugin_config
 from arclet.alconna import Args
@@ -30,10 +31,13 @@ from .session_manager import (
     resolve_scope_identity,
 )
 from .core.personality import ResolvedPersona, resolve_persona
-from .companion.context import policy_baseline
+from .agent_context import current_agent_access
 from .session_inspection import session_usage, session_context_summary
 from .core.self_reference import resolve_self_reference_image
-from .scope_policy_store import ensure_scope_policy, rebind_scope_persona, invalidate_scope_participation
+from .scope_policy_store import (
+    policy_baseline, load_scope_policy, ensure_scope_policy, update_scope_policy, rebind_scope_persona,
+    invalidate_scope_participation,
+)
 
 config = plugin_config(LLMChatConfig)
 _superuser_check = superusers().check
@@ -51,7 +55,7 @@ async def _baseline(scope: ChatScope, persona: ResolvedPersona):
     )
     async with get_session() as db, db.begin():
         policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode)
-    return policy_baseline(baseline, policy.participation, proactive_contact=policy.proactive_contact)
+    return policy_baseline(baseline, policy.participation)
 
 
 async def _existing_scope(session: Session) -> ChatScope | None:
@@ -66,6 +70,36 @@ async def _existing_scope(session: Session) -> ChatScope | None:
                 )
             )
         ).scalar_one_or_none()
+
+
+@command.on("llmchat participation {requested}", args={"requested": Args["requested?", str]})
+async def participation_command(session: Session, requested: str = "") -> str:
+    """Choose how an addressed member conversation continues; never initiate one."""
+    if session.channel.type != ChannelType.TEXT:
+        return "参与方式只用于群聊；私聊直接回应本人消息。"
+    labels = {"directed": "仅点名回应", "followup": "连续对话"}
+    if not requested:
+        scope = await _existing_scope(session)
+        async with get_session() as db:
+            policy = await load_scope_policy(db, scope.id) if scope else None
+        if policy is None:
+            return f"尚未设置；新群聊默认：{labels[config.participation.default_mode]}。"
+        return f"群聊参与方式：{labels[policy.participation]}。"
+    if requested not in labels:
+        return "用法：/llmchat participation [directed|followup]"
+    if current_agent_access() is not None or not await _is_superuser(session):
+        return "权限不足：请由配置的超级用户直接发送设置指令。"
+    from .agent_runtime import initialize_agent_store
+
+    await initialize_agent_store()
+    scope = await get_or_create_scope(await resolve_scope_identity(session))
+    async with persona_scope_lock(scope.id):
+        persona = await resolve_scope_persona(config, scope.id)
+        async with get_session() as db, db.begin():
+            policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode)
+        await update_scope_policy(scope.id, expected_revision=policy.revision, participation=requested,
+                                  persona_key=persona.key)
+    return f"群聊参与方式：{labels[requested]}。"
 
 
 async def _clean_session(scope: ChatScope, persona: ResolvedPersona, reason: str):

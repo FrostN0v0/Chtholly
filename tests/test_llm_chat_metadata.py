@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from uuid import uuid4
 import asyncio
-from datetime import datetime, timezone, timedelta
 
 import pytest
 from jsonschema import ValidationError as SchemaValidationError, Draft202012Validator
@@ -13,7 +12,6 @@ from arclet.entari.config import config_model_validate
 from arclet.entari.plugin import niche
 from arclet.entari.plugin.model import PluginMetadata
 
-from utils.companion_core import CompanionLimits, contact_ready
 from plugins.llm_chat.config import LLMChatConfig
 
 
@@ -41,13 +39,19 @@ def _field(schema, *path):
 
 def test_native_schema_exposes_grouped_chinese_controls(schema_owner):
     schema = schema_owner.config_schema()
-    for name in ("persona", "chat", "context", "memory", "participation", "proactive_contact", "media", "web", "delivery", "tools"):
+    groups = ("persona", "chat", "context", "memory", "participation", "media", "web", "delivery", "tools")
+    assert {name for name in schema["properties"] if not name.startswith("$")} == set(groups)
+    for name in groups:
         assert any("\u4e00" <= char <= "\u9fff" for char in schema["properties"][name]["title"])
     assert _field(schema, "chat", "model")["x-model-reference"] is True
     assert _field(schema, "memory", "embedding", "model")["x-model-reference"] is False
     assert _field(schema, "media", "images", "generation", "svg_model")["x-model-reference"] is False
-    assert _field(schema, "participation", "decision_api_key")["format"] == "password"
-    assert _field(schema, "participation", "decision_api_key")["writeOnly"] is True
+    assert _field(schema, "memory", "embedding", "api_key")["format"] == "password"
+    assert _field(schema, "memory", "embedding", "api_key")["writeOnly"] is True
+    participation = schema["$defs"][_field(schema, "participation")["$ref"].rsplit("/", 1)[-1]]
+    assert set(participation["properties"]) == {"default_mode"}
+    mode = _field(schema, "participation", "default_mode")
+    assert mode["enum"] == ["directed", "followup"] and mode["default"] == "followup"
     assert _field(schema, "media", "images", "understanding", "describe_prompt")["format"] == "textarea"
     persona_map = _field(schema, "persona", "personas")["additionalProperties"]
     definition = schema["$defs"][persona_map["$ref"].rsplit("/", 1)[-1]]
@@ -73,28 +77,26 @@ def test_unresolvable_persona_configuration_is_rejected(invalid):
         config_model_validate(LLMChatConfig, {"persona": invalid})
 
 
-@pytest.mark.parametrize("cap", [-1, 0, 24, 48, 49, 96, 1000])
-def test_contact_caps_are_accepted_by_native_schema_and_runtime(cap, schema_owner):
-    values = {"proactive_contact": {"daily_limit": cap}}
+@pytest.mark.parametrize("mode", ["directed", "followup"])
+def test_reactive_participation_modes_are_accepted_by_native_schema_and_runtime(mode, schema_owner):
+    values = {"participation": {"default_mode": mode}}
     Draft202012Validator(schema_owner.config_schema()).validate(values)
-    configured = config_model_validate(LLMChatConfig, values)
-    now = datetime(2026, 10, 12, 4, 0, tzinfo=timezone.utc)
-    facts = {
-        "last_contact": None,
-        "last_user_at": now - timedelta(minutes=20),
-        "limits": CompanionLimits(daily_contacts=configured.proactive_contact.daily_limit),
-    }
-    assert contact_ready(now, contacts_today=max(0, cap - 1), **facts) is (cap > 0)
-    assert not contact_ready(now, contacts_today=max(0, cap), **facts)
+    assert config_model_validate(LLMChatConfig, values).participation.default_mode == mode
+    assert config_model_validate(LLMChatConfig, {}).participation.default_mode == "followup"
 
 
-@pytest.mark.parametrize("cap", [True, 1.5, "96"])
-def test_unsupported_contact_caps_are_rejected_by_native_schema_and_runtime(cap, schema_owner):
-    values = {"proactive_contact": {"daily_limit": cap}}
+@pytest.mark.parametrize("values", [
+    {"participation": {"default_mode": "ambient"}},
+    {"participation": {"decision_api_key": "retired-secret-fixture"}},
+    {"proactive_contact": {"review": {"daily_limit": 3}}},
+    {"companion_daily_contacts": 0},
+])
+def test_retired_grouped_and_flat_settings_require_explicit_migration(values, schema_owner):
     with pytest.raises(SchemaValidationError):
         Draft202012Validator(schema_owner.config_schema()).validate(values)
-    with pytest.raises((TypeError, ValueError)):
-        config_model_validate(LLMChatConfig, values)
+    with pytest.raises(ValueError, match="scripts/migrate_llm_chat_config.py") as caught:
+        LLMChatConfig.model_validate(values)
+    assert "retired-secret-fixture" not in str(caught.value)
 
 
 @pytest.mark.parametrize("limit", [-1, 0, 1, 10, 50, 51, 1000])
@@ -141,7 +143,7 @@ def test_native_nested_schema_and_runtime_reject_invalid_persona(persona, schema
 def test_explicit_zero_null_empty_and_unset_values_remain_distinct():
     configured = LLMChatConfig(
         chat={"model": None},
-        proactive_contact={"daily_limit": 0},
+        participation={"default_mode": "directed"},
         context={"forward": {"max_images": 0}},
         media={"images": {"generation": {"svg_model": None, "output_compression": 0}}},
         tools={"allowed_commands": []},
@@ -149,14 +151,9 @@ def test_explicit_zero_null_empty_and_unset_values_remain_distinct():
     saved = configured.model_dump(exclude_unset=True)
     assert saved == {
         "chat": {"model": None},
-        "proactive_contact": {"daily_limit": 0},
+        "participation": {"default_mode": "directed"},
         "context": {"forward": {"max_images": 0}},
         "media": {"images": {"generation": {"svg_model": None, "output_compression": 0}}},
         "tools": {"allowed_commands": []},
     }
     assert LLMChatConfig().model_dump(exclude_unset=True) == {}
-
-
-def test_retired_flat_keys_require_explicit_migration():
-    with pytest.raises(ValueError, match="scripts/migrate_llm_chat_config.py"):
-        LLMChatConfig.model_validate({"companion_daily_contacts": 0})

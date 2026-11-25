@@ -24,7 +24,7 @@ from plugins.llm_chat import identity
 from plugins.llm_chat.canonical_identity import resolve_canonical_owner
 from plugins.llm_chat.config import LLMChatConfig
 from plugins.llm_chat.core.profile import ProfilePatch, MemoryItem
-from plugins.llm_chat.memory import evidence, extraction, migration, recovery, store, worker
+from plugins.llm_chat.memory import audit, evidence, extraction, migration, recovery, store, worker
 from plugins.llm_chat.memory.models import MemoryEvidence, MemoryOwner, MemoryProvenance
 from plugins.llm_chat.memory.types import MemoryClaimDeferred, MemoryConflict
 from plugins.llm_chat.models import (
@@ -227,7 +227,10 @@ async def test_legacy_transfer_is_transactional_idempotent_and_never_reinforces_
             await db.flush()
             db.add(RelationshipEvidence(
                 turn_id=turn.id, subject_user_id="alice", user_id="alice", channel_id="channel",
-                persona_prompt="Captured persona", payload_json=json.dumps({"turn_id": turn.id, "subject_user_id": "alice", "user": status}),
+                persona_prompt="Captured persona", payload_json=json.dumps({
+                    "turn_id": turn.id, "subject_user_id": "alice", "user": "unverified summary",
+                    "assistant": "historical simulation",
+                }),
                 event_id=event.id, status=status, attempts=3,
             ))
         await db.commit()
@@ -245,6 +248,8 @@ async def test_legacy_transfer_is_transactional_idempotent_and_never_reinforces_
     assert await recovery.recover_unqueued_memory_evidence("synthetic") == 0
     batch = await store.claim_memory_extraction("alice", "channel", batch_size=8, model="synthetic")
     assert batch.turn_ids == tuple(turn.id for turn in turns[:3])
+    assert [episode["user"] for episode in batch.episodes] == ["pending", "failed", "running"]
+    assert all("assistant" not in episode for episode in batch.episodes)
     await store.commit_memory_extraction(batch, _result(batch, facts=False, memories=False))
     async with memory_store.factory() as db:
         old = list((await db.scalars(select(RelationshipEvidence).order_by(RelationshipEvidence.turn_id))).all())
@@ -302,6 +307,53 @@ async def test_participant_evidence_uses_only_directed_real_authors_not_siblings
     assert batch.episodes[0]["inputs"][0]["time_evidence"]["author_id"] == "alice"
     assert batch.episodes[0]["inputs"][0]["time_evidence"]["event_at"] == "2026-10-01T10:00:00+00:00"
     assert await store.claim_memory_extraction("bob", "channel", batch_size=1, model="synthetic") is None
+
+
+async def test_autonomous_archive_never_queues_new_memory_or_replays_simulated_prose(memory_store):
+    await _initialize(memory_store.factory)
+    inputs = [
+        {
+            "host_author": {"version": 1, "user_id": user, "speaker_id": user, "source_message_id": f"msg-{user}",
+                            "directed": False, "evidence_eligible": False},
+            "own_text": own_text,
+        }
+        for user, own_text in (("alice", "I prefer tea."), ("bob", "Unselected background remark."))
+    ]
+    turn = await _turn(memory_store.factory, host_inputs=inputs)
+    async with memory_store.factory() as db, db.begin():
+        persisted = await db.get(AgentTurn, turn.id)
+        persisted.trigger_kind = "autonomous"
+        persisted.final_text = "An invented life event."
+        context = await db.get(ContextSession, turn.session_id)
+        context.purpose = "companion"
+        db.add(AgentEvent(
+            turn_id=turn.id, sequence=5, event_type="companion_participation", model_visible=False,
+            payload_json=json.dumps({"version": 1, "confirmed": True, "participants": [
+                {"user_id": "alice", "speaker_id": "alice", "source_message_ids": ["msg-alice"]},
+            ]}),
+        ))
+
+    assert not await _enqueue(turn)
+    assert await evidence.enqueue_participant_memory_evidence(turn_id=turn.id, persona_prompt="Persona", model="test") == 0
+    assert await recovery.recover_unqueued_memory_evidence("test") == 0
+
+    async with memory_store.factory() as db, db.begin():
+        event = await audit.create_extraction_event(
+            db, turn_id=turn.id, user_id="alice", subject_user_id="alice", model="test", queued_at=datetime.utcnow(),
+        )
+        db.add(MemoryEvidence(
+            turn_id=turn.id, user_id="alice", subject_user_id="alice", channel_id="channel",
+            persona_prompt="Persona", event_id=event.id,
+            payload_json=json.dumps({"turn_id": turn.id, "user": "Unverified summary", "inputs": [],
+                                     "assistant": "An invented life event."}),
+        ))
+    batch = await store.claim_memory_extraction("alice", "channel", batch_size=1, model="test")
+    assert batch is not None
+    assert [item["text"] for item in batch.episodes[0]["inputs"]] == ["I prefer tea."]
+    prompt = extraction.build_extraction_prompt(batch.persona_prompt, [], batch.episodes)
+    assert "I prefer tea." in prompt
+    assert all(text not in prompt for text in ("life event", "Unverified summary", "Unselected background"))
+    await store.commit_memory_extraction(batch, _result(batch, facts=False, memories=False))
 
 
 async def test_strict_native_extraction_commits_real_serialized_transport_result(memory_store, monkeypatch):

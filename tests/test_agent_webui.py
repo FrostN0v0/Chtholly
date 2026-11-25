@@ -52,7 +52,10 @@ from plugins.llm_chat.product_migration import initialize_product_store
         ("sessions/session_owned/questions/question_owned", True),
         ("scopes/scope_owned/sessions", True),
         ("scopes/scope_owned/messages/message_owned/images/0", True),
-        ("scopes/scope_owned/companion/reviews/review_owned", True),
+        ("scopes/scope_owned/reviews", True),
+        ("scopes/scope_owned/reviews/review_owned", True),
+        ("scopes/scope_owned/companion", False),
+        ("scopes/scope_owned/companion/reviews/review_owned", False),
         ("turns/turn_owned/bundle", True),
         ("turns/turn_owned/events", True),
         ("turns/turn_owned/inspection", True),
@@ -288,6 +291,13 @@ async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_rese
             assert detail["context"]["max_input_tokens"] is None
             assert detail["usage"]["input_tokens"] is None
             assert detail["persona"] is None
+            scope_api = f"/api/llm-chat/sessions/scopes/{scope.scope_ref}"
+            reviews = await client.get(f"{scope_api}/reviews")
+            assert reviews.json() == {"success": True, "items": [], "next_cursor": None}
+            assert (await client.get(f"{scope_api}/reviews/missing")).status_code == 404
+            audit = await client.get(f"/api/llm-chat/sessions/sessions/{context_session.session_ref}/turns?view=activity")
+            assert audit.status_code == 200
+            assert any(item["key"] == f"turn:{turn.turn_ref}" for item in audit.json()["items"])
             prior_events = len(recorder.events)
             recorder.append(
                 "model_request",

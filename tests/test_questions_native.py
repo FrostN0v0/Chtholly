@@ -17,7 +17,8 @@ def test_native_question_root_routing_wait_restart_answer_and_unknown(tmp_path: 
         "other_members_continue": True,
         "unknown_send_not_open": True,
         "idle_task_model_calls": 0,
-        "confirmed_native_receipts": 9,
+        "passive_group_routing": True,
+        "confirmed_native_receipts": 11,
     }
     assert resume == {
         "question_probe_phase": "resume",

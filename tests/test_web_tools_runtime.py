@@ -27,7 +27,7 @@ from importlib.machinery import ModuleSpec
 
 import httpx
 import pytest
-from companion_helpers import product_tool_scope
+from native_chat_helpers import product_tool_scope
 from satori import At, Text, User, Login, Message as SatoriMessage
 import litellm
 from arclet.entari import Audio, Image, Session, MessageChain

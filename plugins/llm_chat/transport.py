@@ -11,10 +11,8 @@ async def send_turn_transport(
     *,
     on_confirmed: Callable[[], None] | None = None,
 ) -> Any:
-    from .companion.delivery import send_companion_transport
     from .questions.delivery import observe_question_receipts
     from .reminders.delivery import send_reminder_transport
-    from .companion.dialogue_transport import send_dialogue_transport
 
     async def observed_send() -> Any:
         receipts = await send()
@@ -25,6 +23,4 @@ async def send_turn_transport(
         await observe_question_receipts(receipts)
         return receipts
 
-    return await send_dialogue_transport(
-        lambda: send_companion_transport(lambda: send_reminder_transport(observed_send))
-    )
+    return await send_reminder_transport(observed_send)

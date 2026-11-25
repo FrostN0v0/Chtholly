@@ -195,15 +195,7 @@ def create_agent_sessions_router(
             return _error_response(exc)
         return JSONResponse({"success": True, "item": item}, headers={"ETag": item["etag"]})
 
-    @router.get("/scopes/{scope_ref}/companion", response_model=None)
-    async def companion_overview(scope_ref: str) -> dict[str, object] | JSONResponse:
-        try:
-            item = await service.companion_overview(scope_ref)
-        except AgentAdminError as exc:
-            return _error_response(exc)
-        return {"success": True, "item": item}
-
-    @router.get("/scopes/{scope_ref}/companion/reviews", response_model=None)
+    @router.get("/scopes/{scope_ref}/reviews", response_model=None)
     async def companion_reviews(
         scope_ref: str,
         limit: Annotated[int, Query(ge=1, le=100)] = 30,
@@ -219,7 +211,7 @@ def create_agent_sessions_router(
             return _error_response(exc)
         return {"success": True, **page}
 
-    @router.get("/scopes/{scope_ref}/companion/reviews/{review_ref}", response_model=None)
+    @router.get("/scopes/{scope_ref}/reviews/{review_ref}", response_model=None)
     async def companion_review_detail(scope_ref: str, review_ref: str) -> dict[str, object] | JSONResponse:
         try:
             item = await service.companion_review_detail(scope_ref, review_ref)

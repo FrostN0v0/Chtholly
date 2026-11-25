@@ -192,35 +192,6 @@ class ImageInputs:
         self._admitted[root_owner] = (getattr(root, "event", None), 1)
         self._admitted[owner] = (getattr(session, "event", None), entry.sequence)
 
-    def discard_unapplied_input(self, session: Session) -> None:
-        """Revoke normalized images when their real input returns to a later owner."""
-        owner = _session_owner(session)
-        admitted = self._admitted.get(owner)
-        if admitted is None:
-            return
-        if (
-            admitted[0] is not getattr(session, "event", None)
-            or owner == self._owner
-            or owner in self._committed_input_owners
-        ):
-            raise ImageInputError("Only an unapplied supplement can lose its image capability")
-        discarded = {ref for ref, entry in self._entries.items() if entry.owner == owner}
-        remove_agent_attachments(
-            [
-                dict(self._entries[ref].snapshot.attachment)
-                for ref in discarded
-                if self._entries[ref].snapshot is not None and self._entries[ref].snapshot.attachment is not None
-            ],
-            root=self.attachment_root,
-        )
-        for ref in discarded:
-            self._entries.pop(ref)
-            self._inspections.pop(ref, None)
-        self._positions = {index: ref for index, ref in self._positions.items() if ref not in discarded}
-        self._references = {key: ref for key, ref in self._references.items() if ref not in discarded}
-        self._admitted.pop(owner)
-        self._input_offsets.pop(owner, None)
-
     def register(
         self,
         session: Session,

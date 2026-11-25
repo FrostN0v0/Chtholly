@@ -11,10 +11,10 @@ from sqlalchemy.orm import defer
 
 from .models import AgentTurn, AgentEvent, ContextSession, SessionPersonaSnapshot
 from .agent_events import load_event_payload
-from .companion.models import CompanionMember, CompanionContact
+from .legacy_companion_models import CompanionMember, CompanionContact
 from .companion_admin_queries import _native_link, _evidence_links
 from .companion_admin_projection import utc, json_object
-from .session_review_records import ReviewRecord, review_records, review_record
+from .session_review_records import ReviewRecord, archive_tables, review_records, review_record
 
 
 def _recorded_pairs(state: object, proposal: object) -> set[tuple[str, int]]:
@@ -49,8 +49,9 @@ def _recorded_pairs(state: object, proposal: object) -> set[tuple[str, int]]:
 
 
 class CompanionActivity:
-    def __init__(self, db: Any, source: ContextSession, *, event_max: int, turn_max: int):
+    def __init__(self, db: Any, source: ContextSession, *, tables: frozenset[str], event_max: int, turn_max: int):
         self.db, self.source = db, source
+        self.tables = tables
         self.event_max, self.turn_max = event_max, turn_max
         self.reviews: dict[str, dict[str, object] | None] = {}
         self.rows: dict[str, ReviewRecord] = {}
@@ -69,7 +70,7 @@ class CompanionActivity:
     async def prefetch(self, review_refs: list[str], contact_refs: list[str]) -> None:
         missing_contacts = set(contact_refs) - self.loaded_contacts
         self.loaded_contacts.update(missing_contacts)
-        if missing_contacts:
+        if missing_contacts and CompanionContact.__tablename__ in self.tables:
             contacts = list(
                 (
                     await self.db.scalars(
@@ -112,7 +113,7 @@ class CompanionActivity:
                     ).all()
                 )
             member_keys = [(row.scope_id, row.persona_key, row.member_ref) for row in contacts]
-            if member_keys:
+            if member_keys and CompanionMember.__tablename__ in self.tables:
                 members = (
                     await self.db.scalars(
                         select(CompanionMember).where(
@@ -125,8 +126,8 @@ class CompanionActivity:
                 self.members.update(((row.scope_id, row.persona_key, row.member_ref), row) for row in members)
         missing_reviews = set(review_refs) - self.loaded_reviews
         self.loaded_reviews.update(missing_reviews)
-        if missing_reviews:
-            candidates = review_records()
+        candidates = review_records(self.tables) if missing_reviews else None
+        if candidates is not None:
             reviews = [review_record(row) for row in (await self.db.execute(select(candidates).where(
                 (candidates.c.lease_token.in_(missing_reviews) | candidates.c.committed_ref.in_(missing_reviews)),
                 candidates.c.scope_id == self.source.scope_id,
@@ -310,6 +311,7 @@ class CompanionActivity:
                     self.db,
                     latest,
                     set(pairs[offset : offset + 100]),
+                    tables=self.tables,
                     source_session_id=self.source.id,
                     include_finished_at=True,
                 )
@@ -425,7 +427,8 @@ async def review_activity_sources_many(
     if not review_refs:
         return result
     placeholder = ContextSession(id=0, scope_id=scope_id, sequence=0, session_ref="", created_at=datetime.min)
-    reader = CompanionActivity(db, placeholder, event_max=event_max, turn_max=turn_max)
+    tables = await archive_tables(db)
+    reader = CompanionActivity(db, placeholder, tables=tables, event_max=event_max, turn_max=turn_max)
     await reader.prefetch(review_refs, [])
     explicit: dict[str, set[str]] = {}
     legacy_turns: dict[str, set[int]] = {}
@@ -498,7 +501,7 @@ async def review_activity_sources_many(
         ).all()
         reader.personas.update((key, (value,)) for key, value in snapshots)
     for source_id, refs in candidates.items():
-        scoped = CompanionActivity(db, sources[source_id], event_max=event_max, turn_max=turn_max)
+        scoped = CompanionActivity(db, sources[source_id], tables=tables, event_max=event_max, turn_max=turn_max)
         for attribute in (
             "rows",
             "contacts",

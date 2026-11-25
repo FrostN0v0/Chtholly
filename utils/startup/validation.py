@@ -106,7 +106,6 @@ def _models(config: StartupConfig, issues: list[str]) -> None:
     references = (
         ("chat.model", ("chat", "model")),
         ("memory.extraction.model", ("memory", "extraction", "model")),
-        ("proactive_contact.review.model", ("proactive_contact", "review", "model")),
         ("media.images.generation.model", ("media", "images", "generation", "model")),
         ("media.images.tagging.model", ("media", "images", "tagging", "model")),
     )

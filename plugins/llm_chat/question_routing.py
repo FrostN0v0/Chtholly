@@ -9,7 +9,6 @@ from arclet.letoderea.context import Contexts
 from .config import LLMChatConfig
 from .identity import resolve_chat_identity
 from .channel_turns import steer_participant_turn
-from .companion.runtime import current_companion_service
 from .questions.runtime import has_pending_for_input, question_resume_scope, associate_question_input
 
 _LOGGER = log.wrapper("[llm_chat.questions]")
@@ -30,7 +29,7 @@ async def try_resume_question(
     config: LLMChatConfig,
     directed: bool,
 ) -> bool:
-    """Claim only a verified answer, before any participation scoring or member admission."""
+    """Claim only a verified answer before ordinary member admission."""
     if not config.chat.questions.enabled or ctx.get(_CHECKED):
         return False
     user_id = str(getattr(getattr(session.event, "user", None), "id", "") or "")
@@ -41,10 +40,6 @@ async def try_resume_question(
     # Answers may route before ordinary member admission; they must join the
     # same completed startup cutover before reading or claiming pending work.
     await initialize_agent_store()
-    runtime = current_companion_service()
-    if runtime is not None:
-        runtime.interrupt_input(session)
-        await runtime.settle_input_fence(session)
     if not await has_pending_for_input(session):
         ctx[_CHECKED] = True
         return False
@@ -55,16 +50,9 @@ async def try_resume_question(
         return result.consumed
     resume = result.resume
 
-    async def run() -> object:
-        with question_resume_scope(resume):
-            return await _run_answer(session, ctx)
-
-    runtime = current_companion_service()
     try:
-        if runtime is not None:
-            await runtime.dialogues.run_isolated(resume.scope_id, run)
-        else:
-            await run()
+        with question_resume_scope(resume):
+            await _run_answer(session, ctx)
     except Exception as exc:
         # The answer has already been claimed. Never fall through and execute it
         # again as an unrelated ordinary message after a continuation failure.

@@ -185,6 +185,8 @@ async def _manage(task_ref: str, request: Request) -> dict[str, object]:
             scope_ref not in ("all", "unassigned") and (trusted_scope is None or trusted_scope.id != scope_id)
         ):
             raise _RequestError("任务不属于此聊天范围", "task_not_found", 404)
+        if task.origin != "user":
+            raise _RequestError("历史提醒不能修改", "task_archived", 409)
         if task.revision != revision:
             raise _RequestError("任务已发生变化，请刷新", "revision_conflict", 409)
         if task.status not in {"active", "paused"}:

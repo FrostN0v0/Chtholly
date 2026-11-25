@@ -28,7 +28,7 @@ WarningSink = Callable[[str], object]
 
 
 class ReactionFeedback(Protocol):
-    """Native turn feedback, including an applied-input fan-out."""
+    """Native feedback for the member's current message."""
 
     @property
     def terminal(self) -> bool: ...

@@ -656,11 +656,25 @@ async def test_active_task_cap_applies_to_create_and_resume(db):
 
 
 @pytest.mark.asyncio
-async def test_disabled_autonomous_contact_does_not_block_explicit_reminder(db, fake_generation):
+async def test_legacy_autonomous_reminders_never_wake_or_block_delegated_reminders(db, fake_generation):
     account = Account(True)
-    autonomous = await task(origin="autonomous")
+    from plugins.llm_chat.models import ReminderTask, ReminderOccurrence
+
+    autonomous = await task()
+    async with db() as session, session.begin():
+        old_task = await session.get(ReminderTask, autonomous.id)
+        old_task.origin = "autonomous"
+        session.add(ReminderOccurrence(
+            task_ref=autonomous.task_ref, sequence=1, state="transport_started", transport_started=True,
+            lease_deadline=datetime.utcnow() - timedelta(minutes=1),
+        ))
     explicit = await task(operation_id="explicit", goal="delegated reminder")
-    await store.set_preference(operation_id="disable-contact", account_id="bot", unified_user_id="u", enabled=False)
+    assert await store.try_claim_due(autonomous.task_ref) is None
+    assert await store.due_task_refs(platform="qq", account_id="bot") == [explicit.task_ref]
+    owner = {"platform": "qq", "account_id": "bot", "unified_user_id": "u"}
+    assert [row.task_ref for row in await store.list_tasks(**owner)] == [explicit.task_ref]
+    assert await store.get_task(autonomous.task_ref, **owner) is None
+    assert await store.recover_stale() == 0
 
     async def runner(session, ctx, prepared, **kwargs):
         from plugins.llm_chat.reminders.runtime import propose_reminder_decision

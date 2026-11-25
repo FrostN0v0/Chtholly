@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Protocol
+from typing import Protocol, TypeVar
 import asyncio
 from dataclasses import field, dataclass
 from collections.abc import Callable, Sequence, Awaitable
@@ -35,9 +35,21 @@ from .tools.prepare_external_media import fetch_public_media
 HistoryAppender = Callable[[str, str, str, str, str], Awaitable[object]]
 HistoryDeleter = Callable[[int], Awaitable[object]]
 WarningSink = Callable[[str], object]
-
-
 AgentEventPersister = Callable[[int, Sequence[AgentEventDraft]], Awaitable[object]]
+
+_T = TypeVar("_T")
+
+
+async def settle_owned(operation: Awaitable[_T]) -> _T:
+    """Drain a finite turn-owned operation even after repeated caller cancellation."""
+    task = asyncio.ensure_future(operation)
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
 
 
 class AgentTurnFinisher(Protocol):

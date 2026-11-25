@@ -241,7 +241,7 @@ async def test_incremental_flush_freezes_sequence_while_tools_finish() -> None:
 async def test_upstream_litellm_raw_images_are_prepared_without_global_client_changes() -> None:
     import litellm
     from agno.models.litellm import LiteLLM
-    from companion_helpers import product_tool_scope
+    from native_chat_helpers import product_tool_scope
     from entari_plugin_llm.response import GenericResponse
     from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
     from plugins.llm_chat.native_image_delivery import (

@@ -69,13 +69,13 @@ async def test_failed_hot_apply_cannot_let_shutdown_discard_saved_changes(native
     await native_save(case)
 
 
-@pytest.mark.parametrize("value", [-1, True, "96"])
-async def test_invalid_companion_budget_does_not_change_saved_or_running_config(native_save, value):
-    await native_save("invalid-budget", value)
+@pytest.mark.parametrize("value", [1.5, True, "96"])
+async def test_invalid_channel_limit_does_not_change_saved_or_running_config(native_save, value):
+    await native_save("invalid-channel-limit", value)
 
 
-async def test_operator_contact_budget_is_saved_without_clamping(native_save):
-    await native_save("operator-budget")
+async def test_operator_channel_limit_is_saved_without_clamping(native_save):
+    await native_save("operator-channel-limit")
 
 
 async def test_native_save_requires_current_etag_on_both_native_put_routes(native_save):

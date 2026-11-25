@@ -23,6 +23,8 @@ ADMIN_ONLY_EVENT_TYPES = frozenset(
         "scope_policy",
         "relationship_evaluation",
         "response_decision",
+        # Older rows remain inspectable but never become prompt material.
+        "engagement_decision",
         "companion_trigger",
         "companion_reflection",
         "companion_state",

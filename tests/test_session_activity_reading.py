@@ -88,7 +88,7 @@ async def test_conversation_route_selects_before_decode_and_keeps_explicit_audit
         assert item["message"]["content_available"] is True
         assert item["message"]["content"] == content[:800]
         assert "detail_available" not in item["message"]
-        assert item["message"]["decisions"] == []
+        assert "decisions" not in item["message"]
         assert item["message"]["images"] == [{"index": 0, "loadable": True}]
         statements = "\n".join(reads)
         assert "chat_agent_events.payload_json" not in statements
@@ -107,6 +107,7 @@ async def test_conversation_route_selects_before_decode_and_keeps_explicit_audit
         assert "versions" not in current
         audit_detail = await client.get(message_path)
         assert audit_detail.status_code == 200
+        assert "decisions" not in audit_detail.json()["item"]["message"]
         assert audit_detail.json()["item"]["message"]["versions"][0]["content"] == content
         full = await client.get(path, params={"view": "activity"})
         assert full.status_code == 200

@@ -1,4 +1,4 @@
-"""Consumer-visible companion WebUI contracts using real isolated SQLite persistence."""
+"""Read-only review archive WebUI contracts using isolated SQLite persistence."""
 
 from __future__ import annotations
 
@@ -27,20 +27,17 @@ from plugins.llm_chat.models import (
     ChatScope,
     AgentEvent,
     ContextSession,
-    ReminderPreference,
     ScopePersonaSelection,
     SessionPersonaSnapshot,
 )
 from plugins.llm_chat.agent_admin import AgentAdminService
 from plugins.llm_chat.agent_webui_api import create_agent_sessions_router
-from plugins.llm_chat.companion.models import (
-    CompanionLife,
-    CompanionMode,
+from plugins.llm_chat.legacy_companion_models import (
     CompanionMember,
     CompanionReview,
     CompanionContact,
-    CompanionAttention,
     CompanionChatEvidence,
+    LegacyCompanionBase,
 )
 
 PREFIX = "/api/llm-chat/sessions"
@@ -240,6 +237,11 @@ async def companion_webui(tmp_path, monkeypatch):
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as connection:
         await connection.run_sync(Base.metadata.create_all)
+        await connection.run_sync(lambda sync: LegacyCompanionBase.metadata.create_all(
+            sync, tables=[model.__table__ for model in (
+                CompanionReview, CompanionContact, CompanionMember, CompanionChatEvidence,
+            )],
+        ))
     for module in (agent_admin, agent_events, personality, session_manager, session_inspection):
         monkeypatch.setattr(module, "get_session", factory)
 
@@ -306,28 +308,6 @@ async def companion_webui(tmp_path, monkeypatch):
         db.add_all(
             [
                 ScopePersonaSelection(scope_id=scope.id, persona_key="alpha"),
-                CompanionMode(
-                    scope_id=scope.id,
-                    mode="normal",
-                    persona_key="alpha",
-                    revision=99,
-                    context_revision=101,
-                    updated_at=moment,
-                ),
-                CompanionLife(
-                    scope_id=scope.id,
-                    persona_key="alpha",
-                    version=99,
-                    state_json=json.dumps({**LIFE_AFTER, "focus": "CURRENT ONLY"}),
-                    updated_at=moment,
-                ),
-                CompanionLife(
-                    scope_id=scope.id,
-                    persona_key="retired",
-                    version=1,
-                    state_json=json.dumps(LIFE_BEFORE),
-                    updated_at=moment,
-                ),
                 CompanionMember(
                     scope_id=scope.id,
                     persona_key="alpha",
@@ -359,26 +339,6 @@ async def companion_webui(tmp_path, monkeypatch):
                 ),
                 CompanionChatEvidence(
                     scope_id=scope.id, persona_key="alpha", turn_id=3, member_ref="member_alice", received_at=moment
-                ),
-                ReminderPreference(account_id=scope.account_id, unified_user_id="unified-alice", enabled=False),
-                ReminderPreference(account_id="other-account", unified_user_id="unified-bob", enabled=False),
-                CompanionAttention(
-                    scope_id=scope.id,
-                    persona_key="alpha",
-                    member_ref="member_alice",
-                    key="topic",
-                    state_json=json.dumps(
-                        {
-                            "member_ref": "member_alice",
-                            "key": "topic",
-                            "kind": "topic",
-                            "summary": "Actual stored attention",
-                            "status": "waiting_reply",
-                            "evidence_turn_ids": [1],
-                        }
-                    ),
-                    version=3,
-                    updated_at=moment,
                 ),
             ]
         )
@@ -452,7 +412,7 @@ async def companion_webui(tmp_path, monkeypatch):
                 ),
             ]
         )
-    service = AgentAdminService(LLMChatConfig(proactive_contact={'daily_limit': 24}), [])
+    service = AgentAdminService(LLMChatConfig(), [])
     app = FastAPI()
 
     async def authenticated(request: Request):
@@ -486,43 +446,17 @@ async def companion_webui(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_companion_overview_exposes_only_current_state_actual_permissions_and_daily_counts(companion_webui):
+async def test_retired_current_state_and_old_review_routes_are_not_mounted(companion_webui):
     data = companion_webui
-    response = await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion")
-    assert response.status_code == 200
-    assert "no-store" in response.headers["cache-control"]
-    item = response.json()["item"]
-    assert item["current"] is True
-    assert item["mode"]["mode"] == "normal"
-    assert item["mode"]["revision"] == 99
-    assert item["life"]["state"]["focus"] == "CURRENT ONLY"
-    assert item["current_limits"]["daily_contacts"] == 24
-    assert item["daily"]["reviews"] == {"completed": 4, "failed": 1, "cancelled": 1}
-    assert item["daily"]["contacts"] == {"unknown": 1}
-    assert item["daily"]["confirmed_messages"] == 1
-    members = {item["member_ref"]: item for item in item["members"]}
-    assert members["member_alice"]["preference"]["enabled"] is False
-    assert members["member_alice"]["preference"]["recorded"] is True
-    assert members["member_alice"]["attention"][0]["state"]["status"] == "waiting_reply"
-    assert members["member_bob"]["preference"] == {
-        "enabled": True,
-        "recorded": False,
-        "source": "default_allowed",
-        "updated_at": None,
-    }
-    assert item["personas"] == ["alpha", "retired"]
-    assert "secret-platform" not in response.text
-    unknown = await data.client.get(f"{PREFIX}/scopes/{data.other.scope_ref}/companion")
-    assert unknown.json()["item"]["mode"]["recorded"] is False
-    assert unknown.json()["item"]["mode"]["persona_key"] == ""
-    assert unknown.json()["item"]["life"] is None
-    assert unknown.json()["item"]["members"] == []
+    base = f"{PREFIX}/scopes/{data.scope.scope_ref}/companion"
+    for path in (base, f"{base}/reviews", f"{base}/reviews/review_001"):
+        assert (await data.client.get(path)).status_code == 404
 
 
 @pytest.mark.asyncio
 async def test_review_history_keeps_generated_host_and_actual_delivery_facts_separate(companion_webui):
     data = companion_webui
-    response = await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews")
+    response = await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews")
     assert response.status_code == 200
     items = {item["review_ref"]: item for item in response.json()["items"]}
     reserved = items["review_001"]
@@ -586,7 +520,7 @@ async def test_channel_contact_is_not_presented_as_an_unknown_member(companion_w
         payload = json.loads(event.payload_json)
         payload["proposal"]["contact"] = proposal
         event.payload_json = json.dumps(payload)
-    response = await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews")
+    response = await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews")
     assert response.status_code == 200
     review = next(item for item in response.json()["items"] if item["review_ref"] == "review_001")
     assert review["contact"]["target"] == ("channel" if target == "channel" else None)
@@ -601,7 +535,7 @@ async def test_channel_contact_is_not_presented_as_an_unknown_member(companion_w
 @pytest.mark.asyncio
 async def test_review_cursor_filters_are_deterministic_scoped_and_bounded(companion_webui):
     data = companion_webui
-    path = f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews"
+    path = f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews"
     first = (await data.client.get(path, params={"limit": 2, "persona_key": "alpha"})).json()
     assert [item["review_ref"] for item in first["items"]] == ["review_001", "review_002"]
     second = (
@@ -624,18 +558,18 @@ async def test_review_cursor_filters_are_deterministic_scoped_and_bounded(compan
     assert (await data.client.get(path, params={"cursor": first["next_cursor"]})).status_code == 400
     assert (
         await data.client.get(
-            f"{PREFIX}/scopes/{data.other.scope_ref}/companion/reviews",
+            f"{PREFIX}/scopes/{data.other.scope_ref}/reviews",
             params={"cursor": first["next_cursor"], "persona_key": "alpha"},
         )
     ).status_code == 400
-    missing = await data.client.get(f"{PREFIX}/scopes/missing/companion/reviews")
+    missing = await data.client.get(f"{PREFIX}/scopes/missing/reviews")
     assert missing.status_code == 404
 
 
 @pytest.mark.asyncio
 async def test_review_detail_uses_native_input_proposal_and_real_commit_boundary(companion_webui):
     data = companion_webui
-    base = f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews"
+    base = f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews"
     detail = (await data.client.get(base + "/review_001")).json()["item"]
     assert detail["historical"] is True
     assert detail["state"]["life"] == LIFE_BEFORE
@@ -672,7 +606,7 @@ async def test_review_detail_uses_native_input_proposal_and_real_commit_boundary
     assert historical["evidence_turns"] == []
     assert "current_limits" not in historical
     assert (
-        await data.client.get(f"{PREFIX}/scopes/{data.other.scope_ref}/companion/reviews/review_001")
+        await data.client.get(f"{PREFIX}/scopes/{data.other.scope_ref}/reviews/review_001")
     ).status_code == 404
     assert (await data.client.get(base + "/missing")).status_code == 404
 
@@ -685,7 +619,7 @@ async def test_reflection_inspection_reuses_authoritative_historical_review(comp
     assert response.status_code == 200
     inspection = response.json()["item"]
     review = inspection["companion"]["review"]
-    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_001")).json()[
+    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_001")).json()[
         "item"
     ]
     assert review == detail
@@ -707,7 +641,6 @@ async def test_reflection_inspection_reuses_authoritative_historical_review(comp
     assert inspection["companion"]["reflection"]["proposal"] == review["proposal"]
     serialized = json.dumps(review)
     for private in (
-        "CURRENT ONLY",
         "lease_token",
         "lease_deadline",
         "secret-platform",
@@ -871,7 +804,7 @@ async def test_evidence_jumps_cannot_associate_other_scope_persona_or_member(com
         # A wrong-scope native ID on the actual contact must not become a navigation link.
         attempt = await db.get(CompanionContact, "attempt_actual_unknown")
         attempt.turn_id = 3
-    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_001")).json()[
+    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_001")).json()[
         "item"
     ]
     assert [item["turn_id"] for item in detail["evidence_turns"]] == [1]
@@ -879,7 +812,7 @@ async def test_evidence_jumps_cannot_associate_other_scope_persona_or_member(com
     async with data.factory() as db, db.begin():
         evidence = await db.get(CompanionChatEvidence, (data.scope.id, "alpha", 1, "member_alice"))
         evidence.persona_key = "retired"
-    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_001")).json()[
+    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_001")).json()[
         "item"
     ]
     assert detail["evidence_turns"] == []
@@ -889,9 +822,8 @@ async def test_evidence_jumps_cannot_associate_other_scope_persona_or_member(com
 async def test_readonly_auth_turn_capture_and_internal_rollover_boundary(companion_webui):
     data = companion_webui
     paths = [
-        f"{PREFIX}/scopes/{data.scope.scope_ref}/companion",
-        f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews",
-        f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_001",
+        f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews",
+        f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_001",
         f"{PREFIX}/turns/{data.reviews[0][1].turn_ref}/inspection",
     ]
     for path in paths:
@@ -901,7 +833,7 @@ async def test_readonly_auth_turn_capture_and_internal_rollover_boundary(compani
     async with data.factory() as db:
         before = {
             model.__tablename__: await db.scalar(select(func.count()).select_from(model))
-            for model in (CompanionMode, CompanionReview, CompanionContact, CompanionLife, AgentTurn, AgentEvent)
+            for model in (CompanionReview, CompanionContact, AgentTurn, AgentEvent)
         }
     reflection = (await data.client.get(paths[-1])).json()["item"]
     assert reflection["turn"]["purpose"] == "companion_reflection"
@@ -913,10 +845,10 @@ async def test_readonly_auth_turn_capture_and_internal_rollover_boundary(compani
     assert contact["companion"]["mode"]["mode"] == "companion"
     assert contact["companion"]["trigger"]["purpose"] == "continue"
     assert contact["response_decision"] is not None
-    for path in paths[:3]:
+    for path in paths[:2]:
         assert (await data.client.get(path)).status_code == 200
         assert (await data.client.post(path, json={})).status_code == 405
-    native = (await data.client.get(paths[2])).json()["item"]["native_turn"]
+    native = (await data.client.get(paths[1])).json()["item"]["native_turn"]
     sessions = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/sessions")).json()["items"]
     assert {item["purpose"] for item in sessions} == {"chat", "companion", "companion_reflection"}
     session_detail = (await data.client.get(f"{PREFIX}/sessions/{native['session_ref']}")).json()["item"]
@@ -930,10 +862,16 @@ async def test_readonly_auth_turn_capture_and_internal_rollover_boundary(compani
     )
     assert mutation.status_code == 409
     assert mutation.json()["code"] == "unsupported_purpose"
+    historical_event = reflection["companion"]["reflection"]["events"]["proposal_event_ref"]
+    pin = await data.client.post(
+        f"{PREFIX}/scopes/{data.scope.scope_ref}/events/{historical_event}/pin", json={"label": "archive"},
+    )
+    assert pin.status_code == 409
+    assert pin.json()["code"] == "unsupported_purpose"
     async with data.factory() as db:
         after = {
             model.__tablename__: await db.scalar(select(func.count()).select_from(model))
-            for model in (CompanionMode, CompanionReview, CompanionContact, CompanionLife, AgentTurn, AgentEvent)
+            for model in (CompanionReview, CompanionContact, AgentTurn, AgentEvent)
         }
     assert before == after
 
@@ -951,7 +889,7 @@ async def test_usage_is_per_request_and_missing_metrics_stay_unknown(companion_w
                 {"request_id": "second-request", "model": "second-model", "capture_status": "complete"},
             )
         )
-    result = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_001")).json()[
+    result = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_001")).json()[
         "item"
     ]
     assert result["model"] == "recorded-provider, second-model"
@@ -972,16 +910,13 @@ async def test_unknown_receipt_capture_is_not_zero_and_unchanged_life_can_commit
         attempt.confirmed_receipts_json = "invalid receipt audit"
         no_contact = await db.get(CompanionReview, "review_002")
         no_contact.life_version = no_contact.committed_life_version = 0
-    overview = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion")).json()["item"]
-    assert overview["daily"]["confirmed_messages"] is None
-    assert overview["daily"]["receipt_capture"] == "invalid"
-    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_001")).json()[
+    detail = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_001")).json()[
         "item"
     ]
     assert detail["contacts"][0]["confirmed_count"] is None
     assert detail["contacts"][0]["receipt_capture"] == "invalid"
     assert detail["contacts"][0]["status"] == "unknown"
-    no_contact = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews/review_002")).json()[
+    no_contact = (await data.client.get(f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews/review_002")).json()[
         "item"
     ]
     assert no_contact["changes"]["committed"] is True
@@ -999,7 +934,7 @@ async def test_equal_timestamp_cursor_and_overflow_keep_original_evidence_refs(c
             select(AgentEvent).where(AgentEvent.turn_id == data.reviews[0][1].id, AgentEvent.sequence == 2)
         )
         event.payload_json = json.dumps({"life": {"focus": "Large historical input" * 10000}, "members": []})
-    path = f"{PREFIX}/scopes/{data.scope.scope_ref}/companion/reviews"
+    path = f"{PREFIX}/scopes/{data.scope.scope_ref}/reviews"
     first = (await data.client.get(path, params={"limit": 1})).json()
     assert first["items"][0]["review_ref"] == "review_002"
     second = (await data.client.get(path, params={"limit": 1, "cursor": first["next_cursor"]})).json()

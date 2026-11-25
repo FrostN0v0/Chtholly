@@ -2,8 +2,8 @@
 
 This module intentionally has no ORM or Entari imports.  A host supplies the
 verified source of a schedule by choosing either :func:`parse_schedule` for a
-user request or :func:`schedule_autonomous` for an already-authorized model
-follow-up.  Model payloads never choose that source themselves.
+user request or :func:`schedule_next_occurrence` for an explicitly delegated recurring
+reminder. Model payloads never choose that source themselves.
 """
 
 from __future__ import annotations
@@ -197,13 +197,13 @@ def _quiet_target(local: datetime, quiet_start: int, quiet_end: int) -> datetime
 
 def _next_day_target(local: datetime, quiet_start: int, quiet_end: int) -> datetime:
     target_date = local.date() + timedelta(days=1)
-    # 07:00 is the ordinary autonomous start.  For custom windows, the end
+    # 07:00 is the default first permitted time.  For custom windows, the end
     # boundary is the first allowed slot after the overnight quiet interval.
     target_hour = quiet_end if quiet_start != quiet_end else 0
     return datetime.combine(target_date, time(hour=target_hour))
 
 
-def schedule_autonomous(
+def schedule_next_occurrence(
     candidate_utc: datetime,
     timezone_name: str,
     *,
@@ -214,14 +214,14 @@ def schedule_autonomous(
     quiet_start: int = 23,
     quiet_end: int = 7,
 ) -> AcceptedSchedule:
-    """Apply host autonomous-contact limits to a candidate UTC instant.
+    """Apply recurring-reminder limits to a candidate UTC instant.
 
     ``previous_wakeups`` is persistent history already scoped to one
     (account, target, user) tuple.  It is scanned on every call; no process
     local counters are created.  A candidate is postponed, never discarded,
     when it falls in the quiet window, violates the minimum interval, or
     would exceed the local-calendar-day limit.  This function is only for
-    verified autonomous follow-ups; explicit user schedules use
+    continuations of an existing delegated task; explicit user schedules use
     :func:`parse_schedule` and therefore are not silently postponed by this
     policy.
     """
@@ -264,7 +264,7 @@ def schedule_autonomous(
 
     if candidate < now_utc:
         raise ScheduleInPastError("effective schedule is in the past")
-    return _accepted(candidate, zone=zone, timezone_name=timezone_name, source=ScheduleSource.AUTONOMOUS_FOLLOWUP)
+    return _accepted(candidate, zone=zone, timezone_name=timezone_name, source=ScheduleSource.ADAPTIVE_REMINDER)
 
 
 def _bounded_text(value: object, *, label: str, maximum: int, required: bool) -> str:
@@ -300,6 +300,6 @@ __all__ = [
     "ReminderPolicyError",
     "ScheduleInPastError",
     "parse_schedule",
-    "schedule_autonomous",
+    "schedule_next_occurrence",
     "validate_task_text",
 ]

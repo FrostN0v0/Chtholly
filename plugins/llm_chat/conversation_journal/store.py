@@ -1,4 +1,4 @@
-"""Scope-bound administrative archive, exact source versions and score batches."""
+"""Scope-bound administrative archive and exact message versions."""
 
 from __future__ import annotations
 
@@ -16,17 +16,15 @@ from entari_plugin_database import Base, get_session
 
 from .models import (
     JournalMessage,
-    JournalAdmission,
     JournalTurnSource,
     JournalMessageVersion,
     JournalReceiptBinding,
-    JournalAdmissionSource,
     JournalCollectionState,
 )
 from ..models import AgentTurn, ChatScope, AgentEvent, ContextSession
 from .projection import MessageProjection, utc_naive
 from ..activity_changes import ActivityScope, record_turn_change, record_activity_change, initialize_activity_changes
-from ..companion.persistence import transaction
+from ..db import transaction
 from ..companion_admin_projection import CompanionAdminError, utc
 from ..core.image_origin import ImageOrigin, MAX_RECEIPT_ORIGIN_BYTES, MAX_RECEIPT_IMAGES, read_image_origin
 from ..agent_attachments import MAX_EVENT_ATTACHMENTS
@@ -41,13 +39,11 @@ _TABLES = [
     JournalMessageVersion.__table__,
     JournalTurnSource.__table__,
     JournalReceiptBinding.__table__,
-    JournalAdmission.__table__,
-    JournalAdmissionSource.__table__,
 ]
 
 
 async def initialize_journal_store(*, session_factory: Any = get_session, now: datetime | None = None) -> None:
-    """Additive, idempotent startup; never synthesize old messages or scores."""
+    """Additive, idempotent startup; never synthesize old messages."""
     global _READY
     async with _INITIALIZE_LOCK:
         async with transaction(session_factory) as db:
@@ -291,7 +287,6 @@ async def _project_rows(
     *,
     full: bool = False,
     reading: bool = False,
-    session_factory: Any = get_session,
     previews: dict[int, tuple[str, int]] | None = None,
 ) -> list[dict[str, object]]:
     if not rows:
@@ -311,86 +306,6 @@ async def _project_rows(
         if receive_ids
         else {}
     )
-    decisions: dict[int, list[dict[str, object]]] = {key: [] for key in ids}
-    decision_rows = (
-        await db.execute(
-            select(JournalAdmissionSource, JournalAdmission)
-            .join(
-                JournalAdmission,
-                JournalAdmission.id == JournalAdmissionSource.decision_id,
-            )
-            .where(JournalAdmissionSource.message_id.in_(ids), JournalAdmission.scope_id == source.scope_id)
-            .order_by(JournalAdmission.started_at, JournalAdmissionSource.position)
-        )
-    ).all() if not reading else []
-    batch_sources: dict[int, list[dict[str, object]]] = {}
-    if full and decision_rows:
-        batch_rows = (
-            await db.execute(
-                select(
-                    JournalAdmissionSource.decision_id,
-                    JournalAdmissionSource.position,
-                    JournalAdmissionSource.captured_version,
-                    ContextSession.session_ref,
-                    JournalAdmissionSource.gap,
-                    JournalMessage.message_ref,
-                    and_(JournalMessage.scope_id == source.scope_id, _membership(source)).label("visible"),
-                )
-                .select_from(JournalAdmissionSource)
-                .outerjoin(JournalMessage, JournalMessage.id == JournalAdmissionSource.message_id)
-                .outerjoin(
-                    ContextSession,
-                    and_(
-                        ContextSession.id == JournalAdmissionSource.receive_session_id,
-                        ContextSession.scope_id == scope.id,
-                    ),
-                )
-                .where(JournalAdmissionSource.decision_id.in_({decision.id for _, decision in decision_rows}))
-                .order_by(JournalAdmissionSource.decision_id, JournalAdmissionSource.position)
-            )
-        ).all()
-        for decision_id, position, revision, received_session_ref, gap, message_ref, visible in batch_rows:
-            batch_sources.setdefault(decision_id, []).append(
-                {
-                    "position": position,
-                    "message_ref": message_ref if visible else None,
-                    "source_revision": revision,
-                    "receive_session_ref": received_session_ref,
-                    "gap": gap
-                    or (
-                        ""
-                        if visible
-                        else "outside_this_scope"
-                        if isinstance(source, ActivityScope)
-                        else "outside_this_session"
-                    ),
-                }
-            )
-    for link, decision in decision_rows:
-        decisions[link.message_id].append(
-            {
-                "decision_ref": decision.decision_ref,
-                "status": decision.status,
-                "raw_score": decision.raw_score,
-                "score": decision.score,
-                "threshold": decision.threshold,
-                "confidence": decision.confidence,
-                "admitted": decision.admitted,
-                "fallback": decision.fallback,
-                "batch_count": decision.source_count,
-                "source_revision": link.captured_version,
-                "batch_position": link.position,
-                "sources_complete": decision.sources_complete,
-            }
-        )
-        if full:
-            decisions[link.message_id][-1].update(
-                {
-                    "started_at": utc(decision.started_at),
-                    "finished_at": utc(decision.finished_at),
-                    "sources": batch_sources.get(decision.id, []),
-                }
-            )
     turns: dict[int, list[str]] = {key: [] for key in ids}
     for message_id, ref in (
         await db.execute(
@@ -529,7 +444,6 @@ async def _project_rows(
                 for index in range(min(version.image_count, 32) if reading else version.image_count)
             ],
             "reply_to_message_ref": replies.get(version.reply_to_native_id),
-            "decisions": decisions[message.id],
             "turn_refs": turns[message.id],
             "delivery_event_refs": deliveries[message.id],
             "source_revision": version.version,
@@ -613,7 +527,7 @@ async def message_candidates(
         rows = (await db.execute(statement.order_by(JournalMessage.created_at.desc(), key.desc()).limit(limit))).all()
         pairs = [(message, version) for message, version, _, _ in rows]
         previews = {version.id: (preview, int(chars)) for _, version, preview, chars in rows}
-        return await _project_rows(db, source, scope, pairs, session_factory=session_factory, previews=previews)
+        return await _project_rows(db, source, scope, pairs, previews=previews)
 
 
 async def message_max_id(source: Any, *, session_factory: Any = get_session) -> int:
@@ -646,7 +560,6 @@ async def message_coverage(source: Any, *, session_factory: Any = get_session) -
             "collection_started_at": utc(state.started_at) if state else None,
             "archive_complete": False,
             "legacy_complete": False,
-            "legacy_scores_available": False,
             "status": "collecting" if state and journal_ready() else "not_ready",
             "gaps": json.loads(state.gaps_json) if state else [],
             "receive_session_unknown_count": unassociated,
@@ -661,7 +574,6 @@ async def message_coverage(source: Any, *, session_factory: Any = get_session) -
                     "A scope without an active ordinary session is archived without inventing a receive-session; "
                     "later actual turn links remain separate."
                 ),
-                "Missing historical admission scores are null and are never recomputed.",
                 "Image bytes are not collected by the journal.",
             ],
         }
@@ -748,7 +660,7 @@ async def message_detail(
         if not rows:
             raise CompanionAdminError("Unknown message", code="message_not_found", status=404)
         items = await _project_rows(
-            db, source, scope, list(rows), full=not reading, reading=reading, session_factory=session_factory
+            db, source, scope, list(rows), full=not reading, reading=reading
         )
         return items[0]
 
@@ -776,92 +688,6 @@ async def messages_for_turns(
             if message_ref not in output.setdefault(turn_ref, []):
                 output[turn_ref].append(message_ref)
         return output
-
-
-async def record_admission(
-    scope: Any,
-    mode: Any,
-    inputs: Any,
-    result: Any,
-    *,
-    started_at: datetime,
-    finished_at: datetime,
-    session_factory: Any = get_session,
-    source_versions: list[dict[str, object]] | None = None,
-) -> str:
-    if source_versions is None:
-        from .runtime import admission_sources
-
-        source_versions = await admission_sources(scope, inputs, session_factory=session_factory)
-    if len(source_versions) != len(inputs):
-        raise ValueError("Admission source count does not match its batch")
-    for item, captured in zip(inputs, source_versions, strict=True):
-        native_id = str(getattr(getattr(item.session.event, "message", None), "id", "") or "")
-        if captured.get("native_message_id", "") != native_id:
-            raise ValueError("Admission source order does not match its batch")
-    score = result.score
-    fallback = result.status in {"unavailable", "refused"}
-    async with transaction(session_factory) as db:
-        decision = JournalAdmission(
-            scope_id=scope.id,
-            mode_revision=int(getattr(mode, "revision", 0)),
-            status=result.status,
-            raw_score=score.raw_score if score is not None else None,
-            score=score.score if score is not None else None,
-            confidence=score.confidence if score is not None else None,
-            threshold=result.threshold,
-            admitted=result.allowed or fallback,
-            fallback=fallback,
-            started_at=utc_naive(started_at),
-            finished_at=utc_naive(finished_at),
-            source_count=len(inputs),
-            sources_complete=all(item.get("version_id") is not None for item in source_versions),
-        )
-        db.add(decision)
-        await db.flush()
-        for position, captured in enumerate(source_versions):
-            message = await db.get(JournalMessage, captured["message_id"]) if captured.get("message_id") else None
-            version = (
-                (
-                    await db.execute(
-                        select(
-                            JournalMessageVersion.id, JournalMessageVersion.message_id, JournalMessageVersion.version
-                        ).where(JournalMessageVersion.id == captured["version_id"])
-                    )
-                ).one_or_none()
-                if captured.get("version_id")
-                else None
-            )
-            if (
-                (captured.get("message_id") is not None and message is None)
-                or (captured.get("version_id") is not None and version is None)
-                or (
-                    message is not None
-                    and (message.scope_id != scope.id or version is None or version.message_id != message.id)
-                )
-            ):
-                raise ValueError("Admission source does not belong to its scope")
-            db.add(
-                JournalAdmissionSource(
-                    decision_id=decision.id,
-                    position=position,
-                    native_message_id=str(captured.get("native_message_id", "")),
-                    message_id=message.id if message else None,
-                    version_id=version.id if version else None,
-                    captured_version=version.version if version else None,
-                    receive_session_id=message.receive_session_id if message else None,
-                    gap="" if version else "native_source_not_observed",
-                )
-            )
-            if message is not None:
-                message.revision = await record_activity_change(
-                    db,
-                    scope_id=scope.id,
-                    session_id=message.receive_session_id,
-                    kind="message",
-                    ref=message.message_ref,
-                )
-        return decision.decision_ref
 
 
 async def native_message_state(

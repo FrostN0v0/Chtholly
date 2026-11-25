@@ -319,16 +319,20 @@ function taskActions(task) {
   box.append(toggle, cancel);
   return box;
 }
+function taskStatus(task) {
+  const label = statusLabels[task.status] || "状态未知";
+  return task.origin === "user" ? label : `归档时${label}`;
+}
 function taskRow(task) {
   const item = button("", () => selectTask(task.task_ref), "task-item");
   item.classList.toggle("is-active", selectedTaskRef === task.task_ref);
   item.setAttribute("aria-current", String(selectedTaskRef === task.task_ref));
   const heading = text("div", "", "item-heading");
-  const badge = text("span", statusLabels[task.status] || "状态未知", `badge ${task.status || "unknown"}`);
+  const badge = text("span", taskStatus(task), `badge ${task.status || "unknown"}`);
   heading.append(text("strong", task.goal || "（目标未记录）"), badge);
   const scope = scopes.find((row) => row.scope_ref === task.scope_ref);
   item.append(heading, text("span", `${scope ? scope.channel_name || scope.channel_id : "未归属频道"} · ${ownerLabel(task)}`, "snippet"));
-  item.append(text("span", `${task.status === "active" ? "下次" : "原定"} ${date(task.due_at, task.timezone)}`, "muted"));
+  item.append(text("span", `${task.origin === "user" && task.status === "active" ? "下次" : "原定"} ${date(task.due_at, task.timezone)}`, "muted"));
   if (task.occurrence) item.append(text("span", `最近执行：${stateLabels[task.occurrence.state] || "状态未知"}`, "muted"));
   return item;
 }
@@ -348,21 +352,23 @@ function renderTask() {
   }
   const task = taskDetail;
   heading.append(text("h2", task.goal || "（目标未记录）"));
-  heading.append(text("p", `${ownerLabel(task)} · ${statusLabels[task.status] || "状态未知"} · ${task.mode === "adaptive" ? "长期目标" : "一次性提醒"}`));
+  heading.append(text("p", `${ownerLabel(task)} · ${taskStatus(task)} · ${task.mode === "adaptive" ? "长期目标" : "一次性提醒"}`));
   const overview = $("overview-view");
   overview.replaceChildren();
-  const current = section("当前任务");
+  const current = section(task.origin === "user" ? "当前任务" : "历史任务");
   current.append(fields([
     ["交付位置", task.delivery === "dm" ? "本人私聊" : task.delivery === "channel" ? "原频道" : "未知"],
-    ["创建方式", task.origin === "autonomous" ? "自主安排" : task.origin === "user" ? "用户委托" : "未知"],
+    ["创建方式", task.origin === "autonomous" ? "历史主动安排" : task.origin === "user" ? "用户委托" : "未知"],
     ["目标", task.goal], ["背景摘要", task.background], ["延续状态", task.continuation_state],
-    [task.status === "active" ? "下次触发" : "原定时间", date(task.due_at, task.timezone)],
+    [task.origin === "user" && task.status === "active" ? "下次触发" : "原定时间", date(task.due_at, task.timezone)],
     ["失效时间", task.expires_at ? date(task.expires_at, task.timezone) : "未设置"],
     ["创建时间", date(task.created_at, task.timezone)], ["更新时间", date(task.updated_at, task.timezone)],
     ["修订", task.revision],
   ]));
   if (task.paused_reason) current.append(text("p", `暂停原因：${pauseReasons[task.paused_reason] || task.paused_reason}`, "warning"));
-  if (task.status === "active" || task.status === "paused") current.append(editor(task), taskActions(task));
+  if (task.origin === "user" && (task.status === "active" || task.status === "paused")) {
+    current.append(editor(task), taskActions(task));
+  }
   overview.append(current);
   renderExecution(); renderContext(); renderSource();
 }

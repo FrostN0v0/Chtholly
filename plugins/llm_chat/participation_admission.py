@@ -5,8 +5,7 @@ from satori import ChannelType
 from sqlalchemy import select
 from entari_plugin_database import get_session
 from .models import ChatScope, ScopePersonaSelection
-from .companion.types import ScopePolicySnapshot
-from .scope_policy_store import ensure_scope_policy, load_scope_policy
+from .scope_policy_store import ScopePolicySnapshot, bind_scope_channel, ensure_scope_policy, load_scope_policy
 from .participant_exchanges import can_follow
 
 
@@ -34,6 +33,7 @@ async def resolve_member_admission(session, *, directed: bool, config) -> Member
         if not (directed or private):
             return None
         scope = await get_or_create_scope(await resolve_scope_identity(session))
+    await bind_scope_channel(scope, session.channel, session_factory=get_session)
     async with persona_scope_lock(scope.id):
         persona = await resolve_scope_persona(config, scope.id)
         async with get_session() as db:

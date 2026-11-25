@@ -57,7 +57,7 @@ def record_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> di
     """Return the durable, model-readable subset of one tool request."""
 
     if tool_name == "finish_turn":
-        return _record_selected(arguments, "outcome", "continuation", "engaged_speakers")
+        return _record_selected(arguments, "outcome", "continuation")
     if tool_name in ARTIFACT_TOOLS:
         return project_artifact_arguments(tool_name, arguments)
     if tool_name in WORKSHOP_TOOLS:

@@ -30,14 +30,31 @@ from arclet.letoderea import Scope, es
 from arclet.entari.session import EntariProtocol
 from arclet.letoderea.utils import set_event_loop
 from arclet.entari.event.base import MessageCreatedEvent
-from companion_dialogue_probe import call, response
+from arclet.entari.plugin import find_plugin
+from arclet.entari.command import execute
 from arclet.entari.plugin.service import plugin_service
 from graia.amnesia.builtins.aiohttp import AiohttpClientService
 
-from utils.companion_core import ReflectionProposal
-
 MODES = ("normal", "group", "private")
 STATE_FILE = Path("question-workflow-state.json")
+
+
+def response(model, *, content=None, calls=()):
+    return {
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "finish_reason": "tool_calls" if calls else "stop",
+                "message": {"role": "assistant", "content": content, "tool_calls": list(calls) or None},
+            }
+        ],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+    }
+
+
+def call(name, arguments, identifier):
+    return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(arguments)}}
 
 
 async def main(phase: str) -> None:
@@ -51,6 +68,7 @@ async def main(phase: str) -> None:
             "network": [],
             "external_dirs": [str(root / "plugins")],
             "prefix": ["/"],
+            "superusers": {"test": ["alice"]},
             "log": {"level": "warning", "rich_error": False},
         },
         "plugins": {
@@ -67,10 +85,19 @@ async def main(phase: str) -> None:
                 "base_url": "https://provider.invalid/v1",
                 "models": [
                     {"name": f"{name}-question-probe", "alias": name, "provider": "openai-compatible"}
-                    for name in ("dialogue", "reflection", "evaluation")
+                    for name in ("dialogue", "evaluation")
                 ],
             },
-            "llm_chat": {'$filter': "channel.type is public", 'chat': {'model': "dialogue", 'questions': {'enabled': True, 'expiry_hours': 24}}, 'memory': {'extraction': {'model': "evaluation", 'debounce_seconds': 10, 'batch_size': 128}, 'enabled': False}, 'proactive_contact': {'review': {'model': "reflection"}, 'daily_limit': 0}, 'media': {'images': {'tagging': {'enabled': False}}}, 'web': {'enabled': False}, 'persona': {'default_persona': "alpha", 'personas': {"alpha": {"name": "Alpha", "prompt": "Alpha is concise and follows actual task results."}}}},
+            "llm_chat": {
+                "$filter": "channel.type is public",
+                "chat": {"model": "dialogue", "questions": {"enabled": True, "expiry_hours": 24}},
+                "memory": {"extraction": {"model": "evaluation"}, "enabled": False},
+                "media": {"images": {"tagging": {"enabled": False}}},
+                "web": {"enabled": False},
+                "persona": {"default_persona": "alpha", "personas": {
+                    "alpha": {"name": "Alpha", "prompt": "Alpha is concise and follows actual task results."},
+                }},
+            },
         },
     }
     operation = "startup"
@@ -85,9 +112,6 @@ async def main(phase: str) -> None:
 
     async def completion(**payload):
         model = payload["model"]
-        if model == "reflection-question-probe":
-            proposal = ReflectionProposal(decision_summary="No unsolicited action is needed.")
-            return response(model, content=proposal.model_dump_json())
         if model == "evaluation-question-probe":
             episodes = json.loads(payload["messages"][-1]["content"])["episodes"]
             return response(
@@ -112,6 +136,12 @@ async def main(phase: str) -> None:
         requests.append((operation, payload))
         names = {item["function"]["name"] for item in payload.get("tools", [])}
         assert {"ask", "send_msg", "finish_turn"} <= names, (operation, names)
+        if operation in {"addressed_exchange", "member_followup"}:
+            continuation = "listen" if operation == "addressed_exchange" else "end"
+            return response(model, calls=[
+                call("send_msg", {"segments": [{"type": "text", "text": "REPLIED_" + operation}]}, operation),
+                call("finish_turn", {"outcome": "delivered", "continuation": continuation}, "finish-" + operation),
+            ])
         if operation.startswith("prepare_"):
             mode = operation.removeprefix("prepare_")
             return response(
@@ -179,7 +209,7 @@ async def main(phase: str) -> None:
     app.accounts["question-probe"] = account
     channels = {
         name: Channel(name, ChannelType.DIRECT if name == "private" else ChannelType.TEXT)
-        for name in (*MODES, "private-peer", "unknown")
+        for name in (*MODES, "private-peer", "unknown", "exchange")
     }
 
     async def call_api(action, params):
@@ -236,9 +266,10 @@ async def main(phase: str) -> None:
         await asyncio.wait_for(startup_ready.wait(), 30)
         await asyncio.wait_for(plugin_service.status.wait_for("blocking"), 30)
         await asyncio.wait_for(app.status.wait_for("blocking"), 30)
-        companion = manager.get_component("llm_chat.companion.service")
-        await asyncio.wait_for(companion.status.wait_for("blocking"), 30)
-        package = type(companion).__module__.rsplit(".", 2)[0]
+        owner = find_plugin("llm_chat")
+        assert owner is not None
+        package = owner.module.__name__
+        chat_config = importlib.import_module(f"{package}.chat_handler").config
         models = importlib.import_module(f"{package}.models")
         question_models = importlib.import_module(f"{package}.questions.models")
         question_store = importlib.import_module(f"{package}.questions.store")
@@ -261,7 +292,6 @@ async def main(phase: str) -> None:
 
         async def publish(native):
             await es.publish(native)
-            await asyncio.wait_for(companion.drain(), 40)
 
         async def question_for(channel):
             async with get_session() as db:
@@ -275,18 +305,39 @@ async def main(phase: str) -> None:
         async def configure_scope(channel):
             source = Session(account, event(channel, "alice", "setup-" + channel, "setup"))
             scope = await sessions.get_or_create_scope(sessions.scope_identity(source))
-            await personality.select_scope_persona(companion.config, scope.id, "alpha")
+            await personality.select_scope_persona(chat_config, scope.id, "alpha")
             async with get_session() as db:
                 policy = await policies.ensure_scope_policy(db, scope, "alpha")
                 await db.commit()
             await policies.update_scope_policy(
                 scope.id, expected_revision=policy.revision,
-                participation="directed" if channel == "normal" else "ambient",
-                proactive_contact=False, persona_key="alpha", now=datetime.now(UTC),
+                participation="directed" if channel == "normal" else "followup",
+                persona_key="alpha", now=datetime.now(UTC),
             )
             return scope
 
         if phase == "prepare":
+            async def must_stay_silent(channel, user, message):
+                before = len(provider_wire.requests), len(attempts)
+                await publish(event(channel, user, message, "Just talking with someone else."))
+                assert before == (len(provider_wire.requests), len(attempts)), "Unaddressed input started a reply"
+
+            async def participation(user, mode):
+                session = Session(account, event("exchange", user, "cmd-" + mode, "command"))
+                return await execute("llmchat participation " + mode, session)
+
+            await must_stay_silent("exchange", "peer", "before-address")
+            assert "权限不足" in await participation("peer", "directed")
+            assert "连续对话" in await participation("alice", "followup")
+            assert "用法" in await participation("alice", "ambient")
+            operation = "addressed_exchange"
+            await publish(event("exchange", "alice", "hello", "Can you help?", directed=True))
+            assert "REPLIED_addressed_exchange" in receipts[-1]["content"]
+            await must_stay_silent("exchange", "peer", "bystander")
+            operation = "member_followup"
+            await publish(event("exchange", "alice", "thanks", "Thanks, that is all."))
+            assert "REPLIED_member_followup" in receipts[-1]["content"]
+            await must_stay_silent("exchange", "alice", "after-end")
             state = {"questions": {}}
             for mode in MODES:
                 scope = await configure_scope(mode)
@@ -302,7 +353,6 @@ async def main(phase: str) -> None:
                 saved = await question_for(mode)
                 assert saved is not None, (mode, counts, attempts)
                 assert saved.status == "open", (mode, saved, counts, attempts)
-                assert not companion.dialogues.active(scope.id)
                 assert steering.participant_scope(Session(account, source)) not in turns._ACTIVE_PARTICIPANT_TURNS
                 async with get_session() as db:
                     original = await db.get(models.AgentTurn, saved.source_turn_id)
@@ -372,6 +422,7 @@ async def main(phase: str) -> None:
                 "unknown_send_not_open": True,
                 "idle_task_model_calls": 0,
                 "confirmed_native_receipts": len(receipts),
+                "passive_group_routing": True,
             }
         else:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))

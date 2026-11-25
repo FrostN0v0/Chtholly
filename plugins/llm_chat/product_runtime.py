@@ -90,10 +90,7 @@ def create_run_options(model: str | None = None) -> RunOptions:
     }
     tools, executors = get_agno_tools(registered=active_tools.values(), include_configured=False)
     context = generation.ctx if generation is not None else copy_llm_chat_context()
-    session = context.get(ITEM_SESSION) if context is not None else None
-    if session is None and generation is not None:
-        session = generation.session
-    scope_turn_tool_arguments(executors, session if isinstance(session, Session) else None)
+    scope_turn_tool_arguments(executors)
     selected_skills = product_skills(active_tools)
     return RunOptions(
         model_config=generation.model_config if generation is not None else resolve_model_snapshot(model),

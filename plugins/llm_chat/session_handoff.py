@@ -37,7 +37,7 @@ _GROUP_SUBJECT = "group"
 _UNKNOWN_SUBJECT = "unknown"
 _MAX_PARTICIPANTS = 20
 _HANDOFF_INSTRUCTIONS = (
-    "Summarize one completed group chat context session as strict JSON. Use only supplied events. "
+    "Summarize one completed context session as strict JSON. Use only supplied events. "
     "Several members may share the session: participants maps each speaker_id to its display name, and each "
     "user_input has its own host-authored speaker_id even when several members share one turn_id. Never merge "
     "different members or describe a member's request, promise, emotion or joke as someone else's. "
@@ -90,17 +90,22 @@ async def _source_events(context_session: ContextSession, max_chars: int, *, sco
     selected: list[dict[str, object]] = []
     used = 2
     for turn, events in reversed(rows):
+        if not session_manager.matches_turn_origin(context_session.purpose, turn.trigger_kind):
+            continue
         speaker_id = derive_speaker_id(scope_ref, turn.user_id)
-        companion_turn = turn.trigger_kind == "autonomous" or any(
+        attributed_history = any(
             event.event_type == "user_input" and "host_author" in load_event_payload(event) for event in events
         )
         summaries = [
             _event_summary(event, fallback_speaker=turn.user_name)
             for event in events
-            if event.event_type not in ADMIN_ONLY_EVENT_TYPES | {"companion_participation"}
+            if event.event_type not in ADMIN_ONLY_EVENT_TYPES
             and event.model_visible
-            and (not companion_turn or event.event_type != "assistant_output" or event.status == "confirmed")
-            and (turn.trigger_kind != "autonomous" or event.event_type in {"user_input", "assistant_output"})
+            and (
+                not attributed_history
+                or event.event_type == "user_input"
+                or (event.event_type == "assistant_output" and event.status == "confirmed")
+            )
             and (
                 event.event_type != "user_input"
                 or "host_author" not in load_event_payload(event)

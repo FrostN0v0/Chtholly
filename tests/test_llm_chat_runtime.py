@@ -12,7 +12,7 @@ import asyncio
 from pathlib import Path
 from datetime import datetime, timedelta
 from importlib import import_module
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from importlib.util import module_from_spec, spec_from_file_location
 from collections.abc import Mapping, Iterator, Sequence, AsyncIterator
 
@@ -91,8 +91,8 @@ from plugins.llm_chat.persona import (
 )
 from plugins.llm_chat.steering import current_steering
 from plugins.llm_chat.memory.extraction import MemoryExtractionResult
-from plugins.llm_chat.companion.types import ScopePolicySnapshot
-from utils.turn_resolution_core import TurnResolution
+from plugins.llm_chat.scope_policy_store import ScopePolicySnapshot
+from utils.turn_resolution_core import TurnResolution, turn_resolution_scope
 from plugins.llm_chat.core.media import RECENT_MEME_HISTORY_NOTE
 from plugins.llm_chat.core.types import ChatMessage
 from plugins.llm_chat.perception import MentionedParticipant
@@ -556,7 +556,7 @@ def _install_handler_stubs(
             lifecycle=lifecycle,
             agent_events=agent_events,
             resolution=resolution,
-            scope_policy=ScopePolicySnapshot(10, "directed", False, 1, "chtholly", None, 1),
+            scope_policy=ScopePolicySnapshot(10, "followup", 1, "chtholly"),
             speaker_id="speaker_test_current",
             agent_access=AgentAccessContext(
                 10, 20, 30, identity.user_id, raw_user_text=raw_user_text, is_operator=is_operator
@@ -644,11 +644,11 @@ async def _temporary_chat_handler(
         spec.loader.exec_module(module)
         from plugins.llm_chat import participation_admission, participant_exchanges
 
-        policy = ScopePolicySnapshot(10, "directed", False, 1, "chtholly", None, 1)
+        policy = ScopePolicySnapshot(10, "followup", 1, "chtholly")
         exchange_events: list[tuple[object, ...]] = []
 
         async def admit(_session, *, directed, config):
-            return participation_admission.MemberAdmission(policy, True)
+            return participation_admission.MemberAdmission(policy, True) if directed else None
 
         async def admission_current(_session, _admission):
             return True
@@ -666,13 +666,30 @@ async def _temporary_chat_handler(
         async def close_scope_exchanges(scope_id, **kwargs):
             exchange_events.append(("close", scope_id, kwargs))
 
+        async def chat(session: _ChatSession) -> object:
+            admission = await admit(session, directed=True, config=module.config)
+            return await module.on_chat(session, Contexts({"$llm_chat_member_admission": admission}))
+
+        def load_member_listener() -> ModuleType:
+            spec = spec_from_file_location(f"{module_name}_member", _CHAT_HANDLER_PATH.with_name("member_input.py"))
+            assert spec is not None and spec.loader is not None
+            listener = module_from_spec(spec)
+            listener.__plugin__ = plugin
+            sys.modules[listener.__name__] = listener
+            spec.loader.exec_module(listener)
+            return listener
+
         with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(package, "chat_handler", module, raising=False)
             patch.setattr(participation_admission, "resolve_member_admission", admit)
             patch.setattr(participation_admission, "admission_current", admission_current)
             patch.setattr(participant_exchanges, "begin_exchange", begin_exchange)
             patch.setattr(participant_exchanges, "settle_exchange", settle_exchange)
             patch.setattr(participant_exchanges, "close_scope_exchanges", close_scope_exchanges)
-            yield SimpleNamespace(plugin=plugin, module=module, exchange_events=exchange_events)
+            yield SimpleNamespace(
+                plugin=plugin, module=module, exchange_events=exchange_events, chat=chat,
+                load_member_listener=load_member_listener,
+            )
     finally:
         if token is not None:
             current_plugin.reset(token)
@@ -3308,7 +3325,7 @@ async def test_on_chat_generation_failure_sends_notice_and_keeps_turn(
         monkeypatch.setattr(module, "generate_chat_response", fail_generation)
 
         session = _ChatSession("NEW_GROUP_B_SENTINEL")
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3344,7 +3361,7 @@ async def test_on_chat_media_generation_failure_requests_original_images_again(
         monkeypatch.setattr(module, "generate_chat_response", fail_generation)
 
         session = _ChatSession("帮我生成一张图片")
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3389,7 +3406,7 @@ async def test_on_chat_persists_current_tool_trace_as_agent_event(
         monkeypatch.setattr(module, "compose_persona_prompt", compose_prompt)
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(_ChatSession("continue the search"), Contexts())
+        result = await harness.chat(_ChatSession("continue the search"))
 
         assert result is BLOCK
         assert captured_sessions == [{}]
@@ -3444,7 +3461,7 @@ async def test_on_chat_excludes_addressed_history_for_explicit_recent_channel_su
         monkeypatch.setattr(module, "build_chat_messages", capture_messages)
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(_ChatSession("刚刚大家聊了什么"), Contexts())
+        result = await harness.chat(_ChatSession("刚刚大家聊了什么"))
 
         assert result is BLOCK
         assert captured_history == [[]]
@@ -3475,7 +3492,7 @@ async def test_segmented_delivery_is_aggregated_once_and_reuses_normalized_limit
         monkeypatch.setattr(module, "compose_persona_prompt", compose_prompt)
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         aggregated = "晚安\n\n做个好梦\n\n明天见"
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
@@ -3500,7 +3517,7 @@ async def test_trailing_end_marker_is_not_sent_or_persisted(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3524,7 +3541,7 @@ async def test_media_unavailable_marker_is_not_sent_or_persisted(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3546,7 +3563,7 @@ async def test_structured_multiline_final_reply_stays_in_one_message(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3572,7 +3589,7 @@ async def test_final_text_after_confirmed_send_is_never_delivered(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3597,7 +3614,7 @@ async def test_delivery_generation_failure_persists_confirmed_prefix_without_eva
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -3625,7 +3642,7 @@ async def test_delivery_generation_cancellation_persists_prefix_and_propagates(
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
         with pytest.raises(asyncio.CancelledError):
-            await module.on_chat.callable_target(session, Contexts())
+            await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert session.sent == ["confirmed prefix"]
@@ -3634,9 +3651,13 @@ async def test_delivery_generation_cancellation_persists_prefix_and_propagates(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("end_exchange", [False, True])
 async def test_delivery_media_only_completes_without_text(
     monkeypatch: pytest.MonkeyPatch,
+    end_exchange: bool,
 ) -> None:
+    from plugins.llm_chat.tools.finish_turn import finish_turn
+
     async with _temporary_chat_handler() as harness:
         module = harness.module
         records = _install_handler_stubs(monkeypatch, module)
@@ -3644,7 +3665,7 @@ async def test_delivery_media_only_completes_without_text(
 
         async def generate(*_args: Any, **kwargs: Any) -> SimpleNamespace:
             state = kwargs["delivery_state"]
-            with llm_chat_delivery_scope(state):
+            with llm_chat_delivery_scope(state), turn_resolution_scope(kwargs["resolution"]):
                 async with prepared_media_scope():
                     image = prepare_media(
                         cast(Session, session),
@@ -3655,10 +3676,12 @@ async def test_delivery_media_only_completes_without_text(
                     )
                     assert session.sent == []
                     await _send_msg(cast(Session, session), [{"type": "media", "media_ref": image["media_ref"]}])
+                    if end_exchange:
+                        await finish_turn("delivered", continuation="end")
             return _handler_response("[END_OF_RESPONSE]")
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assert result is BLOCK
         assert len(session.sent) == 1
@@ -3666,6 +3689,8 @@ async def test_delivery_media_only_completes_without_text(
         assert session.sent[0].get(Image)
         assert records.agent_statuses == ["completed"]
         assert records.state_updates == ["finalized", "extraction"]
+        assert harness.exchange_events[-1][0] == "settle"
+        assert harness.exchange_events[-1][2]["continuation"] == ("end" if end_exchange else "listen")
         decision = next(event for event in records.agent_events if event.event_type == "response_decision")
         assert decision.payload["actual_delivery"] == {
             "text_messages": 0,
@@ -3696,7 +3721,7 @@ async def test_on_chat_mention_only_returns_block_without_generation(
         monkeypatch.setattr(module, "generate_chat_response", unexpected_generation)
 
         session = _ChatSession("")
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assert result is BLOCK
         assert generation_calls == 0
@@ -3740,9 +3765,9 @@ async def test_on_chat_supplement_retains_original_turn_without_superseded_react
         first_session, supplement_session = _ChatSession("original"), _ChatSession("supplement")
         first_session.event.message.id = "original-id"
         supplement_session.event.message.id = "supplement-id"
-        first = asyncio.create_task(module.on_chat.callable_target(first_session, Contexts()))
+        first = asyncio.create_task(harness.chat(first_session))
         await first_started.wait()
-        assert await module.on_chat.callable_target(supplement_session, Contexts()) is BLOCK
+        assert await harness.chat(supplement_session) is BLOCK
         assert not first.done()
         assert calls == 1
         release.set()
@@ -3777,7 +3802,7 @@ async def test_on_chat_plugin_cancellation_clears_transient_reaction(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
         session = _ChatSession("reload")
-        task = asyncio.create_task(module.on_chat.callable_target(session, Contexts()))
+        task = asyncio.create_task(harness.chat(session))
         await started.wait()
 
         await channel_turns_module.cancel_active_participant_turns()
@@ -3889,18 +3914,33 @@ async def test_quoted_merged_forward_requires_bot_mention() -> None:
 async def test_addressed_prefixed_command_is_not_claimed_by_chat(monkeypatch: pytest.MonkeyPatch) -> None:
     async with _temporary_chat_handler() as harness:
         module = harness.module
-        monkeypatch.setattr(
-            module.EntariConfig,
-            "instance",
-            SimpleNamespace(basic=SimpleNamespace(prefix=["/", "."], nickname="Chtholly")),
-        )
+        monkeypatch.setattr(module.EntariConfig.instance.basic, "prefix", ["/", "."])
+        monkeypatch.setattr(module.EntariConfig.instance.basic, "nickname", "Chtholly")
 
         assert module._is_prefixed_command("/status")
         assert module._is_prefixed_command(".状态")
         assert module._is_prefixed_command("Chtholly status")
         assert not module._is_prefixed_command("hello")
-        assert not await module._should_handle_chat(_ChatSession("/status"), is_notice_me=True)
-        assert await module._should_handle_chat(_ChatSession("hello"), is_notice_me=True)
+        listener = harness.load_member_listener()
+        assert await listener.on_member_message.callable_target(
+            _ChatSession("/status"), Contexts(), is_notice_me=True,
+        ) is None
+
+        async def no_question_answer(*_args, **_kwargs):
+            return False
+
+        seen = []
+
+        async def accept_chat(session, _ctx):
+            seen.append(session.elements.extract_plain_text())
+            return BLOCK
+
+        monkeypatch.setattr(listener, "try_resume_question", no_question_answer)
+        monkeypatch.setattr(module, "on_chat", accept_chat)
+        assert await listener.on_member_message.callable_target(
+            _ChatSession("hello"), Contexts(), is_notice_me=True,
+        ) is BLOCK
+        assert seen == ["hello"]
 
 
 @pytest.mark.asyncio
@@ -3933,7 +3973,7 @@ async def test_on_chat_exposes_non_bot_mentions_as_structured_model_context(
             mentions=[At(id="bot", name="Chtholly"), At(id="user-2")],
         )
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assert result is BLOCK
         assert observed_payload == {
@@ -3974,7 +4014,7 @@ async def test_on_chat_passes_forwarded_nodes_as_structured_context(
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
         session = _MergedForwardChatSession(direct=True, quoted=False)
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         stored_user_content = json.loads(records.appended[0][4])
         assert result is BLOCK
@@ -4012,7 +4052,7 @@ async def test_on_chat_passes_ordinary_quoted_text_as_structured_context(
         setattr(session, "quote", quote)
         setattr(session, "reply", Reply(quote, quoted_origin))
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         quoted_context: ReplyContext = {
             "speaker": "Alice in group",
@@ -4069,7 +4109,7 @@ async def test_on_chat_keeps_bot_owned_quoted_pixels_separate_before_generation(
         setattr(session, "quote", quote)
         setattr(session, "reply", Reply(quote, origin))
         with pytest.raises(InputPrepared):
-            await module.on_chat.callable_target(session, Contexts())
+            await harness.chat(session)
 
         payload = json.loads(observed["current_content"][0]["text"])
         assert payload["content"] == "?"
@@ -4088,8 +4128,8 @@ async def test_on_chat_keeps_bot_owned_quoted_pixels_separate_before_generation(
 async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaught_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    async with _temporary_chat_handler() as harness:
-        from plugins.llm_chat import question_routing
+    async with _temporary_chat_handler() as harness, AsyncExitStack() as cleanup:
+        listener = harness.load_member_listener()
         module = harness.module
         native_calls = 0
         native_persistence: list[tuple[str, str, str, str]] = []
@@ -4099,14 +4139,17 @@ async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaug
             "channel_id": "group-A",
             "topic": "OLD_GROUP_A_NATIVE_CONTEXT",
         }
+        failed_preparations = 0
 
-        async def no_image_notes(*_args: Any, **_kwargs: Any) -> list[str]:
-            return []
         async def no_question_answer(*_args: Any, **_kwargs: Any) -> bool:
             return False
 
+        async def ignore_reaction(*_args: Any, **_kwargs: Any) -> None:
+            return None
 
         async def fail_before_generation(*_args: Any, **_kwargs: Any) -> None:
+            nonlocal failed_preparations
+            failed_preparations += 1
             raise RuntimeError("uncaught llm_chat dependency failure")
 
         async def persist_native_message(channel_id: str, content: str) -> None:
@@ -4127,17 +4170,18 @@ async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaug
 
         native_spy.__module__ = module.__name__
         module.plug.dispatch(MessageCreatedEvent).register(priority=1000)(native_spy)
-        monkeypatch.setattr(module, "get_model_config", lambda *_args: SimpleNamespace(name="test-model"))
-        monkeypatch.setattr(module, "model_supports_image_input", lambda _model: False)
-        monkeypatch.setattr(module, "build_image_notes", no_image_notes)
+        _install_handler_stubs(monkeypatch, module)
         monkeypatch.setattr(module, "prepare_agent_turn", fail_before_generation)
-        monkeypatch.setattr(question_routing, "try_resume_question", no_question_answer)
+        monkeypatch.setattr(listener, "try_resume_question", no_question_answer)
+        monkeypatch.setattr(Session, "reaction_create", ignore_reaction)
+        monkeypatch.setattr(Session, "reaction_delete", ignore_reaction)
 
         channel = Channel("group-B", ChannelType.TEXT)
         user = User("same-user", "Current User")
         member = Member(user=user, nick="Current User")
         login = Login(platform="test-platform", user=User("bot", "Bot"))
         account = Account(login, ApiInfo(), [])
+        cleanup.push_async_callback(account.protocol.session.close)
         events: list[MessageCreatedEvent] = []
         for sequence, content in enumerate(
             (
@@ -4173,6 +4217,7 @@ async def test_block_native_llm_fallback_claims_all_public_messages_after_uncaug
         assert all(event.user.id == "same-user" for event in events)
         assert "NEW_GROUP_B_SENTINEL" in events[0].message.content
         assert "unaddressed.png" in events[1].message.content
+        assert failed_preparations == 1
         assert native_calls == 0
         assert native_persistence == []
 
@@ -4245,7 +4290,7 @@ async def test_on_chat_never_automatically_delivers_native_images(
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -4283,7 +4328,7 @@ async def test_on_chat_prepared_image_unknown_send_preserves_prefix_without_eval
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
 
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
@@ -4317,7 +4362,7 @@ async def test_on_chat_explicit_finish_preserves_user_context_and_private_reason
 
         monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=generate))
         monkeypatch.setattr(generation_module, "strict_generate", unexpected_provider_call)
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assert result is BLOCK
         assert session.sent == ([refusal] if outcome == "declined" else [])
@@ -4332,6 +4377,8 @@ async def test_on_chat_explicit_finish_preserves_user_context_and_private_reason
         decision = next(event for event in records.agent_events if event.event_type == "response_decision")
         assert decision.model_visible is False
         assert decision.payload["reason"] == private_reason
+        assert harness.exchange_events[-1][0] == "settle"
+        assert harness.exchange_events[-1][2]["continuation"] == "end"
         if outcome == "silent":
             created = [emoji for action, emoji in session.reactions if action == "create"]
             deleted = [emoji for action, emoji in session.reactions if action == "delete"]
@@ -4358,7 +4405,7 @@ async def test_on_chat_partial_tool_transport_preserves_prefix_without_evaluatio
             return _handler_response("Do not bless the failed transport.")
 
         monkeypatch.setattr(module, "generate_chat_response", generate)
-        result = await module.on_chat.callable_target(session, Contexts())
+        result = await harness.chat(session)
 
         assert result is BLOCK
         assert session.sent == ["Confirmed prefix"]
@@ -4382,7 +4429,7 @@ async def test_on_chat_cancellation_during_post_preparation_reaction_finalizes_t
 
         monkeypatch.setattr(module, "generate_chat_response", generation_waits)
         session = _ChatSession("Cancel after preparation.")
-        task = asyncio.create_task(module.on_chat.callable_target(session, Contexts()))
+        task = asyncio.create_task(harness.chat(session))
         await asyncio.wait_for(generation_started.wait(), timeout=1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):

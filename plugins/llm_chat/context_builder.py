@@ -25,7 +25,7 @@ from .core.user_turns import (
     describe_previous_turn,
     project_event_user_content,
 )
-from .session_manager import BaselineFingerprint
+from .session_manager import BaselineFingerprint, load_model_handoff, model_history_filter, matches_turn_origin
 from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 
 from .conversation_journal import models as _journal_models  # noqa: F401 -- register temporal source tables
@@ -235,7 +235,6 @@ def _turn_messages(
     inline_chars: int,
     validators: Mapping[str, Draft202012Validator],
     references: list[ContextReadReference] | None = None,
-    companion_visible: bool = False,
     time_evidence: Sequence[Mapping[str, object]] = (),
 ) -> list[ChatMessage]:
     visible_types = {"user_input", "assistant_tool_call", "tool_result", "assistant_output"}
@@ -247,12 +246,13 @@ def _turn_messages(
     suspended = turn.status == "waiting_input"
     if suspended:
         events = [event for event in events if event.event_type == "assistant_output"]
-    if companion_visible:
+    # Retired group turns may contain real attributed speech and acknowledged
+    # outputs, but their old tool batches are not conversation history.
+    if any(event.event_type == "user_input" and "host_author" in load_event_payload(event) for event in events):
         events = [
-            event
-            for event in events
-            if (event.event_type != "assistant_output" or event.status == "confirmed")
-            and (turn.trigger_kind != "autonomous" or event.event_type in {"user_input", "assistant_output"})
+            event for event in events
+            if event.event_type == "user_input"
+            or (event.event_type == "assistant_output" and event.status == "confirmed")
         ]
     result_index = {
         (event.attempt, event.execution_ref or _event_tool_call_id(event)): (index, event)
@@ -284,7 +284,6 @@ def _turn_messages(
                 payload,
                 speaker_id=speaker_id,
                 fallback_speaker=turn.user_name,
-                companion_history=companion_visible,
             )
             if content:
                 sources = [model_time_evidence(item) for item in time_evidence
@@ -407,7 +406,7 @@ def _turn_messages(
 
 
 def _previous_speaker(
-    context_session: ContextSession,
+    handoff: Mapping[str, object],
     turns: Sequence[AgentTurn],
     scope_ref: str,
 ) -> tuple[str, str] | None:
@@ -415,7 +414,7 @@ def _previous_speaker(
     for turn in reversed(turns):
         if turn.trigger_kind == "message":
             return turn.user_name, derive_speaker_id(scope_ref, turn.user_id)
-    exchange = parse_handoff(context_session.handoff_json).get("last_visible_exchange")
+    exchange = handoff.get("last_visible_exchange")
     if isinstance(exchange, Mapping):
         speaker, speaker_id = exchange.get("speaker"), exchange.get("speaker_id")
         if isinstance(speaker, str) and isinstance(speaker_id, str) and speaker_id:
@@ -429,21 +428,10 @@ def _attribute_current_message(
     scope_ref: str,
     user_id: str | None,
     previous: tuple[str, str] | None,
-    preserve_host_author: bool = False,
 ) -> ChatMessage:
     if user_id is None:
         return message
     speaker_id = derive_speaker_id(scope_ref, user_id)
-    if preserve_host_author:
-        return update_user_payload(
-            message,
-            lambda payload: (
-                payload
-                if payload.get("speaker_id") == speaker_id
-                and isinstance(payload.get("companion_participant_context"), Mapping)
-                else attribute_user_payload(payload, speaker_id=speaker_id, fallback_speaker="")
-            ),
-        )
     previous_turn = None if previous is None else describe_previous_turn(*previous, speaker_id)
     return update_user_payload(
         message,
@@ -468,7 +456,7 @@ async def select_session_context(
     minimum_recent_turns: int,
     inline_event_chars: int,
     fresh_context: bool,
-    companion_visible: bool = False,
+    model_handoff: Mapping[str, object] | None = None,
 ) -> ContextSelection:
     """Select whole turns; current_user_id is None only for host-triggered input without a speaker."""
     if fresh_context:
@@ -477,7 +465,6 @@ async def select_session_context(
             scope_ref=scope_ref,
             user_id=current_user_id,
             previous=None,
-            preserve_host_author=companion_visible,
         )
         base_tokens = estimate_tokens(model_name, [{"role": "system", "content": system}, current_message])
         return ContextSelection(
@@ -489,23 +476,18 @@ async def select_session_context(
             excluded_turn_refs=(),
         )
 
-    turn_rows = await load_session_events(context_session.id, model_visible_only=True)
-    if companion_visible:
-        from .companion.timeline import confirmed_companion_outputs
-
-        known = {turn.id for turn, _events in turn_rows}
-        turn_rows.extend(
-            (turn, events)
-            for turn, events in await confirmed_companion_outputs(context_session, session_factory=get_session)
-            if turn.id not in known
-        )
-        turn_rows.sort(key=lambda row: (row[0].created_at, row[0].id))
+    turn_rows = [
+        (turn, events)
+        for turn, events in await load_session_events(context_session.id, model_visible_only=True)
+        if matches_turn_origin(context_session.purpose, turn.trigger_kind)
+    ]
+    if model_handoff is None:
+        model_handoff = await load_model_handoff(context_session, session_factory=get_session)
     current_message = _attribute_current_message(
         current_message,
         scope_ref=scope_ref,
         user_id=current_user_id,
-        previous=_previous_speaker(context_session, [turn for turn, _events in turn_rows], scope_ref),
-        preserve_host_author=companion_visible,
+        previous=_previous_speaker(model_handoff, [turn for turn, _events in turn_rows], scope_ref),
     )
     validators = {
         name: Draft202012Validator({**parameters, "additionalProperties": False})
@@ -524,7 +506,6 @@ async def select_session_context(
                 validators=validators,
                 inline_chars=inline_event_chars,
                 references=turn_references.setdefault(turn.id, []),
-                companion_visible=companion_visible,
                 time_evidence=time_index.get(turn.id, []),
             ),
         )
@@ -567,12 +548,15 @@ async def collect_context_read_grants(
     anchors: Sequence[tuple[ContextAnchor, AgentEvent]],
     *,
     turn_id: int,
+    model_handoff: Mapping[str, object] | None = None,
 ) -> tuple[ContextReadGrant, ...]:
     """Bind only host-selected descriptors and authoritative baseline references.
 
     No message text, tool-result dictionaries, or model-supplied paths are scanned
     for references. Handoff authority stops at its exact validated event set.
     """
+    if model_handoff is None:
+        model_handoff = await load_model_handoff(context_session, session_factory=get_session)
     async with get_session() as db:
         current = await db.get(ContextSession, context_session.id)
         turn = await db.get(AgentTurn, turn_id)
@@ -600,8 +584,9 @@ async def collect_context_read_grants(
             if anchor_ids
             else set()
         )
-        handoff = parse_handoff(current.handoff_json)
-        raw_refs = handoff.get("relevant_event_refs", [])
+        raw_refs = (
+            model_handoff.get("relevant_event_refs", []) if current.handoff_json == context_session.handoff_json else []
+        )
         handoff_refs = {ref for ref in raw_refs if isinstance(ref, str)} if isinstance(raw_refs, list) else set()
         selected_refs: dict[str, list[ContextReadReference]] = {}
         for reference in selection.read_references:
@@ -614,18 +599,16 @@ async def collect_context_read_grants(
                 select(AgentEvent, AgentTurn, ContextSession)
                 .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
                 .join(ContextSession, ContextSession.id == AgentTurn.session_id)
-                .where(AgentEvent.event_ref.in_(refs))
+                .where(
+                    AgentEvent.event_ref.in_(refs),
+                    ContextSession.scope_id == current.scope_id,
+                    ContextSession.status != "sealed",
+                    model_history_filter(),
+                )
             )
         ).all()
         grants: dict[tuple[str, str], ContextReadGrant] = {}
         for event, source_turn, source_session in rows:
-            if (
-                source_session.scope_id != current.scope_id
-                or source_session.status == "sealed"
-                or not event.model_visible
-                or event.event_type in ADMIN_ONLY_EVENT_TYPES
-            ):
-                continue
             payload = model_readable_payload(event)
             references = []
             if source_session.id == current.id and source_turn.turn_ref in selection.included_turn_refs:
@@ -657,22 +640,16 @@ async def collect_context_read_grants(
         return tuple(grants.values())
 
 
-def parse_handoff(value: str) -> dict[str, object]:
-    try:
-        payload = json.loads(value)
-    except ValueError:
-        return {}
-    return payload if isinstance(payload, dict) else {}
-
-
 def render_session_baseline(
     context_session: ContextSession,
     anchors: Sequence[tuple[ContextAnchor, AgentEvent]],
+    *,
+    model_handoff: Mapping[str, object],
 ) -> dict[str, object]:
     return {
         "session_ref": context_session.session_ref,
         "start_reason": context_session.start_reason,
-        "handoff": parse_handoff(context_session.handoff_json),
+        "handoff": model_handoff,
         "anchors": [
             {
                 "label": anchor.label,

@@ -11,7 +11,7 @@ from dataclasses import replace
 import pytest
 from sqlalchemy import select
 from arclet.letoderea import Contexts
-from companion_helpers import MODEL, config, response, tool_call, native_tools, install_provider
+from native_chat_helpers import MODEL, config, response, tool_call, native_tools, install_provider
 from arclet.entari.const import ITEM_SESSION
 from scripts.native_probe_transport import registered_tool
 
@@ -33,18 +33,18 @@ from plugins.llm_chat.questions.models import QuestionTask, PendingQuestion
 from plugins.llm_chat.tools.finish_turn import register_finish_turn
 from plugins.llm_chat.questions.checkpoint import build_checkpoint
 
-pytest_plugins = ["companion_helpers"]
+pytest_plugins = ["native_chat_helpers"]
 
 
 @pytest.fixture
-async def questions_db(companion_db, monkeypatch):
+async def questions_db(chat_db, monkeypatch):
     for module in (store, runtime, resource_store):
-        monkeypatch.setattr(module, "get_session", companion_db.factory)
-    await store.initialize_question_store(session_factory=companion_db.factory)
+        monkeypatch.setattr(module, "get_session", chat_db.factory)
+    await store.initialize_question_store(session_factory=chat_db.factory)
     from plugins.llm_chat.conversation_journal.store import initialize_journal_store
 
-    await initialize_journal_store(session_factory=companion_db.factory)
-    async with companion_db.factory() as db, db.begin():
+    await initialize_journal_store(session_factory=chat_db.factory)
+    async with chat_db.factory() as db, db.begin():
         scope = ChatScope(platform="onebot", account_id="companion-bot", channel_id="companion-group")
         db.add(scope)
         await db.flush()
@@ -68,7 +68,7 @@ async def questions_db(companion_db, monkeypatch):
         user_id="alice",
         raw_user_text="Prepare the blue design after I choose its shade.",
     )
-    return SimpleNamespace(factory=companion_db.factory, scope=scope, session=session, turn=turn, access=access)
+    return SimpleNamespace(factory=chat_db.factory, scope=scope, session=session, turn=turn, access=access)
 
 
 async def intent(database, **overrides):
@@ -1001,113 +1001,6 @@ async def test_native_late_question_quote_is_consumed_without_new_model(question
     )
     assert result.consumed
     assert result.resume is None
-
-
-@pytest.mark.asyncio
-async def test_cancel_isolated_drains_only_target_scope_without_starting_dialogue():
-    from plugins.llm_chat.companion.dialogue_manager import DialogueManager
-
-    async def unexpected_dialogue(_batch):
-        raise AssertionError("Cancelling questions must not start ordinary dialogue or a model")
-
-    manager = DialogueManager(config(), unexpected_dialogue)
-    first_entered, second_registered, other_entered = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    ordinary_entered, release = asyncio.Event(), asyncio.Event()
-    queued_started = False
-
-    async def first():
-        first_entered.set()
-        await release.wait()
-
-    async def queued_runner():
-        nonlocal queued_started
-        queued_started = True
-
-    async def queued():
-        second_registered.set()
-        return await manager.run_isolated(11, queued_runner)
-
-    async def other():
-        other_entered.set()
-        await release.wait()
-
-    async def ordinary():
-        ordinary_entered.set()
-        await release.wait()
-
-    first_task = asyncio.create_task(manager.run_isolated(11, first))
-    await first_entered.wait()
-    queued_task = asyncio.create_task(queued())
-    other_task = asyncio.create_task(manager.run_isolated(22, other))
-    ordinary_task = asyncio.create_task(ordinary())
-    manager._tasks.add(ordinary_task)
-    try:
-        await second_registered.wait()
-        await other_entered.wait()
-        await ordinary_entered.wait()
-        await manager.cancel_isolated(11)
-        assert first_task.cancelled()
-        assert queued_task.cancelled()
-        assert not queued_started
-        assert 11 not in manager._isolated_tasks
-        assert 11 not in manager._isolated
-        assert not other_task.done()
-        assert not other_task.cancelling()
-        assert not ordinary_task.done()
-        assert not ordinary_task.cancelling()
-        assert not manager._started
-        assert manager._loop is None
-        await manager.cancel_isolated(999)
-    finally:
-        release.set()
-        await asyncio.gather(first_task, queued_task, other_task, ordinary_task, return_exceptions=True)
-        manager._tasks.discard(ordinary_task)
-        await manager.aclose()
-
-
-@pytest.mark.asyncio
-async def test_cancel_isolated_from_inherited_resume_does_not_wait_on_own_ancestor():
-    from plugins.llm_chat.companion.dialogue_manager import DialogueManager
-
-    async def unexpected_dialogue(_batch):
-        raise AssertionError("A question cancellation must not admit another model invocation")
-
-    manager = DialogueManager(config(), unexpected_dialogue)
-    entered, queued_registered, allow_cancel = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    queued_started = False
-
-    async def runner():
-        entered.set()
-        await allow_cancel.wait()
-        # Native tools execute in descendant tasks inheriting the owning resume scope.
-        child = asyncio.create_task(manager.cancel_isolated(11))
-        await asyncio.wait_for(child, timeout=2)
-        assert not asyncio.current_task().cancelling()
-        return "owner-remains-live"
-
-    async def queued_runner():
-        nonlocal queued_started
-        queued_started = True
-
-    async def queued():
-        queued_registered.set()
-        return await manager.run_isolated(11, queued_runner)
-
-    owner = asyncio.create_task(manager.run_isolated(11, runner))
-    await entered.wait()
-    follower = asyncio.create_task(queued())
-    try:
-        await queued_registered.wait()
-        allow_cancel.set()
-        assert await asyncio.wait_for(owner, timeout=3) == "owner-remains-live"
-        assert follower.cancelled()
-        assert not queued_started
-        assert 11 not in manager._isolated_tasks
-        assert 11 not in manager._isolated
-    finally:
-        allow_cancel.set()
-        await asyncio.gather(owner, follower, return_exceptions=True)
-        await manager.aclose()
 
 
 @pytest.mark.asyncio

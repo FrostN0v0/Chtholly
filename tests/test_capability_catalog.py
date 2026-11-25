@@ -18,7 +18,7 @@ from arclet.entari.filter import superusers
 from arclet.entari.plugin import niche, find_plugin, get_plugins
 from arclet.entari.plugin.model import Plugin, current_plugin
 from arclet.letoderea import ExitState
-from companion_helpers import MODEL, native_tools, response, tool_call
+from native_chat_helpers import MODEL, native_tools, response, tool_call
 from entari_plugin_llm.service import LLMService
 from entari_plugin_llm.runtime import RunOptions
 from entari_plugin_llm.tools import available_functions, get_agno_tools
@@ -42,7 +42,7 @@ from utils.capability_catalog import (
     resolve_command,
 )
 
-pytest_plugins = ["companion_helpers"]
+pytest_plugins = ["native_chat_helpers"]
 
 
 @pytest_asyncio.fixture(autouse=True)
@@ -103,11 +103,10 @@ def register_command(owner, head, observed, *, description="A native command", o
         current_plugin.reset(token)
 
 
-def access(*, trigger="message", ambient=False):
+def access(*, trigger="message"):
     return AgentAccessContext(
         scope_id=1, session_id=1, turn_id=1, user_id="canonical-real-member",
         raw_user_text="Execute the exact requested command", trigger_kind=trigger,
-        capability_names=frozenset({"companion.ambient", "send_msg"}) if ambient else frozenset(),
     )
 
 
@@ -155,12 +154,12 @@ async def test_command_whitelist_preserves_actual_session_and_native_superuser_c
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("trigger", "ambient"), [("scheduled", False), ("autonomous", False), ("message", True)])
-async def test_catalog_never_grants_arbitrary_command_authority_to_nonmember_turns(trigger, ambient):
+@pytest.mark.parametrize("trigger", ["scheduled", "autonomous", "unknown"])
+async def test_catalog_never_grants_arbitrary_command_authority_to_nonmember_turns(trigger):
     async with native_tools() as dispatcher:
         register_call_plugin(dispatcher, CommandToolContext(lambda: ["echo"], lambda _text: None))
         register_list_capabilities(dispatcher)
-        with agent_access_scope(access(trigger=trigger, ambient=ambient)):
+        with agent_access_scope(access(trigger=trigger)):
             tools = freeze_authorized_tools()
             assert "call_plugin" not in tools
             assert "list_capabilities" in tools

@@ -28,11 +28,12 @@ const labels = {
   estimated_tokens: "预估输入", full_session_tokens: "会话估算", max_input_tokens: "输入上限",
   output_reserve_tokens: "输出预留", rollover_ratio: "续接阈值", minimum_recent_turns: "最少近期轮次",
   inline_event_chars: "内联事件字数", included_count: "选中轮次", excluded_count: "排除轮次",
-  relationship: "\u5173\u7cfb\u4e0e\u60c5\u7eea", relationship_evaluation: "\u5173\u7cfb\u8bc4\u4f30", response_decision: "\u81ea\u4e3b\u56de\u5e94",
+  relationship: "\u5173\u7cfb\u4e0e\u60c5\u7eea", relationship_evaluation: "\u5173\u7cfb\u8bc4\u4f30", response_decision: "历史回应判定",
   silent: "\u81ea\u4e3b\u6c89\u9ed8", declined: "\u5df2\u7ec8\u6b62 (declined)", superseded: "\u5df2\u88ab\u65b0\u8f6e\u6b21\u66ff\u4ee3",
   steer_received: "\u8865\u5145\u8f93\u5165\u5df2\u63a5\u6536", steer_applied: "\u8865\u5145\u8f93\u5165\u5df2\u5e94\u7528", steer_checkpoint: "\u8865\u5145\u8f93\u5165\u68c0\u67e5\u70b9",
   applied: "\u5df2\u5e94\u7528", received: "\u5df2\u63a5\u6536\uff0c\u7b49\u5f85\u5e94\u7528", unapplied: "\u672a\u5e94\u7528", refused: "\u672a\u63a5\u7eb3",
   blocked: "\u5bbf\u4e3b\u963b\u6b62", reserved: "\u5df2\u9884\u7559\u8054\u7cfb", not_proposed: "\u672a\u63d0\u8bae\u8054\u7cfb",
+  archived_active: "归档时未完结",
 };
 const $ = (id) => document.getElementById(id);
 const state = {
@@ -70,7 +71,7 @@ function short(value, limit = 140) {
   return source.length > limit ? `${source.slice(0, limit)}…` : source;
 }
 function label(value) { return labels[value] || value || "未知"; }
-const purposeLabels = { chat: "\u666e\u901a\u804a\u5929", reminder: "\u63d0\u9192", companion: "\u4e3b\u52a8\u8054\u7cfb", companion_reflection: "\u590d\u76d8" };
+const purposeLabels = { chat: "\u666e\u901a\u804a\u5929", reminder: "\u63d0\u9192", companion: "历史主动联系", companion_reflection: "历史复盘" };
 function purposeLabel(value) { return purposeLabels[value] || value || "\u7528\u9014\u672a\u8bb0\u5f55"; }
 function date(value) {
   if (!value) return "时间未记录";
@@ -1106,7 +1107,10 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
   flow.dataset.reconcile = "true";
   if (destination) flow.append(node("p", "partial-notice", destination));
   const reflection = turn.purpose === "companion_reflection";
-  if (reflection && includeReview) flow.append(companionRenderer.review(inspection.companion?.review, inspection.companion?.reflection, bundle));
+  if (reflection && includeReview) {
+    const archive = inspection.companion;
+    if (archive?.review || archive?.reflection) flow.append(companionRenderer.review(archive.review, archive.reflection));
+  }
   const applied = new Set(events.filter((event) => event.event_type === "user_input" && event.steering).map((event) => event.steering.sequence));
   const checkpoints = new Map(events.filter((event) => event.event_type === "steer_checkpoint" && event.steering).map((event) => [event.steering.sequence, event.steering]));
   const inputs = events.filter((event) => event.event_type === "user_input" || (event.event_type === "steer_received" && event.steering && !applied.has(event.steering.sequence)));
@@ -1347,11 +1351,11 @@ function confirmRollover(carry) {
   });
 }
 
-const companionRenderer = SessionCompanion.create({ node, button, disclosure, date, number, selectEvidenceTurn, openNative: openNativeEvidence });
+const companionRenderer = SessionCompanion.create({ node, button, number, selectEvidenceTurn, openNative: openNativeEvidence });
 const sessionTree = SessionTree.create({ node, button, date, label, personaName, selectSession: (session) => selectSession(session, true) });
 const activity = SessionActivity.create({
   node, button, disclosure, badge, date, duration, traceIcon, request, fetchTurn, showError, renderCall: renderInlineCall,
-  renderNative: renderNativeFlow, renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
+  renderNative: renderNativeFlow, renderReview: companionRenderer.review,
   appendMessageImages: appendActivityImages,
   openNative: openNativeEvidence, evidence: selectEvidenceTurn,
   messageCoverage: messageTimelineCoverage,
@@ -1359,7 +1363,7 @@ const activity = SessionActivity.create({
 const reviewArchive = SessionTree.createReviewArchive({
   node, button, disclosure, badge, date, request, showError,
   loadReview: activity.review,
-  renderReview: (item, fallback, bundle) => companionRenderer.review(item, fallback, bundle),
+  renderReview: companionRenderer.review,
 });
 const scopeSettings = SessionSettings.create({ node, button, request, saved: async (scope, item, before) => {
   if (scope !== state.scope) return;

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
-import asyncio
 from datetime import datetime, timedelta
 
 import pytest
@@ -12,41 +10,37 @@ from satori import Event, EventType, ChannelType, MessageObject
 from arclet.entari import Session, MessageChain
 import pytest_asyncio
 from satori.element import Text, Image
-from arclet.letoderea import Contexts, es
-from companion_helpers import NOW, Clock, scope, config, native_rows, set_policy
+from arclet.letoderea import es
+from native_chat_helpers import NOW, scope, native_rows
 from arclet.entari.event.api import SendResponse
 from arclet.entari.event.base import MessageUpdatedEvent
 
 from plugins.llm_chat import agent_events, session_handoff, session_manager
 from plugins.llm_chat.models import AgentTurn, ChatScope, AgentEvent, Conversation, ContextSession
-from utils.companion_core.speech import SpeechScore, SpeechGateResult
 from plugins.llm_chat.context_reads import payload_digest, public_payload_path, model_readable_payload
 from plugins.llm_chat.delivery_audit import delivery_audit_scope
 from plugins.llm_chat.core.user_turns import companion_history_payload
 from plugins.llm_chat.activity_changes import ActivityChange
 from plugins.llm_chat.core.agent_trace import AgentTurnRecorder
 from plugins.llm_chat.conversation_journal import store, runtime
-from plugins.llm_chat.companion.dialogue_manager import DialogueInput, DialogueManager
 from plugins.llm_chat.companion_admin_projection import CompanionAdminError
 from plugins.llm_chat.conversation_journal.models import (
     JournalMessage,
-    JournalAdmission,
     JournalTurnSource,
     JournalMessageVersion,
     JournalReceiptBinding,
-    JournalAdmissionSource,
     JournalCollectionState,
 )
 from plugins.llm_chat.conversation_journal.projection import project
 
-pytest_plugins = ["companion_helpers"]
+pytest_plugins = ["native_chat_helpers"]
 AT = NOW.replace(tzinfo=None)
 
 
 @pytest_asyncio.fixture
-async def journal_db(companion_db):
-    await store.initialize_journal_store(session_factory=companion_db.factory, now=NOW)
-    return companion_db
+async def journal_db(chat_db):
+    await store.initialize_journal_store(session_factory=chat_db.factory, now=NOW)
+    return chat_db
 
 
 async def chat_session(database, native_scope, *, sequence=1, status="active"):
@@ -94,13 +88,12 @@ async def test_unaddressed_archive_is_not_model_history_or_a_phantom_turn(journa
     page = await store.message_page(source, session_factory=journal_db.factory)
     assert [item["message"]["content"] for item in page["items"]] == ["Humans talking quietly"]
     assert page["items"][0]["message"]["turn_refs"] == []
-    assert page["items"][0]["message"]["decisions"] == []
+    assert "decisions" not in page["items"][0]["message"]
     assert await native_rows(journal_db, AgentTurn) == []
     assert await native_rows(journal_db, Conversation) == []
     assert len(await native_rows(journal_db, ChatScope)) == 1
     assert len(await native_rows(journal_db, ContextSession)) == 1
     assert page["coverage"]["legacy_complete"] is False
-    assert page["coverage"]["legacy_scores_available"] is False
 
 
 @pytest.mark.asyncio
@@ -193,85 +186,6 @@ def test_different_native_image_bytes_change_fingerprint_without_persisting_sour
     assert first.content == second.content == "[Image]"
     assert first.fingerprint != second.fingerprint
     assert "FIRST" not in first.content
-
-
-@pytest.mark.asyncio
-async def test_score_batch_keeps_order_and_exact_pre_edit_versions(journal_db, native_transport):
-    native_scope = await scope(journal_db)
-    source = await chat_session(journal_db, native_scope)
-    alice = native_transport.session(message="score-alice", content="old wording")
-    bob = native_transport.session(message="score-bob", user="platform-bob", content="second input")
-    inputs = (
-        DialogueInput(alice, Contexts(), False, NOW, sequence=1),
-        DialogueInput(bob, Contexts(), False, NOW, sequence=2),
-    )
-    captured = await runtime.admission_sources(native_scope, inputs, session_factory=journal_db.factory)
-    await observed(
-        journal_db, native_scope, "score-alice", "new wording", at=AT + timedelta(seconds=1), mutation="update"
-    )
-    decision_ref = await store.record_admission(
-        native_scope,
-        SimpleNamespace(revision=4),
-        inputs,
-        SpeechGateResult("scored", SpeechScore(1, 0.9), 75),
-        started_at=NOW,
-        finished_at=NOW,
-        source_versions=captured,
-        session_factory=journal_db.factory,
-    )
-    decisions = await native_rows(journal_db, JournalAdmission)
-    assert len(decisions) == 1
-    assert decisions[0].decision_ref == decision_ref
-    assert (decisions[0].raw_score, decisions[0].score, decisions[0].confidence) == (1, 25, 0.9)
-    assert not decisions[0].admitted
-    assert not decisions[0].fallback
-    sources = await native_rows(journal_db, JournalAdmissionSource)
-    assert [(row.position, row.native_message_id, row.captured_version) for row in sources] == [
-        (0, "score-alice", 1),
-        (1, "score-bob", 1),
-    ]
-    page = await store.message_page(source, session_factory=journal_db.factory)
-    assert len(page["items"]) == 2
-    assert all(item["message"]["decisions"][0]["decision_ref"] == decision_ref for item in page["items"])
-    detail = await store.message_detail(
-        source, page["items"][0]["message"]["message_ref"], session_factory=journal_db.factory
-    )
-    batch = detail["message"]["decisions"][0]
-    assert [(item["position"], item["source_revision"]) for item in batch["sources"]] == [(0, 1), (1, 1)]
-    assert all(item["message_ref"] is not None and not item["gap"] for item in batch["sources"])
-    assert await native_rows(journal_db, AgentTurn) == []
-
-
-@pytest.mark.asyncio
-async def test_actual_low_score_discard_is_archived_without_generation(journal_db, native_transport):
-    native_scope = await scope(journal_db)
-    source = await chat_session(journal_db, native_scope)
-    await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="alpha", now=NOW)
-    clock = Clock()
-    calls = []
-
-    async def gate(_scope, _mode, inputs):
-        calls.append(inputs)
-        return SpeechGateResult("scored", SpeechScore(0.5, 0.8), 75)
-
-    async def runner(_batch):
-        raise AssertionError("Low-score input must not invoke a conversational generation")
-
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=journal_db.factory, speech_gate=gate)
-    try:
-        incoming = native_transport.session(message="rejected-real", content="quiet human side conversation")
-        assert await manager.admit(incoming, Contexts(), directed=False)
-        clock.advance(seconds=2)
-        await asyncio.wait_for(manager.drain(), 5)
-        assert len(calls) == 1
-        assert len(await native_rows(journal_db, JournalAdmission)) == 1
-        page = await store.message_page(source, session_factory=journal_db.factory)
-        assert page["items"][0]["message"]["decisions"][0]["admitted"] is False
-        assert page["items"][0]["message"]["turn_refs"] == []
-        assert await native_rows(journal_db, AgentTurn) == []
-        assert native_transport.network.wire == []
-    finally:
-        await manager.aclose()
 
 
 @pytest.mark.asyncio
@@ -393,7 +307,6 @@ async def test_initialization_is_idempotent_and_legacy_coverage_is_honest(journa
     assert coverage["archive_complete"] is False
     assert coverage["gaps"][0]["reason"] == "process_restart_unobserved_interval"
     assert (await store.message_page(source, session_factory=journal_db.factory))["items"] == []
-    assert await native_rows(journal_db, JournalAdmission) == []
     assert len(await native_rows(journal_db, Conversation)) == 1
 
 
@@ -414,48 +327,6 @@ async def test_native_observer_disposer_drains_receipts_and_unregisters(journal_
     await incoming.send("after observer disposal")
     assert len((await store.message_page(source, session_factory=journal_db.factory))["items"]) == 2
 
-
-@pytest.mark.asyncio
-async def test_invalidated_late_score_is_not_a_decision_or_a_generation(journal_db, native_transport):
-    native_scope = await scope(journal_db)
-    source = await chat_session(journal_db, native_scope)
-    await set_policy(native_scope.id, "ambient", proactive_contact=False, persona_key="alpha", now=NOW)
-    clock = Clock()
-    entered, release = asyncio.Event(), asyncio.Event()
-    calls = []
-
-    async def gate(_scope, _mode, inputs):
-        calls.append(inputs)
-        entered.set()
-        try:
-            await release.wait()
-        except asyncio.CancelledError:
-            await release.wait()  # A provider can settle after cancellation.
-        return SpeechGateResult("scored", SpeechScore(4, 0.9), 75)
-
-    async def runner(_batch):
-        raise AssertionError("An invalidated late assessment must never start a generation")
-
-    manager = DialogueManager(config(), runner, clock=clock, session_factory=journal_db.factory, speech_gate=gate)
-    try:
-        incoming = native_transport.session(message="cancelled-score", content="native source")
-        await manager.admit(incoming, Contexts(), directed=False)
-        clock.advance(seconds=2)
-        manager.wake()
-        await asyncio.wait_for(entered.wait(), 5)
-        await runtime.observe_native_event(incoming.event, mutation="delete", session_factory=journal_db.factory)
-        await manager.revise(incoming, Contexts(), deleted=True)
-        release.set()
-        await asyncio.wait_for(manager.drain(), 5)
-        assert len(calls) == 1
-        assert await native_rows(journal_db, JournalAdmission) == []
-        assert await native_rows(journal_db, AgentTurn) == []
-        assert (await store.message_page(source, session_factory=journal_db.factory))["items"][0]["message"][
-            "deleted"
-        ] is True
-    finally:
-        release.set()
-        await manager.aclose()
 
 
 @pytest.mark.asyncio

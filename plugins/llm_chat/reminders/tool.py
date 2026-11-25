@@ -21,7 +21,7 @@ from utils.reminder_core import (
     AcceptedSchedule,
     parse_schedule,
     validate_task_text,
-    schedule_autonomous,
+    schedule_next_occurrence,
 )
 
 from . import store
@@ -249,6 +249,8 @@ def _bind_owner(session: Session) -> BoundReminderOwner:
     access = current_agent_access()
     if access is None or access.scope_id <= 0 or access.turn_id <= 0 or not access.user_id.strip():
         raise DeliveryRejected("reminder requires a verified active agent access context")
+    if access.trigger_kind not in {"message", "scheduled"}:
+        raise DeliveryRejected("Only member requests and their scheduled reminders can manage tasks")
     account = getattr(session, "account", None)
     channel = _session_channel(session)
     if account is None or channel is None:
@@ -297,7 +299,7 @@ def _require_model_schedule(
     try:
         explicit = parse_schedule(value, timezone_name, now=now)
         if access.trigger_kind == "scheduled":
-            return schedule_autonomous(
+            return schedule_next_occurrence(
                 explicit.utc,
                 timezone_name,
                 previous_wakeups=previous_wakeups,
@@ -440,7 +442,6 @@ async def _create(owner: BoundReminderOwner, request: CreateReminder) -> dict[st
             delivery_channel_id=delivery_channel,
             delivery_user_id=delivery_user,
             dm_authorized=authorized,
-            origin="user",
             mode=request.mode,
             goal=goal,
             background=background,
@@ -619,14 +620,13 @@ async def _resolve(owner: BoundReminderOwner, request: ResolveReminder) -> dict[
 
 
 async def reminder(session: Session, request: ReminderRequestBody) -> str:
-    """Persist future tasks, recurring goals and follow-up conversations for a fresh model turn.
+    """Manage future work explicitly requested by the current member.
 
-    Choose create for the current user's future work or a concrete follow-up appropriate to the conversation.
-    No fixed reminder phrase or repeated permission is required; do not turn every casual future remark into
-    a task. Explicitly delegated reminders are independent of autonomous contact preferences.
+    Only create a reminder when the member asks you to remind them or delegates future work.
+    A casual future remark, an inferred need, or a desire to start another conversation is not a request.
     Use list, update and cancel for the current user's tasks; resolve only the current scheduled task.
     Times must be future ISO-8601 with an explicit UTC
-    offset matching the IANA timezone. Respect contact preferences and existing destination permissions.
+    offset matching the IANA timezone. Use only an authorized destination.
     Claim arrangement only after create returns a confirmed result.
     """
 

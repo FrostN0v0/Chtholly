@@ -92,36 +92,3 @@ class JournalReceiptBinding(Base):
     event_id: Mapped[int]
     native_message_id: Mapped[str]
     fingerprint: Mapped[str]
-
-
-class JournalAdmission(Base):
-    __tablename__ = "chat_journal_admissions"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    decision_ref: Mapped[str] = mapped_column(unique=True, default=lambda: _ref("decision"))
-    scope_id: Mapped[int] = mapped_column(index=True)
-    mode_revision: Mapped[int] = mapped_column(default=0)
-    status: Mapped[str]
-    raw_score: Mapped[float | None] = mapped_column(default=None)
-    score: Mapped[float | None] = mapped_column(default=None)
-    confidence: Mapped[float | None] = mapped_column(default=None)
-    threshold: Mapped[float]
-    admitted: Mapped[bool]
-    fallback: Mapped[bool]
-    started_at: Mapped[datetime]
-    finished_at: Mapped[datetime]
-    source_count: Mapped[int]
-    sources_complete: Mapped[bool] = mapped_column(default=True)
-
-
-class JournalAdmissionSource(Base):
-    __tablename__ = "chat_journal_admission_sources"
-    __table_args__ = (UniqueConstraint("decision_id", "position", name="uq_chat_journal_admission_position"),)
-    id: Mapped[int] = mapped_column(primary_key=True)
-    decision_id: Mapped[int] = mapped_column(index=True)
-    position: Mapped[int]
-    native_message_id: Mapped[str] = mapped_column(default="")
-    message_id: Mapped[int | None] = mapped_column(default=None, index=True)
-    version_id: Mapped[int | None] = mapped_column(default=None)
-    captured_version: Mapped[int | None] = mapped_column(default=None)
-    receive_session_id: Mapped[int | None] = mapped_column(default=None)
-    gap: Mapped[str] = mapped_column(default="")

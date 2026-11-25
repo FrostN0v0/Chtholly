@@ -1,19 +1,19 @@
-"""Additive, scope-local tables for opt-in companion state and delivery audits."""
+"""Historical companion rows, excluded from the live database schema."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Text, Index, CheckConstraint, UniqueConstraint
-from entari_plugin_database import Base, Mapped, mapped_column
+from sqlalchemy import Text
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
-class CompanionMode(Base):
+class LegacyCompanionBase(DeclarativeBase):
+    """Archive mappings are never created by production startup."""
+
+
+class CompanionMode(LegacyCompanionBase):
     __tablename__ = "chat_companion_modes"
-    __table_args__ = (
-        CheckConstraint("mode IN ('normal', 'companion')", name="ck_companion_mode"),
-        Index("ix_companion_review_due", "mode", "next_review_at"),
-    )
     scope_id: Mapped[int] = mapped_column(primary_key=True)
     mode: Mapped[str] = mapped_column(default="normal")
     revision: Mapped[int] = mapped_column(default=0)
@@ -25,31 +25,8 @@ class CompanionMode(Base):
     updated_at: Mapped[datetime]
 
 
-class CompanionLife(Base):
-    __tablename__ = "chat_companion_life"
-    scope_id: Mapped[int] = mapped_column(primary_key=True)
-    persona_key: Mapped[str] = mapped_column(primary_key=True)
-    version: Mapped[int] = mapped_column(default=0)
-    state_json: Mapped[str] = mapped_column(Text)
-    updated_at: Mapped[datetime]
-
-
-class CompanionLifeRecord(Base):
-    __tablename__ = "chat_companion_life_records"
-    scope_id: Mapped[int] = mapped_column(primary_key=True)
-    persona_key: Mapped[str] = mapped_column(primary_key=True)
-    kind: Mapped[str] = mapped_column(primary_key=True)
-    key: Mapped[str] = mapped_column(primary_key=True)
-    state_json: Mapped[str] = mapped_column(Text)
-    updated_at: Mapped[datetime]
-
-
-class CompanionMember(Base):
+class CompanionMember(LegacyCompanionBase):
     __tablename__ = "chat_companion_members"
-    __table_args__ = (
-        UniqueConstraint("scope_id", "persona_key", "user_id", name="uq_companion_member_user"),
-        UniqueConstraint("scope_id", "persona_key", "platform_user_id", name="uq_companion_member_target"),
-    )
     scope_id: Mapped[int] = mapped_column(primary_key=True)
     persona_key: Mapped[str] = mapped_column(primary_key=True)
     member_ref: Mapped[str] = mapped_column(primary_key=True)
@@ -62,31 +39,19 @@ class CompanionMember(Base):
     last_contact_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
-class CompanionChatEvidence(Base):
+class CompanionChatEvidence(LegacyCompanionBase):
     __tablename__ = "chat_companion_chat_evidence"
     scope_id: Mapped[int] = mapped_column(primary_key=True)
     persona_key: Mapped[str] = mapped_column(primary_key=True)
     turn_id: Mapped[int] = mapped_column(primary_key=True)
-    member_ref: Mapped[str] = mapped_column(primary_key=True, index=True)
+    member_ref: Mapped[str] = mapped_column(primary_key=True)
     received_at: Mapped[datetime]
 
 
-class CompanionAttention(Base):
-    __tablename__ = "chat_companion_attention"
-    scope_id: Mapped[int] = mapped_column(primary_key=True)
-    persona_key: Mapped[str] = mapped_column(primary_key=True)
-    member_ref: Mapped[str] = mapped_column(primary_key=True)
-    key: Mapped[str] = mapped_column(primary_key=True)
-    state_json: Mapped[str] = mapped_column(Text)
-    version: Mapped[int] = mapped_column(default=0)
-    updated_at: Mapped[datetime]
-
-
-class CompanionReview(Base):
+class CompanionReview(LegacyCompanionBase):
     __tablename__ = "chat_companion_reviews"
-    __table_args__ = (Index("ix_companion_review_budget", "scope_id", "budget_day"),)
     lease_token: Mapped[str] = mapped_column(primary_key=True)
-    scope_id: Mapped[int] = mapped_column(index=True)
+    scope_id: Mapped[int]
     persona_key: Mapped[str]
     mode_revision: Mapped[int]
     context_revision: Mapped[int]
@@ -101,13 +66,10 @@ class CompanionReview(Base):
     contact_proposal_json: Mapped[str | None] = mapped_column(Text, default=None)
 
 
-class ContactReview(Base):
-    """Life-free review lease and immutable committed planning evidence."""
-
+class ContactReview(LegacyCompanionBase):
     __tablename__ = "chat_contact_reviews"
-    __table_args__ = (Index("ix_contact_review_budget", "scope_id", "budget_day"),)
     lease_token: Mapped[str] = mapped_column(primary_key=True)
-    scope_id: Mapped[int] = mapped_column(index=True)
+    scope_id: Mapped[int]
     persona_key: Mapped[str]
     policy_revision: Mapped[int]
     context_revision: Mapped[int]
@@ -117,27 +79,19 @@ class ContactReview(Base):
     reason: Mapped[str] = mapped_column(Text, default="")
     started_at: Mapped[datetime]
     finished_at: Mapped[datetime | None] = mapped_column(default=None)
-    committed_ref: Mapped[str | None] = mapped_column(unique=True, default=None)
+    committed_ref: Mapped[str | None] = mapped_column(default=None)
     proposal_json: Mapped[str | None] = mapped_column(Text, default=None)
     proposal_digest: Mapped[str | None] = mapped_column(default=None)
 
 
-class CompanionContact(Base):
+class CompanionContact(LegacyCompanionBase):
     __tablename__ = "chat_companion_contacts"
-    __table_args__ = (
-        UniqueConstraint("scope_id", "persona_key", "member_ref", "identity", name="uq_companion_contact_identity"),
-        Index("ix_companion_contact_budget", "scope_id", "user_id", "budget_day", "status"),
-        Index("ix_companion_contact_user_history", "scope_id", "user_id", "transport_started_at"),
-        Index("ix_companion_contact_lease", "status", "lease_deadline"),
-    )
     attempt_ref: Mapped[str] = mapped_column(primary_key=True)
-    scope_id: Mapped[int] = mapped_column(index=True)
+    scope_id: Mapped[int]
     persona_key: Mapped[str]
     policy_revision: Mapped[int] = mapped_column("mode_revision")
     context_revision: Mapped[int]
     origin_review_token: Mapped[str]
-    origin_proposal_digest: Mapped[str | None] = mapped_column(default=None)
-    source_items_json: Mapped[str] = mapped_column(Text, default="[]", server_default="[]")
     member_ref: Mapped[str]
     member_version: Mapped[int]
     user_id: Mapped[str]
@@ -159,30 +113,3 @@ class CompanionContact(Base):
     confirmed_receipts_json: Mapped[str] = mapped_column(Text, default="[]")
     created_at: Mapped[datetime]
     finished_at: Mapped[datetime | None] = mapped_column(default=None)
-
-
-class ContactSourceItem(Base):
-    """Stable source evidence keeps action bounds independent of prose and leases."""
-
-    __tablename__ = "chat_contact_source_items"
-    scope_id: Mapped[int] = mapped_column(primary_key=True)
-    persona_key: Mapped[str] = mapped_column(primary_key=True)
-    member_ref: Mapped[str] = mapped_column(primary_key=True)
-    identity: Mapped[str] = mapped_column(primary_key=True)
-    source_items_json: Mapped[str] = mapped_column(Text)
-    not_before: Mapped[datetime | None] = mapped_column(default=None)
-    not_after: Mapped[datetime | None] = mapped_column(default=None)
-
-
-OWNED_TABLES = (
-    CompanionMode.__table__,
-    CompanionLife.__table__,
-    CompanionMember.__table__,
-    CompanionChatEvidence.__table__,
-    CompanionAttention.__table__,
-    CompanionReview.__table__,
-    CompanionContact.__table__,
-    CompanionLifeRecord.__table__,
-    ContactReview.__table__,
-    ContactSourceItem.__table__,
-)

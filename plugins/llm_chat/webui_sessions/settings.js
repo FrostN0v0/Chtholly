@@ -3,7 +3,7 @@
 (function defineSessionSettings(global) {
   function create({ node, button, request, saved }) {
     let version = 0, scope = null, target = null, current = null, busy = false;
-    let persona, participation, proactive, message, save;
+    let persona, participation, message, save;
     function cancel() { ++version; scope = null; busy = false; current = null; }
     function render(item) {
       current = item;
@@ -15,17 +15,15 @@
       persona.value = item.persona_key;
       field(item.persona_inherited ? "角色（当前跟随默认）" : "角色", persona);
       participation = node("select"); participation.setAttribute("aria-label", "群聊参与方式");
-      for (const [key, title] of [["directed", "仅点名回应"], ["followup", "连续对话"], ["ambient", "自由参与"]]) {
+      for (const [key, title] of [["directed", "仅点名回应"], ["followup", "连续对话"]]) {
         const value = node("option", "", title); value.value = key; participation.append(value);
       }
       participation.value = item.participation;
       if (item.channel_kind !== "direct") field("群聊参与方式（不限制私聊接收）", participation);
-      proactive = node("input"); proactive.type = "checkbox"; proactive.checked = item.proactive_contact;
-      field("允许主动联系", proactive);
       message = node("p", "muted"); message.setAttribute("role", "status"); message.setAttribute("aria-live", "polite");
       save = button("保存频道设置", submit, "primary");
       const reload = button("重新读取（丢弃未保存修改）", () => open(target, scope));
-      target.append(fields, node("p", "muted", item.contact_notice), node("p", "muted", `实际模型：${item.model || "模型配置不可用"}；请在原生模型服务设置中管理，本页不设频道模型覆盖。`), save, reload, message);
+      target.append(fields, node("p", "muted", `实际模型：${item.model || "模型配置不可用"}；请在原生模型服务设置中管理，本页不设频道模型覆盖。`), save, reload, message);
     }
     async function open(element, selected) {
       const generation = ++version;
@@ -43,7 +41,7 @@
     async function submit() {
       if (!current || !scope || busy) return;
       const generation = version, owner = scope, before = current;
-      const payload = { participation: participation.value, proactive_contact: proactive.checked };
+      const payload = { participation: participation.value };
       if (persona.value !== before.persona_key) payload.persona_key = persona.value;
       busy = true; save.disabled = true; message.className = "muted"; message.textContent = "正在保存…";
       try {

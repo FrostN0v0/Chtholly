@@ -47,7 +47,6 @@ from ..core.delivery import (
     release_unstarted_message,
     require_llm_chat_delivery,
 )
-from ..reply_payload import supports_reply
 from ..prepared_media import PreparedMedia, confirm_media, consume_media, resolve_media, prepared_image_delivery_scope
 from ._message_models import (
     MESSAGE_SEGMENTS,
@@ -65,7 +64,6 @@ from ..core.prose_linebreaks import (
     CODE_LAYOUT_MARKER,
     prose_layout_error,
 )
-from ..companion.participants import current_companion_participants
 
 _ONEBOT_PLATFORMS = frozenset({"onebot", "onebot11"})
 _NATIVE_EMOJI_ID = re.compile(r"(?:0|[1-9][0-9]{0,9})\Z", re.ASCII)
@@ -242,20 +240,6 @@ def _display_name(value: object, user_id: str) -> str:
         return "participant"
 
 
-def _resolve_reply(session: Session, reference: str | None) -> str | None:
-    if reference is None:
-        return None
-    registry = current_companion_participants()
-    if registry is None or not isinstance(reference, str) or not reference:
-        raise DeliveryRejected("reply_to_ref requires a live companion input reference; nothing was sent")
-    try:
-        return registry.resolve_reply(session, reference)
-    except ValueError:
-        raise DeliveryRejected(
-            "Reply target is unavailable in this conversation; nothing was sent. Do not guess a message ID"
-        ) from None
-
-
 async def _resolve_mentions(
     session: Session,
     segments: list[MessageSegment],
@@ -269,11 +253,6 @@ async def _resolve_mentions(
         if ref in resolved:
             continue
         if ref == "current_user":
-            participants = current_companion_participants()
-            if participants is not None and not participants.current_user_is_unambiguous():
-                raise DeliveryRejected(
-                    "current_user is ambiguous in this shared conversation; use the intended input's participant_ref"
-                )
             user = getattr(session.event, "user", None)
             member = getattr(session.event, "member", None)
             user_id = str(getattr(user, "id", "") or "").strip()
@@ -344,7 +323,6 @@ def register_send_msg(
             TextSegment | MentionSegment | LinkSegment | EmojiSegment | MediaSegment | BreakSegment | StyleSegment
         ],
         delay_seconds: float | None = None,
-        reply_to_ref: str | None = None,
     ) -> JSONType:
         """Send exactly one message chain, in the exact segment order and with no inserted spacing.
 
@@ -378,11 +356,6 @@ def register_send_msg(
         Args:
             segments: Tagged text, mention, link, emoji, media, break, or style segments, in exact visible order.
             delay_seconds: Target interval from the preceding confirmed or possibly confirmed delivery.
-            reply_to_ref: Quote only an exact host-issued reference on a live companion input itself, never
-                a channel-read reference, history value, raw ID or guess. Use separate calls to reply to
-                different people. Omit the field to send to the group without an automatic root quote.
-                For mentions use the intended input's participant_ref; current_user is ambiguous with multiple
-                speakers. Quoting never changes the tool's authority or destination.
         Returns:
             A privacy-safe confirmation and guidance, without message content or capability references.
         """
@@ -393,7 +366,6 @@ def register_send_msg(
         platform = str(session.account.platform).casefold()
         parsed = _clean_segments(segments, platform)
         delay = normalize_delivery_delay(delay_seconds)
-        reply_to_id = _resolve_reply(session, reply_to_ref)
         refs = [segment.media_ref for segment in parsed if isinstance(segment, MediaSegment)]
         media = resolve_media(session, refs) if refs else ()
         for item in media:
@@ -421,8 +393,6 @@ def register_send_msg(
         except Exception as exc:
             raise DeliveryError(f"send_msg mention resolution failed: {type(exc).__name__}") from None
         payload, projection = _compose(parsed, mentions, media, platform)
-        if reply_to_id is not None and not supports_reply(payload, platform):
-            raise DeliveryRejected("This platform cannot quote this standalone media; send it without reply_to_ref")
         text_message = any(not isinstance(segment, (MediaSegment, BreakSegment)) for segment in parsed)
         check_steer_boundary()
         state = reserve_message(
@@ -434,7 +404,6 @@ def register_send_msg(
 
         def before_start() -> None:
             nonlocal started
-            _resolve_reply(session, reply_to_ref)
             if media:
                 consume_media(media)
             started = True
@@ -450,7 +419,6 @@ def register_send_msg(
                     media=len(media),
                     text_message=text_message,
                     before_start=before_start,
-                    reply_to_id=reply_to_id,
                 )
         except SteerPending:
             release_unstarted_message(state, projection, media_count=len(media), text_message=text_message)

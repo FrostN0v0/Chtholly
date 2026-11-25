@@ -12,7 +12,13 @@ from .models import AgentTurn, AgentEvent, ContextSession
 from .agent_events import get_event_by_ref
 from .agent_context import ContextReadGrant, AgentAccessContext
 from .context_reads import payload_digest, public_payload_path, model_readable_payload
-from .session_manager import pin_event, get_session_by_ref, list_scope_sessions
+from .session_manager import (
+    pin_event,
+    get_session_by_ref,
+    list_scope_sessions,
+    load_model_handoff,
+    model_history_filter,
+)
 from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 
 
@@ -39,7 +45,7 @@ async def _event_session(event_id: int) -> ContextSession | None:
                 select(ContextSession)
                 .join(AgentTurn, AgentTurn.session_id == ContextSession.id)
                 .join(AgentEvent, AgentEvent.turn_id == AgentTurn.id)
-                .where(AgentEvent.id == event_id)
+                .where(AgentEvent.id == event_id, model_history_filter())
             )
         ).scalar_one_or_none()
 
@@ -95,16 +101,12 @@ async def read_session_handoff_payload(
     if context_session is None:
         raise AgentQueryError("Unknown session_ref")
     _authorize_session(current, context_session)
-    try:
-        handoff = json.loads(context_session.handoff_json)
-    except ValueError:
-        handoff = {}
     return {
         "session_ref": context_session.session_ref,
         "status": context_session.status,
         "start_reason": context_session.start_reason,
         "close_reason": context_session.close_reason,
-        "handoff": handoff if isinstance(handoff, Mapping) else {},
+        "handoff": await load_model_handoff(context_session, session_factory=get_session),
     }
 
 
@@ -128,9 +130,11 @@ async def list_tool_executions_payload(
                 await db.execute(
                     select(AgentEvent)
                     .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+                    .join(ContextSession, ContextSession.id == AgentTurn.session_id)
                     .where(
                         AgentTurn.session_id == session_id,
                         AgentEvent.event_type == "tool_result",
+                        model_history_filter(),
                     )
                     .order_by(AgentEvent.created_at.desc(), AgentEvent.sequence.desc())
                     .limit(max(1, limit))
@@ -183,7 +187,7 @@ async def _readable_event(
         raise AgentQueryError("Private audit events are not model-readable")
     context_session = await _event_session(event.id)
     if context_session is None:
-        raise AgentQueryError("Event has no context session")
+        raise AgentQueryError("Event is not in model-readable history")
     if context_session.scope_id != access.scope_id or context_session.status == "sealed":
         raise AgentQueryError("Event session is sealed or outside llm_chat scope")
     if context_session.id != access.session_id:

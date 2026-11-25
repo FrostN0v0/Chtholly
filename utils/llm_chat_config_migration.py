@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 
 
-# Paths cover the actual pre-migration LLMChatConfig fields, including SVG.
+# Paths cover retained pre-migration fields, including SVG.
 # The retired forward-image name is accepted only by the one-time CLI.
 FLAT_TO_NESTED: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "default_persona": ("persona", "default_persona"),
@@ -56,18 +56,6 @@ FLAT_TO_NESTED: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "profile_value_similarity": ("memory", "profile_value_similarity"),
     "profile_fact_min_confidence": ("memory", "profile_fact_min_confidence"),
     "memory_max_records_per_user": ("memory", "max_records_per_user"),
-    "companion_decision_api_key": ("participation", "decision_api_key"),
-    "companion_speaking_threshold": ("participation", "speaking_threshold"),
-    "companion_decision_timeout": ("participation", "decision_timeout"),
-    "companion_model": ("proactive_contact", "review", "model"),
-    "companion_request_timeout": ("proactive_contact", "review", "request_timeout"),
-    "companion_reflection_interval_minutes": ("proactive_contact", "review", "interval_minutes"),
-    "companion_daily_reflections": ("proactive_contact", "review", "daily_limit"),
-    "companion_input_chars": ("proactive_contact", "review", "input_chars"),
-    "companion_output_tokens": ("proactive_contact", "review", "output_tokens"),
-    "companion_daily_contacts": ("proactive_contact", "daily_limit"),
-    "companion_contact_interval_minutes": ("proactive_contact", "min_interval_minutes"),
-    "companion_member_idle_days": ("proactive_contact", "member_idle_days"),
     "image_generation_model": ("media", "images", "generation", "model"),
     "image_generation_svg_model": ("media", "images", "generation", "svg_model"),
     "image_generation_timeout": ("media", "images", "generation", "timeout"),
@@ -117,13 +105,36 @@ FLAT_TO_NESTED: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "allowed_commands": ("tools", "allowed_commands"),
 })
 
-NESTED_GROUPS = frozenset(path[0] for path in FLAT_TO_NESTED.values())
+NESTED_GROUPS = frozenset(path[0] for path in FLAT_TO_NESTED.values()) | {"participation"}
+RETIRED_FLAT_KEYS = frozenset({
+    "companion_decision_api_key",
+    "companion_speaking_threshold",
+    "companion_decision_timeout",
+    "companion_model",
+    "companion_request_timeout",
+    "companion_reflection_interval_minutes",
+    "companion_daily_reflections",
+    "companion_input_chars",
+    "companion_output_tokens",
+    "companion_daily_contacts",
+    "companion_contact_interval_minutes",
+    "companion_member_idle_days",
+})
+RETIRED_PARTICIPATION_KEYS = frozenset({"decision_api_key", "speaking_threshold", "decision_timeout"})
+RETIRED_CONTACT_KEYS = frozenset({"daily_limit", "min_interval_minutes", "member_idle_days", "review"})
+RETIRED_REVIEW_KEYS = frozenset({"model", "request_timeout", "interval_minutes", "daily_limit", "input_chars", "output_tokens"})
 MIGRATION_COMMAND = "uv run python scripts/migrate_llm_chat_config.py PATH --apply"
 
 
 def legacy_llm_chat_keys(values: Mapping[str, object]) -> tuple[str, ...]:
-    """Return present retired keys without importing or creating the plugin."""
-    return tuple(str(key) for key in values if key in FLAT_TO_NESTED)
+    """Identify obsolete paths without reading their values into diagnostics."""
+    keys = [key for key in values if key in FLAT_TO_NESTED or key in RETIRED_FLAT_KEYS or key == "proactive_contact"]
+    participation = values.get("participation")
+    if isinstance(participation, Mapping):
+        keys.extend(f"participation.{key}" for key in participation if key in RETIRED_PARTICIPATION_KEYS)
+        if participation.get("default_mode") == "ambient":
+            keys.append("participation.default_mode")
+    return tuple(keys)
 
 
 def legacy_config_diagnostic(values: Mapping[str, object]) -> str | None:
@@ -131,4 +142,4 @@ def legacy_config_diagnostic(values: Mapping[str, object]) -> str | None:
     keys = legacy_llm_chat_keys(values)
     if not keys:
         return None
-    return f"Retired llm_chat keys: {', '.join(keys)}. Run {MIGRATION_COMMAND} (omit --apply for dry-run)."
+    return f"Retired llm_chat settings: {', '.join(keys)}. Run {MIGRATION_COMMAND} (omit --apply for dry-run)."

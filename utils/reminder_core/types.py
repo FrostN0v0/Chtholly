@@ -17,12 +17,12 @@ class ScheduleSource(str, Enum):
 
     This is intentionally not populated from model input.  A caller chooses
     :attr:`EXPLICIT_USER` by invoking ``parse_schedule`` for a verified user
-    request, or :attr:`AUTONOMOUS_FOLLOWUP` by invoking
-    ``schedule_autonomous`` for a host-authorized follow-up.
+    request, or :attr:`ADAPTIVE_REMINDER` by invoking
+    ``schedule_next_occurrence`` for a continuation of the same delegated task.
     """
 
     EXPLICIT_USER = "explicit_user"
-    AUTONOMOUS_FOLLOWUP = "autonomous_followup"
+    ADAPTIVE_REMINDER = "adaptive_reminder"
 
 
 @dataclass(frozen=True, slots=True)

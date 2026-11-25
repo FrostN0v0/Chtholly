@@ -188,11 +188,20 @@ def test_enabled_onebot_without_optional_package_is_reported(startup_root, monke
     assert any("--all-extras" in issue for issue in validate_configuration(load_configuration()).issues)
 
 
-def test_retired_chat_configuration_gives_only_explicit_migration_diagnostic(startup_root):
-    source = write_config(startup_root, {"llm_chat": {"companion_daily_contacts": 0}})
+@pytest.mark.parametrize("chat", [
+    {"companion_daily_contacts": 0},
+    {"proactive_contact": {"review": {"model": "removed-model"}}},
+    {"participation": {"default_mode": "ambient", "decision_api_key": "${{ env.RETIRED_DECISIONS_KEY }}"}},
+])
+def test_retired_chat_configuration_gives_only_explicit_migration_diagnostic(startup_root, chat):
+    source = write_config(startup_root, {
+        "llm": {"base_url": "http://127.0.0.1:11434/v1", "models": [{"name": "openai/local"}]},
+        "llm_chat": chat,
+    })
     original = source.read_bytes()
     result = validate_configuration(load_configuration())
     assert any("scripts/migrate_llm_chat_config.py" in issue for issue in result.issues)
+    assert not any("must match a configured llm model" in issue for issue in result.issues)
     assert source.read_bytes() == original
 
 

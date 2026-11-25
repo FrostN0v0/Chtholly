@@ -19,7 +19,6 @@ from .queries import (
     get_participant,
     find_participants,
     get_exact_message,
-    get_ambient_context,
     get_recent_messages,
     get_replied_message,
     get_message_image_target,
@@ -241,22 +240,6 @@ class ChannelPerceptionService(Service):
         message = await session.message_get(message_id)
         return collect_image_sources(message.message)[:image_count]
 
-    async def ambient_context(
-        self,
-        session: Session,
-        *,
-        max_messages: int,
-        max_chars: int,
-        exclude_message_id: str = "",
-    ) -> list[dict[str, object]]:
-        await self.flush()
-        return await get_ambient_context(
-            self._history_scope(session),
-            max_messages=max_messages,
-            max_chars=max_chars,
-            exclude_message_id=exclude_message_id,
-            config=self.config,
-        )
 
     async def _refresh_matching_participants(
         self,

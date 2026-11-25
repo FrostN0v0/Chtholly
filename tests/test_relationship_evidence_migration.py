@@ -14,7 +14,6 @@ if not hasattr(EntariConfig, "instance"):
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from plugins.llm_chat.legacy_evidence_schema import migrate_evidence_identity
-from plugins.llm_chat.companion.evidence_schema import migrate_companion_evidence
 
 
 @pytest.mark.asyncio
@@ -95,71 +94,6 @@ async def test_relationship_identity_migration_preserves_every_legacy_field_and_
                 .one()
             )
             assert original == after
-    finally:
-        await engine.dispose()
-
-
-@pytest.mark.asyncio
-async def test_companion_evidence_migration_retains_unknown_history_and_allows_two_members_one_turn(tmp_path):
-    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'legacy-companion.db'}")
-    try:
-        async with engine.begin() as connection:
-            await connection.execute(
-                text("""
-                CREATE TABLE chat_companion_chat_evidence (
-                    scope_id INTEGER NOT NULL,
-                    persona_key VARCHAR NOT NULL,
-                    turn_id INTEGER NOT NULL,
-                    member_ref VARCHAR NOT NULL,
-                    received_at DATETIME NOT NULL,
-                    deployed_provenance TEXT DEFAULT 'unknown',
-                    PRIMARY KEY (scope_id,persona_key,turn_id)
-                )
-            """)
-            )
-            await connection.execute(
-                text("CREATE INDEX legacy_member_index ON chat_companion_chat_evidence(member_ref)")
-            )
-            await connection.execute(
-                text("""
-                INSERT INTO chat_companion_chat_evidence
-                VALUES (3,'alpha',41,'member_alice','2026-10-01 12:00:00',:provenance)
-            """),
-                {"provenance": ' {"origin":"legacy","unknown":true} '},
-            )
-            before = dict(
-                (await connection.execute(text("SELECT * FROM chat_companion_chat_evidence"))).mappings().one()
-            )
-            await connection.run_sync(migrate_companion_evidence)
-            await connection.run_sync(migrate_companion_evidence)
-            after = dict(
-                (await connection.execute(text("SELECT * FROM chat_companion_chat_evidence"))).mappings().one()
-            )
-            assert after == before
-            await connection.execute(
-                text("""
-                INSERT INTO chat_companion_chat_evidence
-                (scope_id,persona_key,turn_id,member_ref,received_at)
-                VALUES (3,'alpha',41,'member_bob','2026-10-01 12:00:01')
-            """)
-            )
-            await connection.run_sync(migrate_companion_evidence)
-            assert (
-                await connection.execute(text("SELECT count(*) FROM chat_companion_chat_evidence WHERE turn_id=41"))
-            ).scalar_one() == 2
-            indexes = (
-                (
-                    await connection.execute(
-                        text(
-                            "SELECT name FROM sqlite_master "
-                            "WHERE type='index' AND tbl_name='chat_companion_chat_evidence'"
-                        )
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            assert "legacy_member_index" in indexes
     finally:
         await engine.dispose()
 

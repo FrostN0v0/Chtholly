@@ -77,7 +77,7 @@
         const review = await loadReview(scopeRef, row.item.review_ref, signal);
         if (generation !== version || signal.aborted || !row.root.open) return;
         row.review = review;
-        row.body.replaceChildren(renderReview(review, null));
+        row.body.replaceChildren(renderReview(review));
         row.loaded = true;
       } catch (error) {
         if (generation === version && error?.name !== "AbortError") row.body.append(node("p", "error", error.message), button("\u91cd\u8bd5", () => expand(row)));
@@ -107,7 +107,7 @@
           root.dataset.recordKey = item.review_ref;
           const heading = node("summary");
           heading.dataset.focusKey = `archive:${item.review_ref}`;
-          heading.append(node("strong", "", item.decision_summary || item.reason || "\u672a\u5f52\u5c5e\u5386\u53f2\u590d\u76d8"), badge(item.status), node("span", "muted", date(item.started_at)));
+          heading.append(node("strong", "", item.decision_summary || item.reason || "未归属历史复盘"), badge(item.status === "active" ? "archived_active" : item.status), node("span", "muted", date(item.started_at)));
           const body = node("div", "review-history-detail");
           row = { item, root, body, pending: false, loaded: false };
           root.append(heading, body);
@@ -120,7 +120,7 @@
         else if (row.item.revision !== item.revision) {
           row.controller?.abort(); row.item = item; row.loaded = false; row.pending = false;
           const heading = row.root.querySelector("summary");
-          heading.replaceChildren(node("strong", "", item.decision_summary || item.reason || "未归属历史复盘"), badge(item.status), node("span", "muted", date(item.started_at)));
+          heading.replaceChildren(node("strong", "", item.decision_summary || item.reason || "未归属历史复盘"), badge(item.status === "active" ? "archived_active" : item.status), node("span", "muted", date(item.started_at)));
           if (row.root.open) expand(row).catch(showError);
         }
         listing.append(row.root);
@@ -134,7 +134,7 @@
       busy = true; error = ""; renderControls();
       try {
         const query = new URLSearchParams({ limit: "30", ...(value ? { cursor: value } : {}) });
-        const result = await request(`/scopes/${encodeURIComponent(scope)}/companion/reviews?${query}`, { signal: controller.signal });
+        const result = await request(`/scopes/${encodeURIComponent(scope)}/reviews?${query}`, { signal: controller.signal });
         if (generation !== version || scope !== scopeRef) return;
         if (direction === "next") previous.push(cursor);
         else if (direction === "previous") previous.pop();

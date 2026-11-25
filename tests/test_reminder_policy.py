@@ -11,7 +11,7 @@ from utils.reminder_core import (
     InvalidTaskStateError,
     parse_schedule,
     validate_task_text,
-    schedule_autonomous,
+    schedule_next_occurrence,
 )
 
 UTC = timezone.utc
@@ -70,13 +70,13 @@ def test_parse_schedule_accepts_each_explicit_dst_overlap_fold() -> None:
     assert first.utc < second.utc
 
 
-def test_autonomous_quiet_window_has_open_and_closed_boundaries() -> None:
+def test_adaptive_reminder_quiet_window_has_open_and_closed_boundaries() -> None:
     now = _utc("2026-01-01T00:00:00Z")
 
-    before_start = schedule_autonomous(_utc("2026-01-01T22:59:00Z"), "UTC", previous_wakeups=(), now=now)
-    at_start = schedule_autonomous(_utc("2026-01-01T23:00:00Z"), "UTC", previous_wakeups=(), now=now)
-    at_end = schedule_autonomous(_utc("2026-01-01T07:00:00Z"), "UTC", previous_wakeups=(), now=now)
-    before_end = schedule_autonomous(_utc("2026-01-01T06:59:00Z"), "UTC", previous_wakeups=(), now=now)
+    before_start = schedule_next_occurrence(_utc("2026-01-01T22:59:00Z"), "UTC", previous_wakeups=(), now=now)
+    at_start = schedule_next_occurrence(_utc("2026-01-01T23:00:00Z"), "UTC", previous_wakeups=(), now=now)
+    at_end = schedule_next_occurrence(_utc("2026-01-01T07:00:00Z"), "UTC", previous_wakeups=(), now=now)
+    before_end = schedule_next_occurrence(_utc("2026-01-01T06:59:00Z"), "UTC", previous_wakeups=(), now=now)
 
     assert before_start.utc == _utc("2026-01-01T22:59:00Z")
     assert at_start.utc == _utc("2026-01-02T07:00:00Z")
@@ -84,9 +84,9 @@ def test_autonomous_quiet_window_has_open_and_closed_boundaries() -> None:
     assert before_end.utc == _utc("2026-01-01T07:00:00Z")
 
 
-def test_autonomous_minimum_interval_uses_persistent_history() -> None:
+def test_adaptive_reminder_minimum_interval_uses_persistent_history() -> None:
     now = _utc("2026-01-01T00:00:00Z")
-    result = schedule_autonomous(
+    result = schedule_next_occurrence(
         _utc("2026-01-01T10:00:00Z"),
         "UTC",
         previous_wakeups=(_utc("2026-01-01T09:45:00Z"),),
@@ -96,7 +96,7 @@ def test_autonomous_minimum_interval_uses_persistent_history() -> None:
     assert result.utc == _utc("2026-01-01T10:15:00Z")
 
 
-def test_autonomous_daily_limit_uses_local_calendar_day_and_counts_silent_wakeups() -> None:
+def test_adaptive_reminder_daily_limit_uses_local_calendar_day_and_counts_silent_wakeups() -> None:
     now = _utc("2026-01-01T00:00:00Z")
     # These UTC times are all 2026-01-01 in Shanghai too; the third is a
     # silent wakeup and is still part of the supplied persistent history.
@@ -105,7 +105,7 @@ def test_autonomous_daily_limit_uses_local_calendar_day_and_counts_silent_wakeup
         _utc("2026-01-01T01:00:00Z"),
         _utc("2026-01-01T02:00:00Z"),
     )
-    result = schedule_autonomous(
+    result = schedule_next_occurrence(
         _utc("2026-01-01T04:00:00Z"),
         "Asia/Shanghai",
         previous_wakeups=history,
@@ -114,12 +114,12 @@ def test_autonomous_daily_limit_uses_local_calendar_day_and_counts_silent_wakeup
 
     assert result.local.isoformat() == "2026-01-02T07:00:00+08:00"
     assert result.utc == _utc("2026-01-01T23:00:00Z")
-    assert result.source is ScheduleSource.AUTONOMOUS_FOLLOWUP
+    assert result.source is ScheduleSource.ADAPTIVE_REMINDER
 
 
-def test_autonomous_crosses_day_after_quiet_and_still_honors_minimum_interval() -> None:
+def test_adaptive_reminder_crosses_day_after_quiet_and_still_honors_minimum_interval() -> None:
     now = _utc("2026-01-01T00:00:00Z")
-    result = schedule_autonomous(
+    result = schedule_next_occurrence(
         _utc("2026-01-01T22:59:00Z"),
         "UTC",
         previous_wakeups=(_utc("2026-01-01T22:45:00Z"),),

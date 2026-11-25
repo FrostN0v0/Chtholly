@@ -61,7 +61,7 @@ from plugins.llm_chat.tools.generate_image import ImageGenerationToolContext, re
 from plugins.llm_chat.tools.prepare_external_media import ExternalImageToolContext, register_prepare_external_media
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
 
-pytest_plugins = ["companion_helpers"]
+pytest_plugins = ["native_chat_helpers"]
 
 _PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII=")
 
@@ -675,12 +675,12 @@ async def test_native_unknown_quote_never_guesses_root_or_nearby_author(transpor
 
 @pytest.mark.asyncio
 async def test_native_nested_forward_keeps_authors_roles_order_and_actual_media_ownership(
-    transport, tmp_path, monkeypatch, companion_db
+    transport, tmp_path, monkeypatch, chat_db
 ):
     async def forbidden_download(*_args, **_kwargs):
         raise AssertionError("admin structure capture must not download quote or forward archives")
 
-    await journal_store.initialize_journal_store(session_factory=companion_db.factory)
+    await journal_store.initialize_journal_store(session_factory=chat_db.factory)
     await session_manager.get_or_create_scope(
         ScopeIdentity(
             transport.account.platform,
@@ -757,9 +757,9 @@ async def test_native_nested_forward_keeps_authors_roles_order_and_actual_media_
             receipts,
             transport.session,
         ),
-        session_factory=companion_db.factory,
+        session_factory=chat_db.factory,
     )
-    async with companion_db.factory() as db:
+    async with chat_db.factory() as db:
         (version,) = (await db.scalars(select(JournalMessageVersion))).all()
     assert version.fingerprint == delivery.payload["native_message_fingerprints"][receipts[0].id]
     assert version.fingerprint == project_journal_message(chain.content).fingerprint

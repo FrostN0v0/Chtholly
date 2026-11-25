@@ -2,14 +2,12 @@
 
 (function defineSessionCompanion(global) {
   const LABELS = Object.freeze({
-    normal: "\u666e\u901a\u6a21\u5f0f", companion: "\u966a\u4f34\u6a21\u5f0f", active: "\u8fdb\u884c\u4e2d", completed: "\u5df2\u5b8c\u6210", committed: "\u5df2\u63d0\u4ea4",
+    active: "归档时未完结", completed: "已完成", committed: "已提交",
     succeeded: "\u6210\u529f", failed: "\u5931\u8d25", cancelled: "\u5df2\u53d6\u6d88", interrupted: "\u5df2\u4e2d\u65ad", blocked: "\u5bbf\u4e3b\u963b\u6b62",
-    unknown: "\u7ed3\u679c\u672a\u77e5", missing: "\u5386\u53f2\u672a\u8bb0\u5f55", not_recorded: "\u5386\u53f2\u672a\u8bb0\u5f55", not_proposed: "\u672a\u63d0\u8bae\u8054\u7cfb",
-    reserved: "\u5df2\u9884\u7559\u8054\u7cfb", confirmed: "\u5df2\u786e\u8ba4\u9001\u8fbe", sent: "\u5df2\u53d1\u9001", silent: "\u4e3b\u52a8\u6c89\u9ed8", pending: "\u7b49\u5f85\u4e2d",
-    delivered: "\u5df2\u786e\u8ba4\u9001\u8fbe", expired: "\u5df2\u8fc7\u671f", queued: "\u5df2\u6392\u5165\u4f1a\u8bdd\u673a\u4f1a", recorded: "\u5df2\u8bb0\u5f55", invalid: "\u8bb0\u5f55\u65e0\u6548", overflow: "\u6355\u83b7\u8d85\u9650",
+    unknown: "结果未知", not_proposed: "未提议联系",
+    reserved: "已预留联系", confirmed: "已确认送达", sent: "已发送", silent: "已静默", pending: "归档时待处理",
+    delivered: "已确认送达", expired: "已过期", queued: "曾排入会话队列",
     check_in: "\u95ee\u5019", share: "\u5206\u4eab", continue: "\u7ee7\u7eed\u8bdd\u9898", free_chat: "\u95f2\u804a",
-    request_timeout: "\u8bf7\u6c42\u8d85\u65f6 (\u79d2)", reflection_interval_minutes: "\u53cd\u601d\u95f4\u9694 (\u5206\u949f)", daily_reflections: "\u6bcf\u65e5\u53cd\u601d\u4e0a\u9650", daily_contacts: "\u6bcf\u65e5\u8054\u7cfb\u4e0a\u9650",
-    contact_interval_minutes: "\u8054\u7cfb\u95f4\u9694 (\u5206\u949f)", member_idle_days: "\u6210\u5458\u6d3b\u8dc3\u7a97\u53e3 (\u5929)", input_chars: "\u8f93\u5165\u5b57\u7b26\u4e0a\u9650", output_tokens: "\u8f93\u51fa Token \u4e0a\u9650",
   });
   const REASONS = Object.freeze({
     no_contact_proposed: "\u6a21\u578b\u672a\u63d0\u8bae\u8054\u7cfb", mode_changed: "\u6a21\u5f0f\u5df2\u53d8\u66f4", participant_active: "\u53c2\u4e0e\u8005\u6b63\u5728\u6d3b\u52a8", service_stopped: "\u670d\u52a1\u5df2\u505c\u6b62",
@@ -20,35 +18,22 @@
     dialogue_opportunity_queued: "\u5df2\u4ea4\u7ed9\u5f53\u524d\u9891\u9053\u4f1a\u8bdd\u51b3\u5b9a\u65f6\u673a", dialogue_opportunity_pending: "\u9891\u9053\u5df2\u6709\u5f85\u5904\u7406\u673a\u4f1a",
     action_window_expired: "建议已过适用时间",
   });
-  const missing = "\u5386\u53f2\u672a\u8bb0\u5f55";
-  function label(value) { return LABELS[value] || value || missing; }
-  function reason(value) { return REASONS[value] || value || missing; }
+  function label(value) { return LABELS[value] || value; }
+  function reason(value) { return REASONS[value] || value; }
   function proposalStatus(record) {
     const proposed = typeof record.contact_proposed === "boolean" ? record.contact_proposed
       : record.proposal && Object.hasOwn(record.proposal, "contact") ? record.proposal.contact !== null : null;
-    return proposed === true ? "\u63d0\u8bae\u8054\u7cfb" : proposed === false ? label("not_proposed") : "\u63d0\u8bae\u672a\u8bb0\u5f55";
-  }
-  function truncated(record) {
-    return Boolean(record.audit_truncated || record.contacts_truncated
-      || Object.values(record.capture?.truncated || {}).some(Boolean)
-      || Object.values(record.truncated || {}).some(Boolean));
+    return proposed === true ? "提议联系" : proposed === false ? label("not_proposed") : null;
   }
 
   function create(hooks) {
-    const { node, button, disclosure, date, number, selectEvidenceTurn, openNative } = hooks;
-    function note(text, warning = false) { return node("p", warning ? "partial-notice" : "muted", text); }
+    const { node, button, number, selectEvidenceTurn, openNative } = hooks;
     function badge(value) {
       const item = node("span", "badge companion-status", label(value));
-      item.dataset.status = value || "missing";
-      if (["failed", "cancelled", "interrupted", "blocked", "invalid"].includes(value)) item.classList.add("badge-danger");
-      if (["active", "pending", "queued", "reserved", "unknown", "overflow"].includes(value)) item.classList.add("badge-pending");
+      if (["failed", "cancelled", "interrupted", "blocked"].includes(value)) item.classList.add("badge-danger");
+      if (["active", "pending", "queued", "reserved", "unknown"].includes(value)) item.classList.add("badge-pending");
       if (["confirmed", "succeeded", "completed", "committed", "sent", "delivered"].includes(value)) item.classList.add("badge-success");
       return item;
-    }
-    function fold(title, key, description = "") {
-      const panel = disclosure(title, description, "record-card companion-disclosure");
-      panel.item.dataset.detailKey = key;
-      return panel;
     }
     function navigation(evidence, title, key, native = false) {
       if (!evidence?.turn_ref || !evidence?.session_ref) return null;
@@ -60,58 +45,57 @@
       const entry = node("article", "companion-contact");
       entry.dataset.recordKey = contact.attempt_ref;
       const heading = node("div", "companion-heading");
-      const destination = contact.target === "channel" ? "\u5f53\u524d\u9891\u9053" : contact.display_name || contact.member_ref || missing;
-      heading.append(node("strong", "", destination), badge(contact.status));
+      const destination = contact.target === "channel" ? "原频道" : contact.display_name || contact.member_ref;
+      if (destination) heading.append(node("strong", "", destination));
+      if (contact.status) heading.append(badge(contact.status));
       entry.append(heading);
       if (contact.reason) entry.append(node("p", "", reason(contact.reason)));
       if (contact.confirmed_count != null) entry.append(node("p", "companion-contact-outcome", `\u786e\u8ba4\u9001\u8fbe ${number(contact.confirmed_count)} \u6761`));
-      else entry.append(note("\u9001\u8fbe\u56de\u6267\u8ba1\u6570\u672a\u8bb0\u5f55", true));
-      if (contact.status === "unknown") entry.append(note("\u53d1\u9001\u7ed3\u679c\u672a\u77e5", true));
       const source = navigation(contact.native_turn, "\u67e5\u770b\u8054\u7cfb\u8bb0\u5f55", `contact:${contact.attempt_ref}:turn`);
       if (source) entry.append(source);
       return entry;
     }
-    function review(item, fallback, bundle) {
+    function review(item, fallback) {
       const root = node("section", "companion-inspection");
-      if (!item && !fallback) { root.append(note("\u590d\u76d8\u7ed3\u679c\u672a\u8bb0\u5f55", true)); return root; }
+      if (!item && !fallback) return root;
       const record = item || fallback;
       root.dataset.recordKey = item?.review_ref || "captured-reflection";
       const heading = node("header", "companion-heading");
-      heading.append(node("h3", "", "\u590d\u76d8\u7ed3\u8bba"), badge(item?.status || "unknown"));
+      heading.append(node("h3", "", "历史复盘"));
+      if (item?.status) heading.append(badge(item.status));
       root.append(heading);
-      if (record.legacy_simulation) root.append(note("已下线模拟机制的历史记录，仅供只读审计，不参与新轮次。"));
       const summary = record.decision_summary ?? record.proposal?.decision_summary;
-      root.append(node("p", "companion-decision-summary", summary || "\u590d\u76d8\u7ed3\u8bba\u672a\u8bb0\u5f55"));
+      if (summary) root.append(node("p", "companion-decision-summary", summary));
       if (record.reason) root.append(node("p", "companion-review-reason", reason(record.reason)));
-      const proposal = node("div", "companion-proposed-contact");
-      proposal.append(node("strong", "", proposalStatus(record)));
+      const status = proposalStatus(record);
       const contact = record.contact || record.proposal?.contact;
-      if (contact && typeof contact === "object") {
-        const destination = contact.target === "channel" ? "\u5f53\u524d\u9891\u9053" : contact.display_name || contact.member_ref || missing;
-        proposal.append(node("p", "", `${destination} \u00b7 ${label(contact.purpose)}${contact.topic ? `\uff1a${contact.topic}` : ""}`));
+      if (status || contact) {
+        const proposal = node("div", "companion-proposed-contact");
+        if (status) proposal.append(node("strong", "", status));
+        if (contact && typeof contact === "object") {
+          const destination = contact.target === "channel" ? "原频道" : contact.display_name || contact.member_ref;
+          const detail = [destination, label(contact.purpose), contact.topic].filter(Boolean).join(" · ");
+          if (detail) proposal.append(node("p", "", detail));
+        }
+        root.append(proposal);
       }
-      else if (record.contact_proposed === true) proposal.append(note("\u8054\u7cfb\u63d0\u8bae\u5185\u5bb9\u672a\u8bb0\u5f55", true));
-      root.append(proposal);
       if (record.decision?.status) {
         const decision = node("p", "companion-contact-decision");
         decision.append(badge(record.decision.status));
         if (record.decision.reason) decision.append(node("span", "", reason(record.decision.reason)));
         root.append(decision);
       }
-      else root.append(note("\u8054\u7cfb\u51b3\u7b56\u672a\u8bb0\u5f55", true));
-      const contacts = item && Array.isArray(item.contacts) ? item.contacts : null;
-      const actual = node("div", "companion-actual-contact");
-      actual.append(node("h4", "", "\u5b9e\u9645\u8054\u7cfb"));
-      for (const entry of contacts || []) actual.append(contactEntry(entry));
-      if (contacts && !contacts.length && !item.contacts_truncated) actual.append(node("p", "", "\u65e0\u8054\u7cfb\u5c1d\u8bd5"));
-      if (!contacts || item?.contacts_truncated) actual.append(note("\u8054\u7cfb\u8bb0\u5f55\u4e0d\u5b8c\u6574\uff0c\u9001\u8fbe\u7ed3\u679c\u672a\u77e5", true));
-      root.append(actual);
-      const committed = item?.transaction_committed;
-      root.append(node("p", "companion-transaction", `\u6570\u636e\u5e93\u63d0\u4ea4\uff1a${committed === true ? "\u5df2\u63d0\u4ea4" : committed === false ? "\u672a\u63d0\u4ea4" : "\u672a\u8bb0\u5f55"}`));
-      if (!item) root.append(note("\u72ec\u7acb\u590d\u76d8\u8bb0\u5f55\u7f3a\u5931\uff0c\u63d0\u4ea4\u4e0e\u8054\u7cfb\u7ed3\u679c\u672a\u77e5", true));
-      if (!item?.native_turn) root.append(note("\u539f\u751f\u8f6e\u6b21\u672a\u5173\u8054", true));
-      if (record.capture && ["state", "proposal", "decision"].some((key) => record.capture[key] && record.capture[key] !== "recorded")) root.append(note("\u90e8\u5206\u5386\u53f2\u8bb0\u5f55\u7f3a\u5931", true));
-      if (truncated(record)) root.append(note("\u8bb0\u5f55\u5df2\u622a\u65ad", true));
+      if (Array.isArray(item?.contacts) && (item.contacts.length || !item.contacts_truncated)) {
+        const actual = node("div", "companion-actual-contact");
+        actual.append(node("h4", "", "历史联系结果"));
+        for (const entry of item.contacts) actual.append(contactEntry(entry));
+        if (!item.contacts.length) actual.append(node("p", "", "无联系尝试"));
+        root.append(actual);
+      }
+      if (typeof item?.transaction_committed === "boolean") {
+        const outcome = item.transaction_committed ? "已提交" : "未提交";
+        root.append(node("p", "companion-transaction", `数据库提交：${outcome}`));
+      }
       const sources = node("div", "actions companion-navigation");
       const native = navigation(item?.native_turn, "\u8c03\u7528\u8be6\u60c5", `review:${item?.review_ref}:native`, true);
       if (native) sources.append(native);

@@ -36,7 +36,6 @@ from .store import (
     try_claim_due,
     finalize_claim,
     get_occurrence,
-    get_preference,
     get_task_guild_id,
     get_agent_turn_ref,
     get_task_for_service,
@@ -260,10 +259,6 @@ class ReminderService(Service):
                 task = await get_task_for_service(task_ref)
                 if task is None or task.platform != key[0] or task.account_id != key[1]:
                     continue
-                if task.origin != "user":
-                    preference = await get_preference(account_id=key[1], unified_user_id=task.unified_user_id)
-                    if preference is not None and not preference.enabled:
-                        continue
                 target = task.delivery_channel_id if task.delivery_target_type == "channel" else task.source_channel_id
                 if participant_turn_active(*key, target, task.platform_user_id):
                     continue

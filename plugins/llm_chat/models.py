@@ -378,9 +378,3 @@ class ReminderMutation(Base):
     created_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)
 
 
-class ReminderPreference(Base):
-    __tablename__ = "chat_reminder_preferences"
-    account_id: Mapped[str] = mapped_column(primary_key=True)
-    unified_user_id: Mapped[str] = mapped_column(primary_key=True)
-    enabled: Mapped[bool] = mapped_column(default=True)
-    updated_at: Mapped[datetime] = mapped_column(default=datetime.utcnow)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import asyncio
 from functools import wraps
 from contextlib import suppress
@@ -17,6 +17,9 @@ from arclet.letoderea.context import Contexts
 
 from .steering import SteeringState, ParticipantScope, steering_scope, participant_scope
 from .core.errors import summarize_exception
+
+if TYPE_CHECKING:
+    from .scope_policy_store import ScopePolicySnapshot
 
 _LOGGER = log.wrapper("[llm_chat]")
 _Handler = Callable[[Session, Contexts], Coroutine[Any, Any, object]]
@@ -51,20 +54,23 @@ def participant_turn_active(platform: str, account_id: str, channel_id: str, use
     active = _ACTIVE_PARTICIPANT_TURNS.get((platform, account_id, channel_id, user_id))
     return active is not None and not active.task.done()
 
-def participant_owner_accepts(session: Session, policy) -> bool:
+def participant_owner_accepts(session: Session, policy: ScopePolicySnapshot) -> bool:
     active = _ACTIVE_PARTICIPANT_TURNS.get(participant_scope(session))
     if active is None or active.task.done() or active.resume_scope_id is not None:
         return False
     state = active.state
-    snapshot = getattr(state, "scope_policy", None)
-    return bool(policy.participation != "directed" and state.accepting and not state.closed and not state.input_sealed
-                and snapshot is not None and (snapshot.scope_id, snapshot.revision, snapshot.persona_key)
-                == (policy.scope_id, policy.revision, policy.persona_key))
+    return (
+        policy.participation == "followup"
+        and state.accepting
+        and not state.closed
+        and not state.input_sealed
+        and state.scope_policy == policy
+    )
 
 
 def fence_participant_scope(scope_id: int, *, platform_user_id: str | None = None) -> None:
     for active in tuple(_ACTIVE_PARTICIPANT_TURNS.values()):
-        snapshot = getattr(active.state, "scope_policy", None)
+        snapshot = active.state.scope_policy
         if snapshot is not None and snapshot.scope_id == scope_id and (
             platform_user_id is None or active.state.scope[3] == platform_user_id
         ):
@@ -114,11 +120,6 @@ async def cancel_active_participant_turns() -> None:
 async def cancel_resumed_participant_turns(scope_id: int) -> None:
     """Cancel only this scope's isolated continuations and waiting answers."""
     from .steering import current_steering
-    from .companion.runtime import current_companion_service
-
-    runtime = current_companion_service()
-    if runtime is not None:
-        await runtime.dialogues.cancel_isolated(scope_id)
 
     inherited = current_steering()
     caller = asyncio.current_task()
@@ -197,6 +198,7 @@ def steer_participant_turn(handler: _Handler) -> _Handler:
                         received = (
                             resume_scope_id is None
                             and active.resume_scope_id is None
+                            and (admission_policy is None or active.state.scope_policy == admission_policy.policy)
                             and active.state.receive(session, ctx)
                         )
                         if received:
