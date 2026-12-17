@@ -10,8 +10,8 @@ from entari_plugin_database import get_session
 
 from .config import ChannelPerceptionConfig
 from .models import AmbientMessage, ChannelParticipant
-from .schemas import MessageView, ParticipantView, PerceptionScope, ParticipantSnapshot
-from .message_store import MAX_RETENTION_DAYS, MAX_MESSAGES_PER_CHANNEL
+from .schemas import MessageView, ParticipantView, PerceptionScope, MessageImageState, ParticipantSnapshot
+from .message_store import MAX_RETENTION_DAYS, MAX_MESSAGES_PER_CHANNEL, MAX_PARTICIPANTS_PER_CHANNEL
 from .participant_store import participant_snapshot
 
 
@@ -172,9 +172,23 @@ async def _message_views(
     return views
 
 
-async def get_message_image_target(
+async def get_message_file_target(
+    scope: PerceptionScope, cursor: str, *, config: ChannelPerceptionConfig
+) -> tuple[str, str] | None:
+    async with get_session() as session:
+        row = (
+            await session.execute(
+                select(AmbientMessage.message_id, AmbientMessage.content).where(
+                    *_readable_filters(scope, config), AmbientMessage.id == int(cursor),
+                )
+            )
+        ).one_or_none()
+    return (row.message_id, row.content) if row is not None else None
+
+
+async def get_message_image_state(
     scope: PerceptionScope, cursor: str, *, config: ChannelPerceptionConfig | None = None
-) -> tuple[str, int] | None:
+) -> MessageImageState | None:
     try:
         message_row_id = int(cursor)
     except ValueError:
@@ -182,15 +196,27 @@ async def get_message_image_target(
     async with get_session() as session:
         row = (
             await session.execute(
-                select(AmbientMessage.message_id, AmbientMessage.image_count).where(
-                    *_readable_filters(scope, config),
-                    AmbientMessage.id == message_row_id,
-                )
+                select(AmbientMessage.message_id, AmbientMessage.image_count, AmbientMessage.content, AmbientMessage.updated_at)
+                .where(*_readable_filters(scope, config), AmbientMessage.id == message_row_id)
             )
         ).one_or_none()
     if row is None:
         return None
-    return str(row.message_id), max(0, int(row.image_count))
+    updated_at = row.updated_at.replace(tzinfo=timezone.utc) if row.updated_at.tzinfo is None else row.updated_at
+    revision = (updated_at - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
+    return {
+        "native_message_id": row.message_id,
+        "revision": revision,
+        "content": row.content,
+        "image_count": max(0, row.image_count),
+    }
+
+
+async def get_message_image_target(
+    scope: PerceptionScope, cursor: str, *, config: ChannelPerceptionConfig | None = None
+) -> tuple[str, int] | None:
+    state = await get_message_image_state(scope, cursor, config=config)
+    return (state["native_message_id"], state["image_count"]) if state is not None else None
 
 
 async def find_participants(
@@ -198,40 +224,31 @@ async def find_participants(
     query: str,
     *,
     limit: int,
+    config: ChannelPerceptionConfig | None = None,
 ) -> list[ParticipantView]:
     normalized = query.strip().casefold()
-    bounded_limit = min(10, max(1, int(limit)))
+    config = config or ChannelPerceptionConfig()
+    retained = min(MAX_PARTICIPANTS_PER_CHANNEL, max(1, int(config.max_participants_per_channel)))
+    limit = min(retained, max(1, limit))
+    statement = (
+        select(ChannelParticipant)
+        .where(*_scope_filters(ChannelParticipant, scope))
+        .order_by(ChannelParticipant.last_seen_at.desc(), ChannelParticipant.id.desc())
+        .limit(retained if normalized else limit)
+    )
     async with get_session() as session:
-        rows = list(
-            (
-                await session.execute(
-                    select(ChannelParticipant)
-                    .where(*_scope_filters(ChannelParticipant, scope))
-                    .order_by(ChannelParticipant.last_seen_at.desc(), ChannelParticipant.id.desc())
-                    .limit(200)
-                )
-            )
-            .scalars()
-            .all()
-        )
-    if normalized:
-        matched: list[ChannelParticipant] = []
-        for row in rows:
+        if not normalized:
+            return [_participant_view(row) for row in await session.scalars(statement)]
+        result = await session.stream_scalars(statement.execution_options(yield_per=64))
+        matches = []
+        async for row in result:
             snapshot = participant_snapshot(row)
-            names = (
-                snapshot.public_ref,
-                snapshot.platform_nickname,
-                snapshot.group_card,
-                *snapshot.previous_names,
-            )
+            names = (snapshot.public_ref, snapshot.platform_nickname, snapshot.group_card, *snapshot.previous_names)
             if any(normalized in value.casefold() for value in names if value):
-                matched.append(row)
-                if len(matched) >= bounded_limit:
+                matches.append(_participant_view(row))
+                if len(matches) >= limit:
                     break
-        rows = matched
-    else:
-        rows = rows[:bounded_limit]
-    return [_participant_view(row) for row in rows]
+        return matches
 
 
 async def get_recent_messages(
@@ -243,6 +260,11 @@ async def get_recent_messages(
     participant_ref: str = "",
     config: ChannelPerceptionConfig | None = None,
 ) -> tuple[list[MessageView], str]:
+    if limit <= 0:
+        return [], ""
+    config = config or ChannelPerceptionConfig()
+    retained = min(MAX_MESSAGES_PER_CHANNEL, max(1, int(config.max_messages_per_channel)))
+    limit = min(retained, limit)
     filters = list(_readable_filters(scope, config))
     if participant_ref:
         filters.append(AmbientMessage.participant_ref == participant_ref)

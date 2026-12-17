@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
 
@@ -166,9 +165,7 @@ async def test_handoff_keeps_member_ownership_and_never_pairs_another_members_re
         fenced = "```json\n" + json.dumps(output, ensure_ascii=False) + "\n```"
         return fenced
 
-    model = SimpleNamespace(name="m", base_url=None, api_key=None)
-    monkeypatch.setattr(session_handoff, "get_model_config", lambda *_args: model)
-    monkeypatch.setattr(session_handoff, "strict_completion", complete)
+    monkeypatch.setattr(session_handoff, "routed_completion", complete)
     handoff = json.loads(
         await session_handoff.generate_session_handoff(
             context_session, scope=scope, model_name="m", timeout=1, source_max_chars=12_000, output_max_chars=6000

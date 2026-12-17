@@ -17,6 +17,7 @@ from utils.llm_model_core.provider import is_moderation_empty_choices_response
 
 from .core.agent_trace import AgentTurnRecorder
 from .core.model_audit import sanitize_model_request, sanitize_model_response
+from .operations.telemetry import current_invocation, guarded_provider_call, operation_span
 
 _ACTIVE_RECORDER: ContextVar[AgentTurnRecorder | None] = ContextVar("llm_chat_model_audit", default=None)
 
@@ -93,6 +94,8 @@ def _request(state: _Completion, parameters: Mapping[str, object], *, boundary: 
             "redactions": [{"path": "$", "type": "serialization_failed"}],
         }
     payload.update(request_id=request_id, completion_id=state.group_id, capture_boundary=boundary)
+    if (invocation := current_invocation()) is not None:
+        payload["invocation_ref"] = invocation.ref
     _append(state, "model_request", payload, request_id=request_id, status="requested")
     return request_id, time.monotonic()
 
@@ -122,6 +125,8 @@ def _response(
             "redactions": [{"path": "$", "type": "serialization_failed"}],
         }
     payload.update(request_id=request_id, completion_id=state.group_id)
+    if (invocation := current_invocation()) is not None:
+        payload["invocation_ref"] = invocation.ref
     if is_moderation_empty_choices_response(response):
         payload["response_classification"] = "moderation_empty_choices"
     if http_status is not None:
@@ -142,93 +147,113 @@ async def _flush_terminal(recorder: AgentTurnRecorder) -> None:
         raise
 
 
-async def capture_model_call(call: Callable[[], Awaitable[Any]], parameters: Mapping[str, Any]) -> Any:
+def _provider_usage(response: Any) -> object:
+    if isinstance(response, Mapping):
+        return response.get("usage") or response.get("usageMetadata")
+    return (
+        getattr(response, "usage", None)
+        or getattr(response, "usage_metadata", None)
+        or getattr(response, "response_usage", None)
+    )
+
+
+async def capture_model_call(
+    call: Callable[[], Awaitable[Any]], parameters: Mapping[str, Any], *, observed_transport: bool = False,
+) -> Any:
     """Group SDK retries without inventing HTTP evidence for other transports."""
     recorder = current_model_audit()
-    if recorder is None or _ACTIVE_COMPLETION.get() is not None:
+    if _ACTIVE_COMPLETION.get() is not None:
         return await call()
-    state = _Completion(recorder, dict(parameters), recorder.attempt)
+    state = _Completion(recorder, dict(parameters), recorder.attempt) if recorder is not None else None
     token = _ACTIVE_COMPLETION.set(state)
     response = None
     failure: BaseException | None = None
     started = time.monotonic()
     try:
-        response = await call()
+        if observed_transport:
+            response = await call()
+        else:
+            response = await audit_sdk_request(state.parameters if state is not None else dict(parameters), call)
         return response
     except BaseException as exc:
         failure = exc
         raise
     finally:
         _ACTIVE_COMPLETION.reset(token)
-        if not state.requests:
+        if state is not None and not state.requests:
             request_id, _ = _request(state, parameters, boundary="sdk_call")
             _response(
-                state,
-                request_id,
-                started,
-                response,
+                state, request_id, started, response,
                 status="cancelled" if isinstance(failure, asyncio.CancelledError) else "failed" if failure else "succeeded",
                 error=failure,
             )
-        await _flush_terminal(recorder)
+            await _flush_terminal(state.recorder)
 
 
 async def audit_http_request(parameters: dict[str, Any], call: Callable[[], Awaitable[Any]]) -> Any:
     """Pair each actual public SDK send, including retry failures/cancellation."""
-    recorder = current_model_audit()
-    if recorder is None:
-        return await call()
-    state = _ACTIVE_COMPLETION.get() or _Completion(recorder, parameters, recorder.attempt)
-    request_id, started = _request(state, parameters, boundary="http")
-    try:
-        await recorder.flush()
-        response = await call()
-    except BaseException as exc:
-        _response(
-            state,
-            request_id,
-            started,
-            status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
-            error=exc,
-        )
-        await _flush_terminal(recorder)
-        raise
-    try:
-        body = response.json()
-    except (ValueError, httpx.ResponseNotRead):
-        body = None
-    _response(
-        state,
-        request_id,
-        started,
-        body,
-        status="failed" if response.status_code >= 400 else "succeeded",
-        http_status=response.status_code,
-    )
-    await _flush_terminal(recorder)
-    return response
+    body = None
+
+    def usage(response: Any) -> object:
+        nonlocal body
+        if getattr(response, "is_stream_consumed", True):
+            try:
+                body = response.json()
+            except (ValueError, httpx.ResponseNotRead):
+                pass
+        return _provider_usage(body)
+
+    return await _audit_transport(parameters, call, boundary="http", usage=usage, body=lambda _: body)
 
 
 async def audit_sdk_request(parameters: dict[str, Any], call: Callable[[], Awaitable[Any]]) -> Any:
     """Audit one public fallback SDK call, never claiming its hidden HTTP retries."""
+    return await _audit_transport(parameters, call, boundary="sdk_call", usage=_provider_usage, body=lambda raw: raw)
+
+
+async def _audit_transport(
+    parameters: dict[str, Any], call: Callable[[], Awaitable[Any]], *, boundary: str,
+    usage: Callable[[Any], object], body: Callable[[Any], object],
+) -> Any:
     recorder = current_model_audit()
-    if recorder is None:
-        return await call()
-    state = _ACTIVE_COMPLETION.get() or _Completion(recorder, parameters, recorder.attempt)
-    request_id, started = _request(state, parameters, boundary="sdk_call")
-    try:
-        await recorder.flush()
-        response = await call()
-    except BaseException as exc:
-        _response(
-            state,
-            request_id,
-            started,
-            status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
-            error=exc,
-        )
-        await _flush_terminal(recorder)
-        raise
-    _response(state, request_id, started, response, status="succeeded")
-    await _flush_terminal(recorder)
-    return response
+    state = _ACTIVE_COMPLETION.get()
+    if state is None and recorder is not None:
+        state = _Completion(recorder, parameters, recorder.attempt)
+    attributes: dict[str, str] = {"boundary": boundary}
+    if state is not None:
+        request_id, started = _request(state, parameters, boundary=boundary)
+        attributes["chtholly.request.ref"] = request_id
+    model = str(parameters.get("model", state.parameters.get("model", "") if state else ""))
+    with operation_span("model.request", dimension=model, **attributes) as op:
+        read_usage = False
+
+        def collect_usage(response: Any) -> object:
+            nonlocal read_usage
+            actual_usage = usage(response)
+            op.usage(actual_usage)
+            read_usage = True
+            return actual_usage
+
+        try:
+            if state is not None:
+                await state.recorder.flush()
+            response = await guarded_provider_call(call, usage=collect_usage)
+        except BaseException as exc:
+            if state is not None:
+                _response(
+                    state, request_id, started, status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
+                    error=exc,
+                )
+                await _flush_terminal(state.recorder)
+            raise
+        if not read_usage and (state is not None or op.runtime is not None):
+            collect_usage(response)
+        status_code = response.status_code if boundary == "http" else None
+        status = "failed" if status_code is not None and status_code >= 400 else "succeeded"
+        if status_code is not None:
+            op.span.set_attribute("http.response.status_code", status_code)
+        op.finish_as(status)
+        if state is not None:
+            _response(state, request_id, started, body(response), status=status, http_status=status_code)
+            await _flush_terminal(state.recorder)
+        return response

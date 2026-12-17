@@ -147,7 +147,7 @@ async def transport(direct_transport):
 async def test_reactions_and_internal_parameters_reach_real_onebot_transport(boundary_modules, transport):
     warnings = []
     feedback = boundary_modules.reaction.MessageReactionFeedback(transport.session, warnings.append)
-    await feedback.set_stage("processing")
+    await feedback.start()
     await feedback.finish("success")
     assert feedback.terminal
     assert warnings == []
@@ -185,8 +185,7 @@ async def test_internal_errors_notify_observers_and_reaction_feedback_fails_open
     try:
         warnings = []
         feedback = boundary_modules.reaction.MessageReactionFeedback(transport.session, warnings.append)
-        await feedback.set_stage("processing")
-        await feedback.set_stage("thinking")
+        await feedback.start()
         await feedback.finish("failed")
         assert feedback.terminal
         assert len(warnings) == 1

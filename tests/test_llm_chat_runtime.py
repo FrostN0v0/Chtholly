@@ -60,7 +60,6 @@ def native_generation_model(monkeypatch):
     monkeypatch.setattr("utils.llm_model_core.snapshot.get_model_config", lambda *_args, **_kwargs: model)
 
 from plugins.llm_chat import (
-    vision as vision_module,
     identity as identity_module,
     generation as generation_module,
     chat_context as chat_context_module,
@@ -146,12 +145,7 @@ from plugins.llm_chat.core.image_source import (
     image_file_to_data_url,
 )
 from plugins.llm_chat.persona.embedding import embed_text
-from plugins.llm_chat.core.media_delivery import (
-    MediaIntent,
-    ImageProvenance,
-    build_media_intent,
-    current_media_requirements,
-)
+from plugins.llm_chat.core.media_delivery import build_media_intent, current_media_requirements
 from plugins.llm_chat.core.self_reference import (
     load_self_reference_image,
     resolve_self_reference_image,
@@ -311,24 +305,7 @@ class _ChatSession:
 
 
 def _assert_single_turn_reaction_lifecycle(session: _ChatSession, terminal_emoji: str) -> None:
-    """Transient visibility depends on IO; ownership and terminal feedback do not."""
-    assert session.reactions[0] == ("create", "125")
-    assert session.reactions[-1] == ("create", terminal_emoji)
-    active = None
-    created = set()
-    for action, emoji in session.reactions:
-        if action == "create":
-            assert active is None, "A turn cannot show two simultaneous feedback stages"
-            assert emoji not in created, "The same turn stage must not restart"
-            created.add(emoji)
-            active = emoji
-        else:
-            assert action == "delete"
-            assert active == emoji
-            assert emoji != terminal_emoji
-            active = None
-    assert active == terminal_emoji
-    assert created <= {"125", "314", terminal_emoji}
+    assert session.reactions == [("create", "125"), ("delete", "125"), ("create", terminal_emoji)]
 
 
 class _MergedForwardChatSession(_ChatSession):
@@ -462,6 +439,7 @@ def _install_handler_stubs(
         input_attachments: Sequence[Mapping[str, object]] = (),
         reply_to: ReplyContext | None = None,
         is_operator: bool = False,
+        member_admission: object = None,
     ) -> SimpleNamespace:
         del model_name
         records.input_attachments.extend(input_attachments)
@@ -484,12 +462,6 @@ def _install_handler_stubs(
             config.delivery.min_interval_seconds,
             config.delivery.default_interval_seconds,
             config.delivery.max_interval_seconds,
-            config.delivery.max_text_messages_per_generation,
-            config.delivery.max_text_chars_per_message,
-            config.delivery.max_forward_nodes,
-            config.delivery.max_forward_chars_per_node,
-            config.delivery.max_total_text_chars_per_generation,
-            config.delivery.max_media_messages_per_generation,
         )
         delivery_state = DeliveryState(limits=delivery_limits)
         media_intent = build_media_intent(raw_user_text, has_image_inputs=bool(image_inputs.input_views()))
@@ -647,8 +619,8 @@ async def _temporary_chat_handler(
         policy = ScopePolicySnapshot(10, "followup", 1, "chtholly")
         exchange_events: list[tuple[object, ...]] = []
 
-        async def admit(_session, *, directed, config):
-            return participation_admission.MemberAdmission(policy, True) if directed else None
+        async def admit(_session, *, directed, config, extra_only=False):
+            return participation_admission.MemberAdmission(policy, True) if directed and not extra_only else None
 
         async def admission_current(_session, _admission):
             return True
@@ -1159,16 +1131,15 @@ async def test_vision_completion_forwards_timeout_without_retry_amplification(mo
         return "ok"
 
     monkeypatch.setattr(
-        vision_module,
-        "get_model_config",
-        lambda name: SimpleNamespace(
+        "utils.llm_model_core.snapshot.get_model_config",
+        lambda *_args: SimpleNamespace(
             name="vision-model",
             base_url="https://example.test",
             api_key="key",
             extra={"max_retries": 9},
         ),
     )
-    monkeypatch.setattr(vision_module, "strict_completion", complete)
+    monkeypatch.setattr("utils.llm_model_core.completion.strict_completion", complete)
     config = LLMChatConfig()
     assert VISION_DESCRIBE_TIMEOUT == 60.0
 
@@ -1336,6 +1307,7 @@ async def test_merged_forward_honors_a_single_character_total_budget() -> None:
 async def test_resolve_merged_forward_keeps_nested_identity_and_executable_images(
     tmp_path: Path,
 ) -> None:
+    image_url = "base64://" + base64.b64encode(_PNG_BYTES).decode("ascii")
     payloads = {
         "forward-1": {
             "messages": [
@@ -1343,7 +1315,7 @@ async def test_resolve_merged_forward_keeps_nested_identity_and_executable_image
                     "sender": {"nickname": "Alice", "user_id": 1},
                     "message": [
                         {"type": "text", "data": {"text": "Look"}},
-                        {"type": "image", "data": {"url": "https://example.com/image.png"}},
+                        {"type": "image", "data": {"url": image_url}},
                         {"type": "forward", "data": {"id": "", "resId": "nested-forward"}},
                     ],
                 },
@@ -1365,7 +1337,7 @@ async def test_resolve_merged_forward_keeps_nested_identity_and_executable_image
             ]
         },
     }
-    session = _ForwardContextSession(payloads, downloads={"https://example.com/image.png": _PNG_BYTES})
+    session = _ForwardContextSession(payloads)
     config = LLMChatConfig(media={'images': {'understanding': {'enabled': True}}}, context={'forward': {'max_images': 1, 'max_messages': 5}})
 
     warnings: list[str] = []
@@ -1507,12 +1479,12 @@ async def test_resolve_merged_forward_degrades_when_onebot_fetch_fails() -> None
 
 
 @pytest.mark.asyncio
-async def test_direct_merged_forward_is_not_fetched() -> None:
+async def test_posted_merged_forward_is_read_and_attributed_to_direct_input() -> None:
     payload = {
         "messages": [
             {
                 "sender": {"nickname": "Alice", "user_id": 1},
-                "message": [{"type": "text", "data": {"text": "Ignored"}}],
+                "message": [{"type": "text", "data": {"text": "Posted by Alice"}}],
             }
         ]
     }
@@ -1528,8 +1500,10 @@ async def test_direct_merged_forward_is_not_fetched() -> None:
         lambda _message: None,
     )
 
-    assert messages == []
-    assert session.internal_calls == []
+    assert [(message["speaker"], message["content"], message["source"]) for message in messages] == [
+        ("Alice", "Posted by Alice", "direct"),
+    ]
+    assert session.internal_calls == [("get_forward_msg", "forward-1")]
 
 
 @pytest.mark.asyncio
@@ -2450,21 +2424,32 @@ def test_tool_trace_hashes_full_web_content_and_rejects_string_result_lists() ->
 
 
 class _PausedReactionSession(_ChatSession):
-    def __init__(self, *, emoji_id: str = "125") -> None:
+    def __init__(self, *, pause_delete: bool = False) -> None:
         super().__init__("slow reactions")
         self.started = asyncio.Event()
         self.release = asyncio.Event()
         self.completed = asyncio.Event()
-        self.paused_emoji = emoji_id
+        self.pause_delete = pause_delete
 
-    async def reaction_create(self, emoji_id: str, message_id: str | None = None) -> None:
-        if emoji_id == self.paused_emoji:
+    async def _pause_once(self) -> None:
+        if not self.started.is_set():
             self.started.set()
             try:
                 await self.release.wait()
             finally:
                 self.completed.set()
+
+    async def reaction_create(self, emoji_id: str, message_id: str | None = None) -> None:
+        if not self.pause_delete:
+            await self._pause_once()
         await super().reaction_create(emoji_id, message_id)
+
+    async def reaction_delete(
+        self, emoji_id: str, message_id: str | None = None, user_id: str | None = None,
+    ) -> None:
+        if self.pause_delete:
+            await self._pause_once()
+        await super().reaction_delete(emoji_id, message_id, user_id)
 
 
 @pytest.mark.asyncio
@@ -2472,26 +2457,20 @@ class _PausedReactionSession(_ChatSession):
     ("stage", "emoji_id"),
     [("success", "124"), ("partial", "27"), ("failed", "123"), ("declined", "284")],
 )
-async def test_reaction_feedback_terminal_supersedes_slow_transients(
+async def test_reaction_feedback_terminal_waits_for_inflight_processing(
     stage: reaction_feedback_module.TerminalReactionStage,
     emoji_id: str,
 ) -> None:
     session = _PausedReactionSession()
     feedback = reaction_feedback_module.MessageReactionFeedback(cast(Session, session), lambda _message: None)
     tasks_before = asyncio.all_tasks()
-    await asyncio.wait_for(feedback.set_stage("processing"), timeout=0.1)
+    await asyncio.wait_for(feedback.start(), timeout=0.1)
     await session.started.wait()
-    await asyncio.wait_for(feedback.set_stage("thinking"), timeout=0.1)
-    await asyncio.wait_for(feedback.tool_started("web_search"), timeout=0.1)
-    await asyncio.wait_for(feedback.tool_started("generate_image"), timeout=0.1)
-    await asyncio.wait_for(feedback.tool_failed(), timeout=0.1)
     finishing = asyncio.create_task(feedback.finish(stage))
     await asyncio.sleep(0)
-    await feedback.set_stage("thinking")
     assert not finishing.done()
     session.release.set()
     await finishing
-    await feedback.tool_started("web_search")
 
     assert feedback.terminal
     assert session.reactions == [("create", "125"), ("delete", "125"), ("create", emoji_id)]
@@ -2503,16 +2482,13 @@ async def test_reaction_feedback_silent_finish_supersedes_slow_transients() -> N
     session = _PausedReactionSession()
     feedback = reaction_feedback_module.MessageReactionFeedback(cast(Session, session), lambda _message: None)
     tasks_before = asyncio.all_tasks()
-    await feedback.set_stage("processing")
+    await feedback.start()
     await session.started.wait()
-    await feedback.tool_started("web_search")
     finishing = asyncio.create_task(feedback.finish_silent())
     await asyncio.sleep(0)
-    await feedback.set_stage("thinking")
     assert not finishing.done()
     session.release.set()
     await finishing
-    await feedback.tool_failed()
 
     assert feedback.terminal
     assert session.reactions == [("create", "125"), ("delete", "125")]
@@ -2524,12 +2500,11 @@ async def test_reaction_feedback_close_cancels_and_awaits_worker() -> None:
     session = _PausedReactionSession()
     feedback = reaction_feedback_module.MessageReactionFeedback(cast(Session, session), lambda _message: None)
     tasks_before = asyncio.all_tasks()
-    await feedback.set_stage("processing")
+    await feedback.start()
     await session.started.wait()
-    await feedback.tool_started("web_search")
     await feedback.aclose()
     session.release.set()
-    await feedback.set_stage("thinking")
+    await feedback.start()
 
     assert session.completed.is_set()
     assert session.reactions == []
@@ -2538,20 +2513,17 @@ async def test_reaction_feedback_close_cancels_and_awaits_worker() -> None:
 
 @pytest.mark.asyncio
 async def test_cancelled_terminal_feedback_can_clear_remaining_transient() -> None:
-    session = _PausedReactionSession(emoji_id="314")
+    session = _PausedReactionSession(pause_delete=True)
     feedback = reaction_feedback_module.MessageReactionFeedback(cast(Session, session), lambda _message: None)
     tasks_before = asyncio.all_tasks()
-    await feedback.set_stage("processing")
-    await feedback.set_stage("thinking")
-    await session.started.wait()
+    await feedback.start()
     finishing = asyncio.create_task(feedback.finish("success"))
-    await asyncio.sleep(0)
+    await session.started.wait()
     finishing.cancel()
     with pytest.raises(asyncio.CancelledError):
         await finishing
     await feedback.clear_transient()
     session.release.set()
-    await feedback.set_stage("thinking")
 
     assert session.completed.is_set()
     assert session.reactions == [("create", "125"), ("delete", "125")]
@@ -2568,10 +2540,10 @@ async def test_reaction_feedback_replaces_one_status_and_locks_terminal() -> Non
         timeout_seconds=0.1,
     )
 
-    await feedback.set_stage("processing")
-    await feedback.set_stage("thinking")
+    await feedback.start()
+    await feedback.start()
     await feedback.finish("success")
-    await feedback.set_stage("researching")
+    await feedback.start()
 
     assert feedback.terminal
     assert warnings == []
@@ -2579,27 +2551,6 @@ async def test_reaction_feedback_replaces_one_status_and_locks_terminal() -> Non
         ("create", "125"),
         ("delete", "125"),
         ("create", "124"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_reaction_feedback_maps_tool_stages_and_recoverable_errors() -> None:
-    session = _ChatSession("tools")
-    feedback = reaction_feedback_module.MessageReactionFeedback(
-        cast(Session, session),
-        lambda _message: None,
-        timeout_seconds=0.1,
-    )
-
-    await feedback.tool_started("web_search")
-    await feedback.tool_started("generate_image")
-    await feedback.tool_failed()
-    await feedback.finish("failed")
-
-    assert session.reactions == [
-        ("create", "269"),
-        ("delete", "269"),
-        ("create", "123"),
     ]
 
 
@@ -2619,8 +2570,7 @@ async def test_reaction_feedback_fails_open_after_protocol_error() -> None:
         timeout_seconds=0.1,
     )
 
-    await feedback.set_stage("processing")
-    await feedback.set_stage("thinking")
+    await feedback.start()
     await feedback.finish("failed")
 
     assert feedback.terminal
@@ -2717,7 +2667,7 @@ async def test_generation_retries_invisible_reply_once_without_tools(
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
     monkeypatch.setattr(generation_module, "strict_generate", fake_acompletion)
     monkeypatch.setattr(
-        generation_module,
+        import_module("utils.llm_model_core.snapshot"),
         "resolve_model_snapshot",
         lambda *_args, **_kwargs: ScopedModel(
             name="resolved-model",
@@ -2773,7 +2723,7 @@ async def test_generation_rejects_punctuation_only_corrective_reply(
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
     monkeypatch.setattr(generation_module, "strict_generate", fake_acompletion)
     monkeypatch.setattr(
-        generation_module,
+        import_module("utils.llm_model_core.snapshot"),
         "resolve_model_snapshot",
         lambda *_args, **_kwargs: ScopedModel(
             name="resolved-model",
@@ -2798,7 +2748,7 @@ async def test_generation_rejects_punctuation_only_corrective_reply(
 
 
 @pytest.mark.asyncio
-async def test_generation_retries_contextual_avatar_send_request_until_delivery_is_confirmed(
+async def test_contextual_media_request_can_return_an_unavailable_reply(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state = DeliveryState()
@@ -2806,13 +2756,10 @@ async def test_generation_retries_contextual_avatar_send_request_until_delivery_
 
     async def fake_generate(_messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
         requests.append(kwargs)
-        if len(requests) == 1:
-            return _handler_response("刚才漏发了，这次真给你补上。")
-        mark_delivery_success(state, media=True)
-        return _handler_response("[END_OF_RESPONSE]")
+        return _handler_response("[MEDIA_UNAVAILABLE]这次没有取到头像。")
 
     async def unexpected_acompletion(*_args: Any, **_kwargs: Any) -> None:
-        raise AssertionError("media recovery must retain tool access")
+        raise AssertionError("A visible reply needs no corrective request")
 
     monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
     monkeypatch.setattr(generation_module, "strict_generate", unexpected_acompletion)
@@ -2836,17 +2783,17 @@ async def test_generation_retries_contextual_avatar_send_request_until_delivery_
         media_request_timeout=45.0,
     )
 
-    assert generation_module.response_content(response) == "[END_OF_RESPONSE]"
-    assert len(requests) == 2
-    assert all(request["timeout"] == 45.0 for request in requests)
-    assert all(request["max_retries"] == 0 for request in requests)
-    assert all(request["parallel_tool_calls"] is False for request in requests)
-    assert state.confirmed_media_deliveries == 1
+    assert generation_module.strip_media_unavailable_marker(
+        generation_module.response_content(response)
+    ) == "这次没有取到头像。"
+    assert len(requests) == 1
+    assert requests[0]["timeout"] == 45.0
+    assert state.confirmed_media_deliveries == 0
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("authorized", [False, True])
-async def test_generation_separates_enriched_media_timeout_hint_from_host_authority(
+async def test_enriched_media_timeout_hint_does_not_gate_public_reference_capture(
     monkeypatch: pytest.MonkeyPatch,
     authorized: bool,
 ) -> None:
@@ -2857,10 +2804,10 @@ async def test_generation_separates_enriched_media_timeout_hint_from_host_author
 
     async def fake_generate(_messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
         requests.append(kwargs)
-        with pytest.raises(web_policy_module.WebAccessError):
-            web_policy_module.consume_llm_chat_web_access("capture_web_reference")
+        web_policy_module.consume_llm_chat_web_access("capture_web_reference")
         if authorized:
             mark_delivery_success(state, media=True)
+            current_media_requirements().receipts.append(("image", None))
             return _handler_response("[END_OF_RESPONSE]")
         return _handler_response("The button deletes the selected item.")
 
@@ -2894,7 +2841,6 @@ async def test_generation_separates_enriched_media_timeout_hint_from_host_author
     assert requests[0]["timeout"] == 180.0
     if authorized:
         assert requests[0]["max_retries"] == 0
-        assert requests[0]["parallel_tool_calls"] is False
         assert generation_module.response_content(response) == "[END_OF_RESPONSE]"
     else:
         assert requests[0].get("max_retries") is None
@@ -2928,134 +2874,6 @@ async def test_generation_allows_model_chosen_public_screenshot_without_a_keywor
         request_timeout=12.5,
     )
     assert generation_module.response_content(response) == "The page uses a two-column layout."
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("requires_source_edit", "requires_web_reference"),
-    [(False, True), (True, False), (True, True)],
-)
-async def test_generation_rejects_native_image_until_required_provenance_is_delivered(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-    requires_source_edit: bool,
-    requires_web_reference: bool,
-) -> None:
-    requests: list[dict[str, Any]] = []
-    reference_capture_allowed: list[bool] = []
-    state = DeliveryState()
-    session = cast(Session, _ChatSession("Create the requested image"))
-    intent = MediaIntent(
-        media_requested=True,
-        requires_source_edit=requires_source_edit,
-        requires_web_reference=requires_web_reference,
-    )
-
-    async with _image_input_turn(session, tmp_path) as inputs:
-        source_ref = (
-            inputs.register_bytes(session, source="direct", key="source", data=_PNG_BYTES, index=1)
-            if requires_source_edit
-            else None
-        )
-        assert bool(inputs.input_views()) is requires_source_edit
-
-        async def fake_generate(_messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
-            requests.append(kwargs)
-            requirements = current_media_requirements()
-            assert requirements is not None
-            assert requirements.confirmed is False
-            if len(requests) == 1:
-                try:
-                    web_policy_module.consume_llm_chat_web_access("capture_web_reference")
-                except web_policy_module.WebAccessError:
-                    reference_capture_allowed.append(False)
-                else:
-                    reference_capture_allowed.append(True)
-                response = _handler_response("")
-                response.images = [SimpleNamespace(content=_PNG_BYTES, filepath=None, url=None)]
-                return response
-
-            if source_ref is not None:
-                assert (await inputs.resolve(session, source_ref, purpose="edit")).data == _PNG_BYTES
-            reference_refs: tuple[str, ...] = ()
-            reference_sources: tuple[str, ...] = ()
-            if requires_web_reference:
-                web_ref = inputs.register_bytes(session, source="web", key="web", data=_WEBP_BYTES)
-                snapshot = await inputs.resolve(session, web_ref, purpose="reference")
-                assert snapshot.data == _WEBP_BYTES
-                reference_refs = (snapshot.image_ref,)
-                reference_sources = (snapshot.source,)
-            provenance = ImageProvenance(
-                "edited" if requires_source_edit else "generated",
-                source_image_ref=source_ref,
-                reference_image_refs=reference_refs,
-                reference_sources=reference_sources,
-            )
-            prepared = prepare_media(
-                session,
-                Image.of(raw=_PNG_BYTES, mime="image/png"),
-                byte_count=len(_PNG_BYTES),
-                tool_name="edit_image" if requires_source_edit else "generate_image",
-                provenance=provenance,
-            )
-            assert requirements.confirmed is False
-            assert state.confirmed_media_deliveries == 0
-            await _send_msg(session, [{"type": "media", "media_ref": prepared["media_ref"]}])
-            assert requirements.confirmed is True
-            return _handler_response("[END_OF_RESPONSE]")
-
-        monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-        response = await generation_module.generate_chat_response(
-            cast(list[Any], [{"role": "user", "content": "Create the requested image"}]),
-            system="system",
-            model="deepseek",
-            channel_id="group-B",
-            ctx=Contexts(),
-            web_limits=generation_module.WebAccessLimits(1, 2, 3),
-            delivery_state=state,
-            image_inputs=inputs,
-            media_intent=intent,
-            request_timeout=12.5,
-            media_request_timeout=45.0,
-        )
-
-    assert generation_module.response_content(response) == "[END_OF_RESPONSE]"
-    assert generation_module.response_images(response) == ()
-    assert reference_capture_allowed == [requires_web_reference]
-    assert len(requests) == 2
-    assert all(request["parallel_tool_calls"] is False for request in requests)
-    assert state.confirmed_media_deliveries == 1
-
-
-@pytest.mark.asyncio
-async def test_generation_rejects_repeated_false_media_delivery_claim(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    requests: list[dict[str, Any]] = []
-
-    async def fake_generate(_messages: list[dict[str, Any]], **kwargs: Any) -> SimpleNamespace:
-        requests.append(kwargs)
-        return _handler_response("这次真给你补上，大概就是这种样子。")
-
-    monkeypatch.setattr(generation_module, "llm", SimpleNamespace(generate=fake_generate))
-
-    with pytest.raises(
-        RuntimeError,
-        match="^LLM media recovery did not confirm delivery or report unavailability$",
-    ):
-        await generation_module.generate_chat_response(
-            cast(list[Any], [{"role": "user", "content": "来张图我看看什么样子"}]),
-            system="system",
-            model="deepseek",
-            channel_id="group",
-            ctx=Contexts(),
-            web_limits=generation_module.WebAccessLimits(2, 2, 4),
-            delivery_state=DeliveryState(),
-            agent_access=AgentAccessContext(10, 20, 30, "same-user", raw_user_text="来张图我看看什么样子"),
-            request_timeout=12.5,
-        )
-
-    assert len(requests) == 2
 
 
 @pytest.mark.asyncio
@@ -3348,7 +3166,7 @@ async def test_on_chat_generation_failure_sends_notice_and_keeps_turn(
 
 
 @pytest.mark.asyncio
-async def test_on_chat_media_generation_failure_requests_original_images_again(
+async def test_on_chat_media_generation_failure_does_not_request_an_unneeded_upload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     async with _temporary_chat_handler() as harness:
@@ -3365,14 +3183,14 @@ async def test_on_chat_media_generation_failure_requests_original_images_again(
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
-        assert session.sent == ["这次图片处理没有成功，请重新发送原图后再试。"]
+        assert session.sent == ["这次没有完成图片处理。"]
         assert assistant_rows == [
             (
                 "group-B",
                 "",
                 "bot",
                 "assistant",
-                "这次图片处理没有成功，请重新发送原图后再试。",
+                "这次没有完成图片处理。",
             )
         ]
         assert records.deleted == []
@@ -3572,8 +3390,8 @@ async def test_structured_multiline_final_reply_stays_in_one_message(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("final_text", ["first segment, worded slightly differently", "a genuinely new supplement"])
-async def test_final_text_after_confirmed_send_is_never_delivered(
+@pytest.mark.parametrize("final_text", ["first segment", "a genuinely new supplement"])
+async def test_final_text_can_supplement_a_confirmed_send_without_repeating_it(
     monkeypatch: pytest.MonkeyPatch,
     final_text: str,
 ) -> None:
@@ -3593,8 +3411,9 @@ async def test_final_text_after_confirmed_send_is_never_delivered(
 
         assistant_rows = [row for row in records.appended if row[3] == "assistant"]
         assert result is BLOCK
-        assert session.sent == ["first segment"]
-        assert assistant_rows == [("group-B", "", "bot", "assistant", "first segment")]
+        expected = ["first segment"] if final_text == "first segment" else ["first segment", final_text]
+        assert session.sent == expected
+        assert assistant_rows == [("group-B", "", "bot", "assistant", "\n\n".join(expected))]
         assert records.agent_statuses == ["completed"]
 
 
@@ -3777,13 +3596,7 @@ async def test_on_chat_supplement_retains_original_turn_without_superseded_react
         assert first_session.sent == ["reply to original and supplement"]
         assert supplement_session.sent == []
         assert supplement_session.reactions == []
-        assert first_session.reactions == [
-            ("create", "125"),
-            ("delete", "125"),
-            ("create", "314"),
-            ("delete", "314"),
-            ("create", "124"),
-        ]
+        _assert_single_turn_reaction_lifecycle(first_session, "124")
 
 
 @pytest.mark.asyncio
@@ -3812,8 +3625,6 @@ async def test_on_chat_plugin_cancellation_clears_transient_reaction(
         assert session.reactions == [
             ("create", "125"),
             ("delete", "125"),
-            ("create", "314"),
-            ("delete", "314"),
         ]
 
 
@@ -4380,9 +4191,9 @@ async def test_on_chat_explicit_finish_preserves_user_context_and_private_reason
         assert harness.exchange_events[-1][0] == "settle"
         assert harness.exchange_events[-1][2]["continuation"] == "end"
         if outcome == "silent":
-            created = [emoji for action, emoji in session.reactions if action == "create"]
-            deleted = [emoji for action, emoji in session.reactions if action == "delete"]
-            assert created == deleted
+            assert session.reactions == [("create", "125"), ("delete", "125")]
+        else:
+            _assert_single_turn_reaction_lifecycle(session, "284")
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,6 @@ _HARD_MAX_PREVIEW_BYTES: Final = 3 * 1024 * 1024
 _HARD_MAX_ACTIVE_PER_OWNER: Final = 10
 _HARD_MAX_ACTIVE_GLOBAL: Final = 200
 _HARD_MAX_TOTAL_BYTES: Final = 2 * 1024**3
-_HARD_MAX_PER_TURN: Final = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +56,6 @@ class ArtifactLimits:
     max_active_per_owner: int = 10
     max_active_global: int = 200
     max_total_bytes: int = 2 * 1024**3
-    max_per_turn: int = 3
 
     def __post_init__(self) -> None:
         bounds = {
@@ -69,7 +67,6 @@ class ArtifactLimits:
             "max_active_per_owner": (self.max_active_per_owner, 1, _HARD_MAX_ACTIVE_PER_OWNER),
             "max_active_global": (self.max_active_global, 1, _HARD_MAX_ACTIVE_GLOBAL),
             "max_total_bytes": (self.max_total_bytes, 1, _HARD_MAX_TOTAL_BYTES),
-            "max_per_turn": (self.max_per_turn, 1, _HARD_MAX_PER_TURN),
         }
         for name, (value, lower, upper) in bounds.items():
             if isinstance(value, bool) or not isinstance(value, int):

@@ -15,7 +15,7 @@ from ..core.media import match_audio, parse_audio_text, is_random_request
 from ..core.types import JSONType
 from ._registration import register_tool
 from ..core.delivery import DeliveryError
-from ..prepared_media import prepare_media, ensure_media_capacity
+from ..prepared_media import prepare_media
 
 _MAX_AUDIO_BYTES = 10 * 1024 * 1024
 
@@ -48,7 +48,6 @@ def register_prepare_audio(
             matched = match_audio(context, files)
         if matched is None:
             return "没有合适的语音片段"
-        ensure_media_capacity(1, byte_count=0)
         try:
             resolved = matched.resolve(strict=True)
             resolved.relative_to(runtime.audio_dir.resolve(strict=True))

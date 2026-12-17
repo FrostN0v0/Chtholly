@@ -35,9 +35,6 @@ class AgentAccessContext:
     session_id: int
     turn_id: int
     user_id: str
-    allow_archived_sessions: bool = False
-    allow_payload_delivery: bool = False
-    allow_context_pin: bool = False
     raw_user_text: str = ""
     is_operator: bool = False
     context_read_grants: tuple[ContextReadGrant, ...] = ()
@@ -102,7 +99,7 @@ def agent_access_scope(context: AgentAccessContext) -> Iterator[None]:
 
 def current_agent_access() -> AgentAccessContext | None:
     original = _ACTIVE_AGENT_CONTEXT.get()
-    if original is None:
+    if original is None or not current_agent_access_is_live():
         return None
     from .steering import current_steering
 

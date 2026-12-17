@@ -12,8 +12,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .models import AgentTurn, AgentEvent, ContextSession
 from .core.image_origin import safe_image_prompt
-from .session_reading import _field_path, reading_input_display
+from .session_reading import _field_path, contribution_payload, reading_input_display
 from .session_inspection import _nested_user_content_expr
+from .session_steering_reading import is_group_contribution, paired_receipt, steer_receipts
 
 _MODEL = ("model_request", "model_response")
 _TOOL = ("assistant_tool_call", "tool_result")
@@ -123,12 +124,31 @@ async def _input_display(db: AsyncSession, request: AgentEvent) -> dict[str, obj
         "input_format", "plain_preview", "content", func.substr(excerpt, 1, 2400),
         "speaker", func.substr(author, 1, 160), "text_truncated", func.json("true"),
     ))
-    rows = (await db.scalars(select(selected).where(
+    rows = (await db.execute(select(
+        AgentEvent.event_type, AgentEvent.sequence,
+        func.json_extract(payload, "$.steer_sequence"),
+        case((is_group_contribution(), contribution_payload(payload)), else_=selected),
+    ).where(
         AgentEvent.turn_id == request.turn_id, AgentEvent.sequence <= request.sequence,
-        AgentEvent.event_type == "user_input",
+        (AgentEvent.event_type == "user_input") | is_group_contribution(),
     ).order_by(AgentEvent.sequence.desc()).limit(_INPUTS + 1))).all()
-    values = (json.loads(row) for row in reversed(rows[:_INPUTS]))
-    display, _ = reading_input_display(value for value in values if isinstance(value, dict))
+    window = rows[:_INPUTS]
+    receipts = await steer_receipts(db, [request.turn_id]) if any(
+        type(steer_sequence) is int and steer_sequence >= 2 for _, _, steer_sequence, _ in window
+    ) else {}
+    values = []
+    for kind, sequence, steer_sequence, raw in reversed(window):
+        value = json.loads(raw)
+        if not isinstance(value, dict):
+            continue
+        group = kind == "group_contribution"
+        receipt = paired_receipt(receipts, request.turn_id, steer_sequence, sequence, group=group)
+        if (receipt is not None and receipt.restricted) or (group and receipt is None):
+            continue
+        if group:
+            value["contribution"] = True
+        values.append(value)
+    display, _ = reading_input_display(values)
     if len(rows) > _INPUTS:
         display["truncated"] = True
     return display

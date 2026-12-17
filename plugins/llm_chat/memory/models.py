@@ -2,7 +2,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import Index, Text
+from sqlalchemy import Index, LargeBinary, Text
 from entari_plugin_database import Base, Mapped, mapped_column
 
 
@@ -47,4 +47,27 @@ class MemoryProvenance(Base):
     support_json: Mapped[str] = mapped_column(Text, default="[]")
 
 
-OWNED_TABLES = (MemoryOwner.__table__, MemoryEvidence.__table__, MemoryProvenance.__table__)
+class RelationshipObservation(Base):
+    """One bounded interaction signal tied to a single exact native input version."""
+
+    __tablename__ = "chat_rapport_observations"
+    __table_args__ = (
+        Index("ix_chat_rapport_member", "scope_id", "member_id", "persona_key", "occurred_at"),
+    )
+    message_id: Mapped[int] = mapped_column(primary_key=True)
+    axis: Mapped[str] = mapped_column(primary_key=True)
+    version_id: Mapped[int]
+    turn_id: Mapped[int]
+    scope_id: Mapped[int]
+    member_id: Mapped[str]
+    persona_key: Mapped[str]
+    occurred_at: Mapped[str] = mapped_column(index=True)
+    fingerprint: Mapped[bytes] = mapped_column(LargeBinary)
+    value: Mapped[int]
+    knowledge_id: Mapped[int | None] = mapped_column(default=None, index=True)
+    knowledge_revision: Mapped[int | None] = mapped_column(default=None)
+
+
+OWNED_TABLES = (
+    MemoryOwner.__table__, MemoryEvidence.__table__, MemoryProvenance.__table__, RelationshipObservation.__table__,
+)

@@ -1,7 +1,7 @@
 """Migrate llm_chat nodes; default dry-run, explicit native $files and whole-set rollback.
 
-Retired proactive contact/review and Decisions settings are removed. An old
-ambient default becomes directed. Other explicit values and templates are kept.
+Retired proactive contact/review and Decisions settings are removed. Explicit
+participation modes and other retained values and templates are kept.
 
 Examples:
     uv run python scripts/migrate_llm_chat_config.py entari.local.yml
@@ -46,6 +46,7 @@ from utils.llm_chat_config_migration import (
     RETIRED_FLAT_KEYS,
     RETIRED_PARTICIPATION_KEYS,
     RETIRED_REVIEW_KEYS,
+    retired_nested_settings,
 )
 from utils.webui_config_core.file_set import (
     ConfigSetConflict,
@@ -59,7 +60,6 @@ from utils.webui_config_core.file_set import (
     restore_config_set,
     save_config_set,
 )
-from utils.webui_config_core.templates import interpolate_config_values
 from utils.webui_config_core.validation import ConfigValidationError, validate_config
 
 
@@ -142,7 +142,7 @@ def _is_chat(key: str) -> bool:
     return key.lstrip("~?") in {"llm_chat", "plugins.llm_chat"}
 
 
-def migrate_plugin_nodes(plugin: CommentedMap, *, env: Mapping[str, str] | None = None) -> tuple[str, ...]:
+def migrate_plugin_nodes(plugin: CommentedMap) -> tuple[str, ...]:
     """Move retained YAML nodes and remove retired ones without expanding templates."""
     old_keys = [key for key in plugin if key in FLAT_TO_NESTED]
     if any(not isinstance(key, str) or (not key.startswith("$") and key not in _MIGRATABLE_KEYS) for key in plugin):
@@ -186,6 +186,11 @@ def migrate_plugin_nodes(plugin: CommentedMap, *, env: Mapping[str, str] | None 
             plugin.ca.items.pop(key, None)
             del plugin[key]
             changed.append(key)
+    for section, key, path in tuple(retired_nested_settings(plugin)):
+        if isinstance(section, CommentedMap):
+            section.ca.items.pop(key, None)
+            del section[key]
+            changed.append(path)
     participation = plugin.get("participation")
     if isinstance(participation, CommentedMap):
         for key in tuple(participation):
@@ -193,10 +198,6 @@ def migrate_plugin_nodes(plugin: CommentedMap, *, env: Mapping[str, str] | None 
                 participation.ca.items.pop(key, None)
                 del participation[key]
                 changed.append(f"participation.{key}")
-        mode = participation.get("default_mode")
-        if isinstance(mode, str) and interpolate_config_values(mode, env or {}) == "ambient":
-            participation["default_mode"] = "directed"
-            changed.append("participation.default_mode")
     return tuple(changed)
 
 
@@ -300,7 +301,7 @@ def prepare_migration(
         if isinstance(key, str) and _is_chat(key):
             if not isinstance(plugin, CommentedMap):
                 raise MigrationError("llm_chat configuration must be an object")
-            keys = migrate_plugin_nodes(plugin, env=environment)
+            keys = migrate_plugin_nodes(plugin)
             if keys:
                 changed.add(before.root)
                 moved.extend(keys)
@@ -309,7 +310,7 @@ def prepare_migration(
             continue
         document = _load(before.files[source].content, source)
         documents[source] = document
-        keys = migrate_plugin_nodes(document, env=environment)
+        keys = migrate_plugin_nodes(document)
         if keys:
             changed.add(source)
             moved.extend(keys)

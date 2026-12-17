@@ -203,7 +203,6 @@ async def test_agent_event_rebuild_preserves_tool_pair_and_externalizes_large_so
             context_session.id,
             turn.id,
             "alice",
-            allow_payload_delivery=True,
         ),
         execution_ref=call.execution_ref,
         path="arguments.html",
@@ -388,7 +387,7 @@ async def test_session_rollover_reasons_and_hard_reset_preserve_audit(
 
 
 @pytest.mark.asyncio
-async def test_history_query_enforces_scope_archive_payload_and_pin_authorization(
+async def test_history_queries_allow_own_archive_reads_and_pins_without_keywords(
     agent_store: SimpleNamespace,
 ) -> None:
     scope, first = await _scope_and_session()
@@ -422,37 +421,25 @@ async def test_history_query_enforces_scope_archive_payload_and_pin_authorizatio
     user_event = (await agent_events.load_turn_events(turn.id))[0]
     second = await session_manager.rollover_session(scope, first, _baseline(), reason="manual_new", carry_handoff=False)
 
-    denied = AgentAccessContext(scope.id, second.id, 999, "alice")
-    with pytest.raises(agent_query.AgentQueryError, match="Archived session access"):
-        await agent_query.list_sessions_payload(denied, limit=10)
-
-    archive_access = AgentAccessContext(
-        scope.id,
-        second.id,
-        999,
-        "alice",
-        allow_archived_sessions=True,
+    resumed_turn = await session_manager.start_turn(
+        second, trigger_message_id="resume", user_id="alice", user_name="Alice",
+        conversation_user_id=None, fresh_context=False,
     )
-    listed = await agent_query.list_sessions_payload(archive_access, limit=10)
-    sessions = cast(list[dict[str, object]], listed["sessions"])
-    assert [item["session_ref"] for item in sessions] == [second.session_ref, first.session_ref]
-    with pytest.raises(agent_query.AgentQueryError, match="Stored payload access"):
-        await agent_query.read_event_payload(
-            archive_access,
-            event_ref=event.event_ref,
-            path="content",
-            max_chars=1000,
-        )
-
-    full_access = AgentAccessContext(
-        scope.id,
-        second.id,
-        999,
-        "alice",
-        allow_archived_sessions=True,
-        allow_payload_delivery=True,
-        allow_context_pin=True,
-    )
+    full_access = AgentAccessContext(scope.id, second.id, resumed_turn.id, "alice", trigger_kind="question_answer")
+    newest = await agent_query.list_sessions_payload(full_access, limit=1)
+    assert [item["session_ref"] for item in cast(list[dict[str, object]], newest["sessions"])] == [second.session_ref]
+    older = await agent_query.list_sessions_payload(full_access, limit=1, before_session_ref=str(newest["next_session_ref"]))
+    assert [item["session_ref"] for item in cast(list[dict[str, object]], older["sessions"])] == [first.session_ref]
+    assert not older["next_session_ref"]
+    other = AgentAccessContext(scope.id, second.id, 999, "bob")
+    other_sessions = cast(list[dict[str, object]], (await agent_query.list_sessions_payload(other, limit=10))["sessions"])
+    assert first.session_ref not in {item["session_ref"] for item in other_sessions}
+    with pytest.raises(agent_query.AgentQueryError):
+        await agent_query.read_session_handoff_payload(other, first.session_ref)
+    with pytest.raises(agent_query.AgentQueryError):
+        await agent_query.read_event_payload(other, event_ref=event.event_ref, path="content", max_chars=1000)
+    with pytest.raises(agent_query.AgentQueryError):
+        await agent_query.pin_context_payload(other, event_ref=event.event_ref, label="Another participant's work")
     payload = await agent_query.read_event_payload(
         full_access,
         event_ref=event.event_ref,
@@ -474,6 +461,7 @@ async def test_history_query_enforces_scope_archive_payload_and_pin_authorizatio
     )
     assert pinned["pinned"] is True
     assert (await session_manager.load_scope_anchors(scope.id))[0][1].event_ref == event.event_ref
+    assert not await session_manager.load_scope_anchors(scope.id, model_visible_only=True, user_id="bob")
 
 
 @pytest.mark.asyncio
@@ -595,12 +583,10 @@ async def test_handoff_failure_uses_structured_evidence_linked_fallback(
     await agent_events.persist_agent_events(turn.id, recorder.events)
     await session_manager.finish_turn(turn.id, status="completed", final_text="The first draft is ready")
 
-    monkeypatch.setattr(session_handoff, "get_model_config", lambda *_args: SimpleNamespace(name="test"))
-
     async def fail_completion(*_args: object, **_kwargs: object) -> str:
         raise RuntimeError("handoff unavailable")
 
-    monkeypatch.setattr(session_handoff, "strict_completion", fail_completion)
+    monkeypatch.setattr(session_handoff, "routed_completion", fail_completion)
     raw = await session_handoff.generate_session_handoff(
         context_session,
         scope=scope,
@@ -649,10 +635,6 @@ def test_baseline_and_latest_user_authorization_intents_are_deterministic() -> N
     )
     assert first.tool_schema_hash != second.tool_schema_hash
     assert context_builder.requests_fresh_context("别管之前，重新回答") is True
-    assert context_builder.requests_archived_context("上次会话里说了什么") is True
-    assert context_builder.requests_tool_payload("继续修改刚才那个页面") is True
-    assert context_builder.requests_context_pin("记住这个上下文，后面都按这个") is True
-    assert context_builder.requests_tool_payload("随便聊聊") is False
 
 
 @pytest.mark.asyncio
@@ -674,7 +656,7 @@ async def test_running_turn_exposes_recorded_context_without_replaying_operator_
     event.listen(agent_store.engine.sync_engine, "before_cursor_execute", reject_simulation)
 
 
-    async def memory(*_args: object) -> MemoryContext:
+    async def memory(*_args: object, **_kwargs: object) -> MemoryContext:
         return MemoryContext(
             chat_profile={"preferences": ["偏好简洁回答"]},
             evaluator_profile_facts=[],
@@ -874,7 +856,7 @@ async def test_interleaved_tool_results_remain_paired_without_operator_snapshots
         for item in handoff_source
     )
     access = AgentAccessContext(
-        _scope.id, context_session.id, turn.id, "alice", allow_payload_delivery=True, allow_context_pin=True
+        _scope.id, context_session.id, turn.id, "alice",
     )
     for private_event in await agent_events.load_turn_events(turn.id):
         if private_event.event_type not in {"turn_timing", "message_delivery"}:
@@ -1067,7 +1049,6 @@ async def test_retired_origins_are_archived_without_entering_model_context(
     assert {grant.event_ref for grant in grants} == {legacy_user_input.event_ref}
     access = AgentAccessContext(
         scope.id, current.id, next_turn.id, "alice",
-        allow_archived_sessions=True, allow_payload_delivery=True, allow_context_pin=True,
     )
     handoff_view = await agent_query.read_session_handoff_payload(access, current.session_ref)
     assert handoff_view["handoff"] == {}

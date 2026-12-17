@@ -526,8 +526,11 @@ async def test_answer_waits_old_task_and_cannot_absorb_new_ordinary_input() -> N
         persona_key="alpha",
         persona_hash="alpha",
     )
-    with question_resume_scope(resume):
-        answer = asyncio.create_task(wrapped(_session("answer"), Contexts()))
+    async def deliver_answer():
+        with question_resume_scope(resume):
+            return await wrapped(_session("answer"), Contexts())
+
+    answer = asyncio.create_task(deliver_answer())
     await asyncio.sleep(0)
     assert not started["answer"].is_set()
     assert [entry.session.event.message.id for entry in states["root"].inputs] == ["root"]

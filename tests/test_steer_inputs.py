@@ -31,12 +31,6 @@ from plugins.llm_chat.models import Conversation
 from plugins.llm_chat.persona import store as history_store
 from plugins.llm_chat.identity import ChatIdentity
 from plugins.llm_chat.steering import SteeringState, steering_scope
-from plugins.llm_chat.web.policy import (
-    WebAccessError,
-    WebAccessLimits,
-    llm_chat_web_access_scope,
-    consume_llm_chat_web_access,
-)
 from plugins.llm_chat.chat_context import serialize_user_turn
 from plugins.llm_chat.image_inputs import ImageInputs
 from plugins.llm_chat.agent_context import (
@@ -167,6 +161,8 @@ async def _prepared(root: Session, tmp_path: Path, warnings: list[str]) -> Prepa
         media_intent=build_media_intent(raw),
         media_requested=False,
         speaker_id=derive_speaker_id(scope.scope_ref, "user"),
+        scope_ref=scope.scope_ref,
+        has_task_images=False,
     )
     return cast(PreparedAgentTurn, prepared)
 
@@ -241,8 +237,35 @@ async def test_text_then_mentioned_image_is_one_persisted_task_with_root_tool_ow
     await prepared.image_inputs.aclose()
 
 
+async def test_collaborator_text_is_attributed_but_not_an_owner_request(input_store, tmp_path, monkeypatch):
+    root = _session("画个雪景", "request")
+    other = _session("再加一座桥", "contribution")
+    other.user.id = "bob"
+    prepared = await _prepared(root, tmp_path, [])
+
+    async def identity_for_input(session):
+        return ChatIdentity(session.user.id, "Bob", "bob_ref")
+
+    monkeypatch.setattr(steer_inputs, "resolve_chat_identity", identity_for_input)
+    state = SteeringState(root, Contexts())
+    try:
+        steer_inputs.bind_steer_inputs(state, prepared, LLMChatConfig(), root, model_name=None, warn=pytest.fail)
+        assert not state.receive_contribution(other, Contexts(), target_id="another-topic")
+        assert state.receive_contribution(other, Contexts(), target_id="request")
+        contribution, = await state.drain()
+        data = json.loads(contribution["content"])
+        assert data["group_contribution"] and data["speaker"] == "Bob"
+        assert data["speaker_id"] == derive_speaker_id(prepared.scope_ref, "bob") != prepared.speaker_id
+        assert prepared.agent_access.raw_user_text == "画个雪景"
+        assert [event.payload["speaker"] for event in prepared.agent_events.events
+                if event.event_type == "user_input"] == ["Alice"]
+    finally:
+        await state.aclose()
+        await prepared.image_inputs.aclose()
+
+
 @pytest.mark.asyncio
-async def test_later_negative_changes_live_gate_without_discarding_other_asks(input_store, tmp_path: Path):
+async def test_later_supplement_updates_live_media_intent_and_keeps_turn_ownership(input_store, tmp_path: Path):
     warnings: list[str] = []
     root = _session(
         "\u53d1\u4e00\u5f20\u56fe; \u770b\u4e0a\u6b21\u7684\u65e7\u4f1a\u8bdd; "
@@ -254,7 +277,6 @@ async def test_later_negative_changes_live_gate_without_discarding_other_asks(in
     steer_inputs.bind_steer_inputs(state, prepared, LLMChatConfig(), root, model_name=None, warn=warnings.append)
     original = prepared.agent_access
     with steering_scope(state), agent_access_scope(original), media_intent_scope(prepared.media_intent) as requirements:
-        requirements.confirmed = True
         assert state.receive(
             _session("\u4e0d\u8981\u53d1\u56fe\u7247; \u4e0d\u8981\u53d1\u6e90\u7801", "negative"), Contexts()
         )
@@ -262,15 +284,10 @@ async def test_later_negative_changes_live_gate_without_discarding_other_asks(in
         access = current_agent_access()
         assert access is prepared.agent_access
         assert access is not original
-        assert access.allow_archived_sessions
-        assert access.allow_context_pin
-        assert not access.allow_payload_delivery
         assert not requirements.intent.media_requested
-        assert requirements.confirmed
         assert state.receive(_session("send me an image", "new-action"), Contexts())
         await state.drain()
         assert requirements.intent.media_requested
-        assert not requirements.confirmed
         state.access = replace(prepared.agent_access, turn_id=prepared.agent_access.turn_id + 1)
         assert current_agent_access() is original
         state.access = replace(prepared.agent_access, scope_id=prepared.agent_access.scope_id + 1)
@@ -300,7 +317,6 @@ async def test_quote_or_wrapped_supplement_never_grants_own_request_authority(in
     assert "forwarded_messages" not in quote_payload
     assert len(messages) == 2
     assert not prepared.media_intent.media_requested
-    assert not prepared.agent_access.allow_payload_delivery
     assert "send me an image" not in prepared.agent_access.raw_user_text
     assert "forwarded: send" in prepared.agent_events.events[-1].payload["raw_user_text"]
     await state.aclose()
@@ -368,18 +384,6 @@ async def test_processing_failure_warns_only_error_type_and_records_unapplied_ar
     await prepared.image_inputs.aclose()
 
 
-def test_reference_permission_refresh_keeps_web_counters():
-    with llm_chat_web_access_scope(WebAccessLimits(2, 2, 2), allow_reference_capture=True):
-        consume_llm_chat_web_access("capture_web_reference")
-        steer_inputs.update_llm_chat_web_reference_access(False)
-        with pytest.raises(WebAccessError, match="explicit"):
-            consume_llm_chat_web_access("capture_web_reference")
-        steer_inputs.update_llm_chat_web_reference_access(True)
-        consume_llm_chat_web_access("capture_web_reference")
-        with pytest.raises(WebAccessError, match="budget exhausted"):
-            consume_llm_chat_web_access("web_search")
-
-
 @pytest.mark.asyncio
 async def test_supplement_failed_direct_and_self_reply_preserve_positions_and_raw_authority(
     input_store, tmp_path: Path
@@ -429,7 +433,6 @@ async def test_supplement_failed_direct_and_self_reply_preserve_positions_and_ra
         assert root_ref not in json.dumps(payload)
         assert "host-only-old-message" not in json.dumps(payload)
         assert not prepared.media_intent.media_requested
-        assert not prepared.agent_access.allow_payload_delivery
         assert "send me an image" not in prepared.agent_access.raw_user_text
         async with input_store() as db:
             rows = (await db.execute(select(Conversation).order_by(Conversation.id))).scalars().all()

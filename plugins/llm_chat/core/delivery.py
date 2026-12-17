@@ -1,4 +1,4 @@
-"""Import-safe delivery pacing and budgeting for llm_chat generations."""
+"""Message pacing and receipt tracking for llm_chat generations."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from collections.abc import Mapping, Callable, Iterator, Sequence, Awaitable
 
 from .media import has_meaningful_text, strip_internal_media_records
 from .media_delivery import strip_media_unavailable_marker
-from .prose_linebreaks import prose_layout_error
+from .reply_layout import has_structured_layout
 
 DeliveryMode = Literal["segments"]
 _END_OF_RESPONSE = "[END_OF_RESPONSE]"
@@ -32,24 +32,12 @@ class DeliveryLimits:
     min_interval_seconds: float
     default_interval_seconds: float
     max_interval_seconds: float
-    max_text_messages: int
-    max_text_chars_per_message: int
-    max_forward_nodes: int
-    max_forward_chars_per_node: int
-    max_total_text_chars: int
-    max_media_messages: int
 
 
 DEFAULT_DELIVERY_LIMITS = DeliveryLimits(
     min_interval_seconds=1.1,
     default_interval_seconds=1.2,
     max_interval_seconds=5.0,
-    max_text_messages=5,
-    max_text_chars_per_message=1000,
-    max_forward_nodes=20,
-    max_forward_chars_per_node=2000,
-    max_total_text_chars=12000,
-    max_media_messages=6,
 )
 
 
@@ -92,32 +80,14 @@ def normalize_delivery_limits(
     min_interval_seconds: float,
     default_interval_seconds: float,
     max_interval_seconds: float,
-    max_text_messages: int,
-    max_text_chars_per_message: int,
-    max_forward_nodes: int,
-    max_forward_chars_per_node: int,
-    max_total_text_chars: int,
-    max_media_messages: int,
 ) -> DeliveryLimits:
-    """Build generation delivery limits from the administrator's settings."""
-
-    return DeliveryLimits(
-        min_interval_seconds=min_interval_seconds,
-        default_interval_seconds=default_interval_seconds,
-        max_interval_seconds=max_interval_seconds,
-        max_text_messages=max_text_messages,
-        max_text_chars_per_message=max_text_chars_per_message,
-        max_forward_nodes=max_forward_nodes,
-        max_forward_chars_per_node=max_forward_chars_per_node,
-        max_total_text_chars=max_total_text_chars,
-        max_media_messages=max_media_messages,
-    )
+    return DeliveryLimits(min_interval_seconds, default_interval_seconds, max_interval_seconds)
 
 
 def strip_trailing_end_of_response(text: str) -> str:
     """Remove one or more reserved end markers only from the response tail."""
 
-    return _TRAILING_END_OF_RESPONSE.sub("", text).rstrip()
+    return _TRAILING_END_OF_RESPONSE.sub("", text)
 
 
 def contains_internal_participant_reference(value: object) -> bool:
@@ -167,16 +137,15 @@ def normalize_delivery_text(text: object, *, field: str) -> str:
     if not isinstance(text, str):
         raise DeliveryRejected(f"{field} must be a string")
     normalized = strip_trailing_end_of_response(
-        strip_media_unavailable_marker(strip_internal_media_records(text).strip())
+        strip_media_unavailable_marker(strip_internal_media_records(text))
     )
     normalized = _INTERNAL_PARTICIPANT_REF.sub("该成员", normalized)
     normalized = _INTERNAL_IMAGE_REF.sub("该图片", normalized)
     normalized = _PREPARED_MEDIA_REF.sub("[media]", normalized)
     if not has_meaningful_text(normalized):
         raise DeliveryRejected("Delivery text is empty, punctuation-only, or reserved for internal control")
-    if error := prose_layout_error(normalized):
-        raise DeliveryRejected(error)
-    return normalized
+    trimmed = normalized.strip()
+    return normalized if normalized != trimmed and has_structured_layout(normalized) else trimmed
 
 
 @contextmanager
@@ -205,21 +174,14 @@ def require_llm_chat_delivery() -> DeliveryState:
     return state
 
 
-def _reserve_message_for_state(
-    state: DeliveryState, text: str, *, media_count: int, text_message: bool
+def reserve_message_for_state(
+    state: DeliveryState, text: str, *, media_count: int = 0, text_message: bool = True
 ) -> DeliveryState:
+    """Reserve a single native payload without changing its visible projection."""
     if not isinstance(text, str) or (not has_meaningful_text(text) and media_count == 0):
         raise DeliveryRejected("Message must contain visible text, a mention, emoji, or media")
     if type(media_count) is not int or media_count < 0:
         raise DeliveryRejected("Invalid media segment count")
-    if text_message and state.text_messages >= state.limits.max_text_messages:
-        raise DeliveryRejected("send_msg message budget exhausted")
-    if text_message and len(text) > state.limits.max_text_chars_per_message:
-        raise DeliveryRejected("send_msg exceeds the per-message character limit")
-    if state.text_chars + len(text) > state.limits.max_total_text_chars:
-        raise DeliveryRejected("send_msg exceeds the total character limit")
-    if state.media_messages + media_count > state.limits.max_media_messages:
-        raise DeliveryRejected("Media delivery budget exhausted")
     state.mode = "segments"
     state.text_messages += int(text_message)
     state.text_chars += len(text)
@@ -229,7 +191,7 @@ def _reserve_message_for_state(
 
 def reserve_message(text: str, *, media_count: int = 0, text_message: bool = True) -> DeliveryState:
     """Reserve one complete message atomically without rewriting its ordered projection."""
-    return _reserve_message_for_state(
+    return reserve_message_for_state(
         require_llm_chat_delivery(), text, media_count=media_count, text_message=text_message
     )
 
@@ -243,41 +205,6 @@ def release_unstarted_message(
     state.media_messages -= media_count
     if not state.text_messages and not state.media_messages:
         state.mode = None
-
-
-def reserve_media_messages_for_state(state: DeliveryState, count: int) -> DeliveryState:
-    """Atomically reserve media deliveries for a completed generation state."""
-
-    if type(count) is not int or count < 1:
-        raise DeliveryRejected("Media delivery count must be a positive integer")
-    if state.media_messages + count > state.limits.max_media_messages:
-        raise DeliveryRejected("Media delivery budget exhausted")
-    state.media_messages += count
-    return state
-
-
-def reserve_media_messages(count: int) -> DeliveryState:
-    """Atomically reserve media deliveries regardless of prior text delivery."""
-
-    return reserve_media_messages_for_state(require_llm_chat_delivery(), count)
-
-
-def reserve_media_message() -> DeliveryState:
-    """Reserve one media delivery regardless of prior text delivery."""
-
-    return reserve_media_messages(1)
-
-
-def reserve_final_text_messages(state: DeliveryState, text: object) -> tuple[str, ...]:
-    """Keep one final response as one message; only model tool calls split messages."""
-    return (reserve_final_text(state, text),)
-
-
-def reserve_final_text(state: DeliveryState, text: object) -> str:
-    """Reserve one final supplement using the same budgets as send_msg."""
-    normalized = normalize_delivery_text(text, field="text")
-    _reserve_message_for_state(state, normalized, media_count=0, text_message=True)
-    return normalized
 
 
 def normalize_delivery_delay(delay_seconds: object) -> float | None:

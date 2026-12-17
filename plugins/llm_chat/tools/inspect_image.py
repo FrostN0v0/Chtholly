@@ -13,6 +13,7 @@ from ..perception import PerceptionProvider
 from ..image_inputs import ImageInputError, current_image_inputs
 from ._registration import register_tool
 from ..core.tool_trace import record_tool_evidence
+from ..core.animation import model_image_bytes
 
 
 def register_inspect_image(
@@ -43,7 +44,17 @@ def register_inspect_image(
             "message_context": snapshot.message_context,
         }
         if inputs.supports_image_input:
-            inputs.queue_inspection(snapshot)
+            projected = await model_image_bytes(snapshot.data)
+            if projected is None:
+                record_tool_evidence({"attachments": [inputs.audit_view(image_ref)]})
+                return {
+                    "available": False,
+                    "image_ref": image_ref,
+                    **provenance,
+                    "reason": "invalid_visual_data",
+                    "original_available": True,
+                }
+            inputs.queue_inspection(snapshot, projected=projected)
             record_tool_evidence({"attachments": [inputs.audit_view(image_ref)]})
             return {
                 "available": True,

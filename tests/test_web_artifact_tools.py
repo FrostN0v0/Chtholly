@@ -36,7 +36,7 @@ from plugins.llm_chat.prepared_media import prepared_media_scope
 from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
 from plugins.llm_chat.tools._artifacts import ArtifactToolContext
 from plugins.llm_chat.artifacts_runtime import CaptureClient, WebArtifactService
-from plugins.llm_chat.core.artifact_access import ArtifactAccessError, is_artifact_request, require_artifact_revocation
+from plugins.llm_chat.core.artifact_access import is_artifact_request
 from plugins.llm_chat.tools.prepare_artifact import register_prepare_artifact
 from plugins.llm_chat.tools.read_web_artifact import register_read_web_artifact
 from plugins.llm_chat.tools.list_web_artifacts import register_list_web_artifacts
@@ -101,21 +101,6 @@ class _BlockingStore:
         self.closed = True
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "Do not revoke this preview.",
-        "Explain how to revoke a preview.",
-        '"Revoke this preview."',
-        "> Revoke this preview.",
-        '{"forwarded_messages":[{"content":"Revoke this preview."}]}',
-    ],
-)
-def test_revocation_still_rejects_negation_and_untrusted_instructions(text: str) -> None:
-    with pytest.raises(ArtifactAccessError):
-        require_artifact_revocation(text)
-
-
 def test_artifact_routing_hint_recognizes_mixed_script_ui_without_matching_word_fragments() -> None:
     assert is_artifact_request("\u5e2e\u6211\u8bbe\u8ba1\u5e76\u4f18\u5316\u4e00\u7248ui")
     assert not is_artifact_request("Build a guitar")
@@ -132,7 +117,6 @@ async def test_cancelled_publish_joins_commit_and_compensates_unobserved_artifac
             owner,
             "Demo",
             [{"path": "index.html", "content": "<html><body>demo</body></html>"}],
-            turn_key="turn-1",
         )
     )
     assert await asyncio.to_thread(store.started.wait, 5)
@@ -156,7 +140,6 @@ async def test_service_scope_reauthorization_does_not_cross_users(tmp_path: Path
         owner_a,
         "Demo",
         [{"path": "index.html", "content": "<html><body>demo</body></html>"}],
-        turn_key="turn-1",
     )
     with pytest.raises(ArtifactAccessDenied):
         await service.get_owned(artifact.artifact_ref, owner_b)
@@ -331,6 +314,26 @@ async def test_model_selected_artifact_workflow_needs_no_request_keywords(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_publication_can_create_more_than_three_versions_and_page_them(tmp_path: Path) -> None:
+    session = _FileSession()
+    async with _artifact_tools(tmp_path) as tools:
+        with agent_access_scope(AgentAccessContext(1, 2, 3, "alice")), llm_chat_delivery_scope(DeliveryState()):
+            async with prepared_media_scope():
+                previous = ""
+                for version in range(1, 5):
+                    published = json.loads(await tools.publish(
+                        session, f"Revision {version}", [{"path": "index.html", "content": f"<p>{version}</p>"}],
+                        previous_artifact_ref=previous,
+                    ))
+                    previous = published["artifact_ref"]
+                first = json.loads(await tools.list(session, limit=3))
+                second = json.loads(await tools.list(session, limit=3, offset=first["next_offset"]))
+                assert [item["version"] for item in first["artifacts"]] == [4, 3, 2]
+                assert [item["version"] for item in second["artifacts"]] == [1]
+                assert second["next_offset"] is None
+
+
+@pytest.mark.asyncio
 async def test_cancelled_thumbnail_preparation_revokes_unobserved_publication(tmp_path: Path) -> None:
     started = asyncio.Event()
 
@@ -378,7 +381,7 @@ async def test_model_selected_tools_still_require_active_generation(tmp_path: Pa
 
 
 @pytest.mark.asyncio
-async def test_artifact_autonomy_preserves_ownership_and_explicit_revocation(tmp_path: Path) -> None:
+async def test_artifact_revocation_uses_owner_and_scope_without_a_keyword(tmp_path: Path) -> None:
     async with _artifact_tools(tmp_path) as tools, prepared_media_scope():
         owner = ArtifactOwner(1, "alice")
         artifact = await tools.service.publish(
@@ -393,15 +396,14 @@ async def test_artifact_autonomy_preserves_ownership_and_explicit_revocation(tmp
                         await tools.read(session, artifact.artifact_ref)
                     with pytest.raises(DeliveryError):
                         await tools.prepare(session, artifact.artifact_ref)
-            with agent_access_scope(AgentAccessContext(1, 2, 4, "alice", raw_user_text="Looks good.")):
-                with pytest.raises(DeliveryError):
-                    await tools.revoke(session, artifact.artifact_ref)
+                    with pytest.raises(DeliveryError):
+                        await tools.revoke(session, artifact.artifact_ref)
+            with agent_access_scope(AgentAccessContext(1, 2, 4, "alice", raw_user_text="Go ahead with that.")):
                 with pytest.raises(DeliveryError):
                     await tools.read(session, artifact.artifact_ref, "../private.txt")
                 assert (
                     await tools.service.get_owned(artifact.artifact_ref, owner)
                 ).artifact_ref == artifact.artifact_ref
-            with agent_access_scope(AgentAccessContext(1, 2, 4, "alice", raw_user_text="Revoke this preview.")):
                 result = json.loads(await tools.revoke(session, artifact.artifact_ref))
                 assert result["revoked"] is True
                 assert await tools.service.list_owned(owner) == []

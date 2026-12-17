@@ -2,12 +2,12 @@
 
 from arclet.entari.plugin.model import PluginDispatcher
 
-from utils.capability_catalog import collect_capabilities, command_is_active
+from utils.capability_catalog import collect_capabilities
 
 from ..core.types import JSONType
 from ..product_skills import product_skills
 from ..tool_authorization import registration_is_active, tool_is_authorized
-from ..tool_policy import current_tool_budget
+from ..tool_policy import current_tool_execution
 from ._registration import register_tool
 
 
@@ -21,22 +21,16 @@ def register_list_capabilities(dispatcher: PluginDispatcher[JSONType]):
         Args:
             query (str): Optional name, purpose or usage search.
             offset (int): Zero-based result offset.
-            limit (int): Maximum results, between 1 and 20.
+            limit (int): Number of results to return.
         """
-        if not 0 <= offset <= 10000 or not 1 <= limit <= 20 or len(query) > 160:
-            raise ValueError("Capability query exceeds its bounded window")
-        budget = current_tool_budget()
-        if budget is None or not budget.active or budget.tools is None:
+        if offset < 0 or limit < 1:
+            raise ValueError("Expected a non-negative offset and positive limit")
+        execution = current_tool_execution()
+        if execution is None or not execution.active or execution.tools is None:
             raise PermissionError("Capability discovery requires a live generation")
-        tools = [binding for name, binding in budget.tools.items() if registration_is_active(binding) and tool_is_authorized(name)]
-        command_tool = next((binding for binding in tools if binding.function.name == "call_plugin"), None)
-        allowed = set(getattr(command_tool.subscriber, "__llm_chat_command_allowlist__", lambda: ())()) if command_tool else set()
-        commands = [
-            binding.name for binding in budget.commands or ()
-            if binding.name in allowed and command_is_active(binding)
-        ]
+        tools = [binding for name, binding in execution.tools.items() if registration_is_active(binding) and tool_is_authorized(name)]
         rows = collect_capabilities(
-            allowed_commands=commands, authorized_tools=tools,
+            authorized_tools=tools,
             skills=product_skills(binding.function.name for binding in tools),
         )
         needle = query.strip().casefold()

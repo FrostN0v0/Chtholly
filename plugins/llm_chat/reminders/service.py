@@ -7,6 +7,7 @@ from typing import Any
 import asyncio
 from pathlib import Path
 import sqlite3
+from contextlib import AsyncExitStack
 from datetime import datetime, timezone
 import traceback
 from collections.abc import Mapping, Callable, Iterable, Sequence, Awaitable
@@ -45,6 +46,7 @@ from .store import (
 from .runtime import reminder_decision_scope, current_reminder_decision
 from .delivery import ReminderLeaseLost, reminder_transport_scope
 from ..identity import ChatIdentity
+from ..guardrails import guardrail_turn
 from ..image_inputs import ImageInputs, image_inputs_scope
 from ..channel_turns import participant_turn_active
 from ..delivery_audit import delivery_audit_scope
@@ -67,8 +69,16 @@ def _sqlite_lock_error(error: Exception) -> bool:
 
 
 def _online(account: Any) -> bool:
-    # Satori also sets the connection flag during the CONNECT handshake.
-    return account.self_info.status == LoginStatus.ONLINE and account.connected.is_set()
+    connected = getattr(account, "connected", None)
+    if connected is not None and connected.is_set():
+        return True
+    protocol = getattr(account, "protocol", None)
+    server = getattr(protocol, "server", None)
+    if server is None:
+        return False
+    from entari_plugin_server.patch import DirectAdapterServer
+
+    return isinstance(server, DirectAdapterServer) and getattr(account.self_info, "status", None) == LoginStatus.ONLINE
 
 
 def _account_key(account: Any) -> AccountKey:
@@ -291,6 +301,7 @@ class ReminderService(Service):
         worker = asyncio.current_task()
         assert worker is not None
         renewer = asyncio.create_task(self._renew_loop(claim, worker))
+        admission = AsyncExitStack()
         prepared = None
         audit = None
         result = "failed"
@@ -321,6 +332,9 @@ class ReminderService(Service):
                 return
             guild_id = await get_task_guild_id(task.source_scope_id)
             session = build_scheduled_session(account, task, channel, guild_id)
+            if not await admission.enter_async_context(guardrail_turn(session)):
+                failure = "group_budget_or_queue"
+                return
             ctx = Contexts({ITEM_SESSION: session, "$event": session.event})
             await session.event.gather(ctx)
             inputs = ImageInputs(warn=_LOGGER.warning)
@@ -415,6 +429,7 @@ class ReminderService(Service):
                 f"reminder execution failed at {Path(frame.filename).name}:{frame.lineno}: {type(exc).__name__}"
             )
         finally:
+            await admission.aclose()
             renewer.cancel()
             await asyncio.gather(renewer, return_exceptions=True)
             if failure:

@@ -39,8 +39,7 @@ def _field(schema, *path):
 
 def test_native_schema_exposes_grouped_chinese_controls(schema_owner):
     schema = schema_owner.config_schema()
-    groups = ("persona", "chat", "context", "memory", "participation", "media", "web", "delivery", "tools")
-    assert {name for name in schema["properties"] if not name.startswith("$")} == set(groups)
+    groups = tuple(name for name in schema["properties"] if not name.startswith("$"))
     for name in groups:
         assert any("\u4e00" <= char <= "\u9fff" for char in schema["properties"][name]["title"])
     assert _field(schema, "chat", "model")["x-model-reference"] is True
@@ -48,10 +47,8 @@ def test_native_schema_exposes_grouped_chinese_controls(schema_owner):
     assert _field(schema, "media", "images", "generation", "svg_model")["x-model-reference"] is False
     assert _field(schema, "memory", "embedding", "api_key")["format"] == "password"
     assert _field(schema, "memory", "embedding", "api_key")["writeOnly"] is True
-    participation = schema["$defs"][_field(schema, "participation")["$ref"].rsplit("/", 1)[-1]]
-    assert set(participation["properties"]) == {"default_mode"}
     mode = _field(schema, "participation", "default_mode")
-    assert mode["enum"] == ["directed", "followup"] and mode["default"] == "followup"
+    assert mode["default"] == "followup"
     assert _field(schema, "media", "images", "understanding", "describe_prompt")["format"] == "textarea"
     persona_map = _field(schema, "persona", "personas")["additionalProperties"]
     definition = schema["$defs"][persona_map["$ref"].rsplit("/", 1)[-1]]
@@ -77,7 +74,7 @@ def test_unresolvable_persona_configuration_is_rejected(invalid):
         config_model_validate(LLMChatConfig, {"persona": invalid})
 
 
-@pytest.mark.parametrize("mode", ["directed", "followup"])
+@pytest.mark.parametrize("mode", ["directed", "followup", "ambient"])
 def test_reactive_participation_modes_are_accepted_by_native_schema_and_runtime(mode, schema_owner):
     values = {"participation": {"default_mode": mode}}
     Draft202012Validator(schema_owner.config_schema()).validate(values)
@@ -86,7 +83,6 @@ def test_reactive_participation_modes_are_accepted_by_native_schema_and_runtime(
 
 
 @pytest.mark.parametrize("values", [
-    {"participation": {"default_mode": "ambient"}},
     {"participation": {"decision_api_key": "retired-secret-fixture"}},
     {"proactive_contact": {"review": {"daily_limit": 3}}},
     {"companion_daily_contacts": 0},
@@ -146,7 +142,6 @@ def test_explicit_zero_null_empty_and_unset_values_remain_distinct():
         participation={"default_mode": "directed"},
         context={"forward": {"max_images": 0}},
         media={"images": {"generation": {"svg_model": None, "output_compression": 0}}},
-        tools={"allowed_commands": []},
     )
     saved = configured.model_dump(exclude_unset=True)
     assert saved == {
@@ -154,6 +149,5 @@ def test_explicit_zero_null_empty_and_unset_values_remain_distinct():
         "participation": {"default_mode": "directed"},
         "context": {"forward": {"max_images": 0}},
         "media": {"images": {"generation": {"svg_model": None, "output_compression": 0}}},
-        "tools": {"allowed_commands": []},
     }
     assert LLMChatConfig().model_dump(exclude_unset=True) == {}

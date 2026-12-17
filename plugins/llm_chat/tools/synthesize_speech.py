@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import wave
+import asyncio
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from dataclasses import dataclass
 from collections.abc import Callable
 
@@ -17,9 +21,58 @@ from .support import truncate_for_tts
 from ..core.types import JSONType
 from ._registration import register_tool
 from ..core.delivery import DeliveryError
-from ..prepared_media import prepare_media, ensure_media_capacity
+from ..prepared_media import prepare_media
 
 AudioFactory = Callable[[bytes, str], Audio]
+
+_MAX_SYNTHESIZED_AUDIO_BYTES = 10 * 1024 * 1024
+_QQ_VOICE_RATE = 24_000
+_QQ_VOICE_TAIL_FRAMES = 800 * _QQ_VOICE_RATE // 1000
+
+
+async def _prepare_qq_voice(audio: bytes) -> bytes:
+    # QQ playback can lose the end of speech. Match the gateway's PCM conversion before padding.
+    with TemporaryDirectory(prefix="chtholly-qq-voice-") as directory:
+        source = Path(directory) / "speech"
+        result = source.with_suffix(".wav")
+        source.write_bytes(audio)
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-nostdin", "-loglevel", "error", "-xerror",
+                "-protocol_whitelist", "file,pipe", "-format_whitelist", "aac,mp3,ogg,wav", "-i", str(source),
+                "-map", "0:a:0", "-map_metadata", "-1",
+                "-af", (
+                    f"aformat=sample_fmts=s16:sample_rates={_QQ_VOICE_RATE}:channel_layouts=mono,"
+                    f"apad=pad_len={_QQ_VOICE_TAIL_FRAMES}"
+                ),
+                "-c:a", "pcm_s16le", "-fflags", "+bitexact", "-fs", str(_MAX_SYNTHESIZED_AUDIO_BYTES + 1), str(result),
+                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+            )
+        except FileNotFoundError:
+            raise DeliveryError("QQ voice preparation requires FFmpeg on PATH") from None
+        try:
+            async with asyncio.timeout(15):
+                status = await process.wait()
+        except TimeoutError:
+            raise DeliveryError("QQ voice preparation timed out") from None
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+                await process.wait()
+
+        if status:
+            raise DeliveryError("Synthesized audio could not be converted to QQ voice")
+        if result.stat().st_size > _MAX_SYNTHESIZED_AUDIO_BYTES:
+            raise DeliveryError("Synthesized audio exceeded the size limit")
+        with result.open("rb") as stream:
+            with wave.open(stream, "rb") as wav:
+                if wav.getnframes() <= _QQ_VOICE_TAIL_FRAMES:
+                    raise DeliveryError("Synthesized audio did not contain any samples")
+            stream.seek(0)
+            return stream.read()
 
 
 @dataclass
@@ -81,7 +134,6 @@ def register_synthesize_speech(
         speech = truncate_for_tts(text, runtime.config.media.speech.max_chars)
         if not speech:
             return "Speech text is empty"
-        ensure_media_capacity(1, byte_count=0)
         try:
             service = runtime.get_service()
             audio = await service.synthesize(
@@ -99,11 +151,16 @@ def register_synthesize_speech(
             return "Speech synthesis service is unavailable"
         if not audio:
             return "Speech synthesis returned empty audio"
-        if len(audio) > 10 * 1024 * 1024:
+        if len(audio) > _MAX_SYNTHESIZED_AUDIO_BYTES:
             raise DeliveryError("Synthesized audio exceeded the size limit")
+        if session.account.platform == "qq-client":
+            audio = await _prepare_qq_voice(audio)
+            suffix = ".wav"
+        else:
+            suffix = service.file_extension
         return prepare_media(
             session,
-            runtime.make_audio(audio, service.file_extension),
+            runtime.make_audio(audio, suffix),
             byte_count=len(audio),
             tool_name="synthesize_speech",
             history_marker=f"[用语音说: {speech}]",

@@ -12,7 +12,7 @@ from satori.model import User
 from entari_plugin_user import get_user  # entari: plugin
 from entari_plugin_database import get_session
 
-from .core import display_name
+from utils.channel_text import display_name
 from .models import ChannelParticipant
 from .schemas import PerceptionScope, ParticipantSnapshot, ParticipantObservation
 

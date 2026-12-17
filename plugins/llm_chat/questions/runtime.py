@@ -15,14 +15,14 @@ from arclet.entari import MessageChain
 from entari_plugin_database import get_session
 from arclet.entari.event.base import MessageDeletedEvent, MessageUpdatedEvent
 
-from utils.llm_model_core.completion import strict_completion
-
 from . import store
+from .checkpoint import checkpoint_media, visible_checkpoint
 # Native teardown releases module proxies before awaiting asynchronous disposers.
 from .store import changed as question_changed, transaction as question_transaction, question_store_initialized
 from .models import QuestionTask, QuestionAnswer, PendingQuestion
 from ..models import ChatScope
 from ..identity import ChatIdentity
+from ..operations.routing import routed_completion
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +45,14 @@ class QuestionResume:
     authorized_work: str = ""
     answer_has_image: bool = False
 
+    @property
+    def model_checkpoint(self) -> dict[str, object]:
+        return visible_checkpoint(self.checkpoint)
+
+    @property
+    def has_task_images(self) -> bool:
+        return bool(checkpoint_media(self.checkpoint))
+
 
 @dataclass(frozen=True, slots=True)
 class QuestionInputResult:
@@ -52,20 +60,29 @@ class QuestionInputResult:
     resume: QuestionResume | None = None
 
 
-_ACTIVE: ContextVar[QuestionResume | None] = ContextVar("llm_chat_question_resume", default=None)
+@dataclass(slots=True)
+class _ResumeScope:
+    resume: QuestionResume
+    active: bool = True
+
+
+_ACTIVE: ContextVar[_ResumeScope | None] = ContextVar("llm_chat_question_resume", default=None)
 
 
 @contextmanager
 def question_resume_scope(resume: QuestionResume):
-    token = _ACTIVE.set(resume)
+    scope = _ResumeScope(resume)
+    token = _ACTIVE.set(scope)
     try:
         yield resume
     finally:
+        scope.active = False
         _ACTIVE.reset(token)
 
 
 def current_question_resume() -> QuestionResume | None:
-    return _ACTIVE.get()
+    scope = _ACTIVE.get()
+    return scope.resume if scope is not None and scope.active else None
 
 
 def own_input(session) -> tuple[str, bool]:
@@ -111,11 +128,8 @@ async def _semantic_answer(config, session, question, text: str, *, has_image: b
         return None
     # This is bounded admission classification, not a task continuation or new authority.
     try:
-        from entari_plugin_llm.config import get_model_config
-
-        model = get_model_config(config.chat.model, session.channel.id)
-        content = await strict_completion(
-            model,
+        content = await routed_completion(
+            "question", config.chat.model, channel_id=session.channel.id, settings=config.operations,
             messages=[
                 {
                     "role": "system",
@@ -408,40 +422,63 @@ async def invalidate_question_input(event, *, deleted: bool = False, session_fac
     if account is None or channel is None or not message_id:
         return 0
     async with store.transaction(session_factory) as db:
-        rows = (
-            await db.scalars(
-                select(PendingQuestion)
-                .join(ChatScope, ChatScope.id == PendingQuestion.scope_id)
-                .where(
-                    ChatScope.platform == str(account.platform),
-                    ChatScope.account_id == str(account.self_id),
-                    ChatScope.channel_id == str(channel.id),
-                    PendingQuestion.answer_message_id == message_id,
-                    PendingQuestion.status.in_(("answered", "resuming")),
-                )
+        scope_id = await db.scalar(
+            select(ChatScope.id).where(
+                ChatScope.platform == str(account.platform),
+                ChatScope.account_id == str(account.self_id),
+                ChatScope.channel_id == str(channel.id),
             )
-        ).all()
-        for row in rows:
-            answer = await db.scalar(
-                select(QuestionAnswer).where(
+        )
+        if scope_id is None:
+            return 0
+        matched = (await db.scalars(
+            select(PendingQuestion).where(
+                PendingQuestion.scope_id == scope_id,
+                or_(
+                    PendingQuestion.source_message_id == message_id,
+                    PendingQuestion.answer_message_id == message_id,
+                    PendingQuestion.receipts_json.contains(json.dumps(message_id), autoescape=True),
+                ),
+            )
+        )).all()
+        revoked_tasks = {
+            row.task_ref for row in matched
+            if row.source_message_id == message_id
+            or (row.answer_message_id == message_id and row.resume_turn_id is not None)
+            or (row.status in store.WAITING and message_id in json.loads(row.receipts_json))
+        }
+        rows = {row.id: row for row in matched if row.status in store.WAITING}
+        if revoked_tasks:
+            descendants = await db.scalars(select(PendingQuestion).where(
+                PendingQuestion.scope_id == scope_id,
+                PendingQuestion.task_ref.in_(revoked_tasks),
+                PendingQuestion.status.in_(store.WAITING),
+            ))
+            rows.update((row.id, row) for row in descendants)
+        for row in rows.values():
+            if row.answer_message_id == message_id:
+                answer = await db.scalar(select(QuestionAnswer).where(
                     QuestionAnswer.question_ref == row.question_ref,
                     QuestionAnswer.message_id == message_id,
                     QuestionAnswer.platform_user_id == row.platform_user_id,
-                )
-            )
-            if answer is not None:
-                answer.status = "deleted" if deleted else "superseded"
-            if row.status == "answered":
+                ))
+                if answer is not None:
+                    answer.status = "deleted" if deleted else "superseded"
+            if row.status == "resuming":
+                row.status = "unknown"
+            elif row.task_ref in revoked_tasks:
+                row.status = "cancelled"
+            elif row.status == "answered":
                 row.status = "open"
                 row.answer_message_id = row.answer_source_revision = row.answer_text = row.selected_option = ""
                 row.answer_has_image = False
                 row.answer_journal_source_json = "{}"
                 row.answered_at = None
             else:
-                row.status = "unknown"
+                continue
             task = await db.scalar(select(QuestionTask).where(QuestionTask.task_ref == row.task_ref))
             if task is not None:
-                task.status = "waiting_input" if row.status == "open" else "unknown"
+                task.status = "waiting_input" if row.status == "open" else row.status
                 task.revision += 1
             await store.changed(db, row)
         return len(rows)

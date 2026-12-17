@@ -1,10 +1,11 @@
-"""Private public-web image capture for reference-conditioned image editing."""
+"""Exact public images and bounded webpage captures."""
 
 from __future__ import annotations
 
 from typing import Any
 from dataclasses import dataclass
 from urllib.parse import urljoin
+from collections.abc import Callable
 
 from aiohttp import TCPConnector, ClientSession, ClientTimeout
 
@@ -80,7 +81,7 @@ async def _fetch_public_direct_image(url: str) -> tuple[bytes, str] | None:
 
 
 async def capture_public_reference(
-    browser: Any,
+    get_browser: Callable[[], Any],
     url: str,
     section: str = "",
     width: int = DEFAULT_SCREENSHOT_WIDTH,
@@ -97,7 +98,7 @@ async def capture_public_reference(
         data, mime = direct
         return WebReferenceCapture(data, mime, "direct_image", False, False)
 
-    screenshot = await capture_public_page_screenshot(browser, url, section, width)
+    screenshot = await capture_public_page_screenshot(get_browser(), url, section, width)
     return WebReferenceCapture(
         screenshot.data,
         "image/png",

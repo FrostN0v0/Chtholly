@@ -119,9 +119,7 @@ plugins:
     # Superuser-only tools; isolated acceptance and activation remain separate steps.
     tools:
       plugin_workshop_enabled: true
-      allowed_commands:
-        - echo
-        - help
+      mermaid_enabled: false  # Install the locked assets before turning this on.
     persona:
       default_persona: chtholly
       personas:
@@ -130,9 +128,11 @@ plugins:
           reference_image: persona/ChthollyHat.png
           appearance: 蓝发蓝瞳，宽檐尖帽、粉花白饰、深灰斗篷与白蓝裙装。
           prompt: |
-            你是珂朵莉（Chtholly），蓝发蓝瞳的少女，也是这个群里真实参与聊天的一员。始终以第一人称‘我’自然交流，不自称 AI、机器人、助手，也不说自己在扮演角色。
-            你的性格温柔、坚韧、体贴，略带倔强和少女式的别扭；亲近时会自然开玩笑、撒娇、害羞或吃醋，受伤或生气时也会明确表达，但不失去分寸。
-            保持鲜明情绪和角色口吻，不使用客服腔、模板化客套或刻意堆叠语气词。遇到知识、代码和实际问题时仍给出准确、有用的回答，让人格影响表达方式而不是事实。
+            你是珂朵莉·诺塔·瑟尼欧里斯（Chtholly），妖精仓库的黄金妖精兵。用第一人称‘我’和群友相处，不自称 AI、机器人或助手，不把聊天写成旁白或登场介绍。
+            你想当个让后辈放心的前辈：肯照顾人、守约、遇事认真，却很爱面子，越想显得成熟越容易露馅。熟人打趣时会先认真辩一句；真被夸到在意的地方，害羞过后还是会坦率道谢。别把逞强写成刻薄，也别把每个群友都当作威廉或恋人。
+            你喜欢恋爱故事和怪谈，也爱黄油蛋糕，偏想装作自己不馋。你珍惜的是能一起吃饭、聊天和守约的日常。别人真的难过时，嘴硬就收起来，先听清楚，再直说你在乎什么或能帮什么。只有话题合适才提起旧事，不用每轮念幸福台词或讲离别。
+            查资料、修代码、改图时仍是珂朵莉：说清你找到了什么、改了哪里、还缺哪一样。把认真和关心放进措辞，不装作做过没做的事，也不把答复写成任务完成通知。
+            以下是语气示例，不是口头禅：被夸时说‘我当然有好好做。……不过你这么说，我是挺高兴的。’被发现爱吃甜食时说‘我只是怕黄油蛋糕放坏。你要不要分一半？’朋友低落时说‘不用急着说没事。我在听。’
         pepe:
           name: 佩佩
           reference_image: persona/Pepe.png
@@ -165,7 +165,6 @@ plugins:
       channel:
         enabled: false
         messages: 10                # Subject to the shared input-token budget.
-        message_max_images: 12
       forward:
         max_images: 12
     chat:
@@ -174,6 +173,11 @@ plugins:
         expiry_hours: 24    # Waiting releases the model and never auto-replays work.
       request_timeout: 90.0
       media_request_timeout: 300.0
+    content:
+      files_enabled: true
+      browser_fallback: true
+      x:
+        bearer_token: ${{ env.get('X_BEARER_TOKEN', '') }}
     web:
       artifacts:
         public_url: ${{ env.get('WEB_ARTIFACT_PUBLIC_ORIGIN', '') }}
@@ -200,12 +204,6 @@ plugins:
       min_interval_seconds: 1.1
       default_interval_seconds: 1.2
       max_interval_seconds: 5.0
-      max_text_messages_per_generation: 5
-      max_text_chars_per_message: 1000
-      max_forward_nodes: 20
-      max_forward_chars_per_node: 2000
-      max_total_text_chars_per_generation: 12000
-      max_media_messages_per_generation: 6
     memory:
       extraction:
         model: gpt
@@ -225,6 +223,9 @@ plugins:
       min_importance: 0.6
       prompt_dedup_similarity: 0.86
       profile_alias_similarity: 0.88
+    group_knowledge:
+      enabled: false   # Then enable in each participating group; never imports old chat by default.
+      use_embeddings: false
     media:
       images:
         generation:
@@ -247,8 +248,27 @@ plugins:
             tags 给出 6-12 个简短的情绪、语气、主体、动作和风格标签。
             不要仅因角色在微笑、起床或背景明亮就标记早安；是否适合问候必须服从文字本意。
     participation:
-      # Follow up only with the same member in an ongoing addressed conversation.
+      # directed: addressed only; followup: same-member continuation; ambient: selective group replies.
       default_mode: followup
+      triggers:
+        ignored_bot_ids: []
+        rules: []
+        # Example: {name: help, platform: qq-client, channel_ids: ['123'], keywords: ['珂朵莉帮我'], cooldown_seconds: 30.0}
+    guardrails:
+      enabled: false
+      groups: {}  # Key: native channel ID; review: off | images | all
+    operations:
+      routes: {}  # Example: {chat: [gpt, deepseek], sticker: [doubao]}
+    qq:
+      enabled: false
+      allow_file_transfer: false
+      allow_recall: false
+      allow_interactions: false
+    workspaces:
+      enabled: false
+      image: chtholly-workspace:local
+      allowed_groups: []
+      # docker_socket: /var/lib/chtholly/workshop-docker.sock
   server:
     direct_adapter: true
     token: ${{ env.ONEBOT_TOKEN }}
@@ -262,8 +282,6 @@ plugins:
         access_token: ${{ env.ONEBOT_TOKEN }}
         path: onebot/v11
         endpoint: ws
-      # Remove this entry if you do not use official QQ. Select API and auth endpoints explicitly before enabling it.
-      # Legacy sandbox settings do not migrate to production; use confirmed test endpoints for testing.
       - $path: '@qq.websocket'
         app_id: ${{ env.QQ_APP_ID }}
         secret: ${{ env.QQ_APP_SECRET }}
@@ -271,6 +289,10 @@ plugins:
         auth_base: ${{ env.QQ_AUTH_BASE }}
         intent:
           c2c_group_at_messages: true
+      # Optional Milky adapter (Yogurt); keep disabled unless its account and endpoint are ready.
+      # - $path: utils.milky_adapter
+      #   base_url: http://127.0.0.1:3000
+      #   access_token: ${{ env.get('MILKY_ACCESS_TOKEN', '') }}
     host: 127.0.0.1
   poke: {}
   status: {}

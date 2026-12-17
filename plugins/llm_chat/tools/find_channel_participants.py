@@ -12,6 +12,8 @@ from ..core.types import JSONType
 from ..perception import PerceptionProvider
 from ._registration import register_tool
 
+MAX_PARTICIPANT_OUTPUT_BYTES = 12_000
+
 
 def register_find_channel_participants(
     dispatcher: PluginDispatcher[JSONType],
@@ -34,7 +36,7 @@ def register_find_channel_participants(
 
         Args:
             query (str): Display name, nickname, group card, or participant_ref to match. Defaults to empty.
-            limit (int): Maximum matches, clamped to 1-10. Defaults to 5.
+            limit (int): Maximum matches to request. Defaults to 5.
         Returns:
             str: Compact JSON containing bounded current-channel participant matches.
         """
@@ -44,12 +46,16 @@ def register_find_channel_participants(
         rows = await get_perception().find_participants(
             session,
             normalized_query,
-            limit=min(10, max(1, normalized_limit)),
+            limit=max(1, normalized_limit),
         )
-        return json.dumps(
-            {"participants": rows},
-            ensure_ascii=False,
-            separators=(",", ":"),
-        )
+        entries: list[str] = []
+        remaining = MAX_PARTICIPANT_OUTPUT_BYTES - len('{"participants":[]}')
+        for row in rows:
+            entry = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
+            remaining -= len(entry.encode("utf-8")) + bool(entries)
+            if remaining < 0:
+                break
+            entries.append(entry)
+        return '{"participants":[' + ",".join(entries) + "]}"
 
     return register_tool(dispatcher, find_channel_participants)

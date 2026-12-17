@@ -14,7 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..canonical_identity import resolve_canonical_owner
 from ..core.types import JSONType
+from ..group_knowledge.privacy import batch_group_scope, batch_sources_current, bind_personal_inputs, managed_turns, purge_revoked_personal
 from ..persona.memory_update import PreparedMemoryUpdates, apply_memory_updates
+from ..persona.relationship import write_relationship_observations
 from .audit import extraction_payload, update_extraction_events
 from .extraction import MemoryExtractionResult
 from .models import MemoryEvidence, MemoryOwner
@@ -86,6 +88,8 @@ async def claim_memory_extraction(
         owner = await ensure_memory_owner(db, user_id, channel_id)
         if owner.claim_ref:
             raise MemoryClaimDeferred
+        managed = await managed_turns(db, [row.turn_id for row, _ in candidates])
+        revoked = False
         grouped: dict[int, list[tuple[MemoryEvidence, bool | None]]] = {}
         for evidence, native_chat in candidates:
             grouped.setdefault(evidence.turn_id, []).append((evidence, native_chat))
@@ -101,6 +105,7 @@ async def claim_memory_extraction(
                 break
             native_chat = group[0][1] is True
             sources = []
+            admitted = []
             legacy_source = None
             for row in rows:
                 payload = json.loads(row.payload_json)
@@ -122,18 +127,37 @@ async def claim_memory_extraction(
                     payload.pop("assistant", None)
                     if "received_at" in payload:
                         payload["turn_created_at"] = payload.pop("received_at")
+                if (scope := managed.get(row.turn_id)) is not None:
+                    inputs = await bind_personal_inputs(db, scope, row.subject_user_id, payload["inputs"])
+                    if not inputs:
+                        row.status = "revoked"
+                        row.payload_json = "{}"
+                        row.finished_at = datetime.utcnow()
+                        revoked = True
+                        if row.event_id is not None:
+                            await update_extraction_events(db, [row.event_id], status="revoked", payload={})
+                        continue
+                    payload["inputs"] = inputs
+                    payload["user"] = "\n\n".join(item["text"] for item in inputs)
+                    payload.pop("assistant", None)
+                admitted.append(row)
                 sources.append(cast(dict[str, JSONType], payload))
+            if not sources:
+                continue
             episode = dict(sources[0])
             if len(sources) > 1:
                 episode.pop("subject_user_id", None)
-                episode["subject_user_ids"] = [row.subject_user_id for row in rows]
+                episode["subject_user_ids"] = [row.subject_user_id for row in admitted]
                 episode["user"] = "\n\n".join(str(source["user"]) for source in sources)
                 episode["inputs"] = [item for source in sources for item in source.get("inputs", [])
                                      if isinstance(item, dict)]
             episodes.append(episode)
-            selected.extend(rows)
+            selected.extend(admitted)
             characters += size
         if not selected:
+            if revoked:
+                await commit_memory_write(db)
+                return None
             raise ValueError("Memory evidence has inconsistent persona snapshots in its first turn")
         now = datetime.utcnow()
         ref = f"extraction_{token_hex(12)}"
@@ -216,6 +240,10 @@ async def commit_memory_extraction(
             raise MemoryConflict("Memory owner changed while extraction was running")
         if await resolve_canonical_owner(db, batch.user_id, batch.channel_id) != batch.user_id:
             raise MemoryConflict("Memory owner was rebound while extraction was running")
+        current = await batch_sources_current(db, batch.turn_ids, sources)
+        evidence_changes = {"status": "processed" if current else "revoked", "finished_at": now, "error": ""}
+        if not current:
+            evidence_changes["payload_json"] = "{}"
         settled = await db.execute(
             update(MemoryEvidence).where(
                 tuple_(MemoryEvidence.turn_id, MemoryEvidence.subject_user_id).in_(batch.evidence_keys),
@@ -223,13 +251,22 @@ async def commit_memory_extraction(
                 MemoryEvidence.channel_id == batch.channel_id,
                 MemoryEvidence.extraction_ref == batch.extraction_ref,
                 MemoryEvidence.status == "running",
-            ).values(status="processed", finished_at=now, error="")
+            ).values(**evidence_changes)
         )
         if getattr(settled, "rowcount", 0) != len(batch.evidence_keys):
             raise MemoryConflict("Memory evidence claim was superseded")
+        if not current:
+            await update_extraction_events(db, batch.event_ids, status="revoked",
+                                           payload=extraction_payload(batch, finished_at=now))
+            await commit_memory_write(db)
+            return {"profile_facts": 0, "new_memories": 0, "reinforced_memories": 0}
+        if memory is not None and (scope := batch_group_scope(sources)) is not None:
+            await purge_revoked_personal(db, batch.user_id, batch.channel_id, scope)
         counts = await apply_memory_updates(db, memory) if memory is not None else {
             "profile_facts": 0, "new_memories": 0, "reinforced_memories": 0,
         }
+        if result.relationship_signals is not None:
+            await write_relationship_observations(db, batch.episodes, result.relationship_signals, now=now)
         changes: dict[str, JSONType] = dict(counts)
         await update_extraction_events(
             db, batch.event_ids, status="succeeded",

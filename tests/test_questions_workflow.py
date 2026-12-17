@@ -289,7 +289,10 @@ async def test_semantic_answer_uses_real_own_text_only_and_duplicate_is_consumed
     assert "tools" not in payloads[0]
     assert payloads[0]["max_tokens"] == 384
     async with questions_db.factory() as db, db.begin():
-        fresh = AgentTurn(session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice")
+        fresh = AgentTurn(
+            session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice",
+            trigger_message_id=answer.resume.message_id,
+        )
         db.add(fresh)
         await db.flush()
     await store.bind_resume(
@@ -428,7 +431,10 @@ async def test_native_ask_pauses_once_preserves_receipt_and_stops_sibling_tools(
         assert answered.resume.selected_option == "navy"
         assert answered.resume.answer == "1"
     async with questions_db.factory() as db, db.begin():
-        resumed_turn = AgentTurn(session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice")
+        resumed_turn = AgentTurn(
+            session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice",
+            trigger_message_id=answered.resume.message_id,
+        )
         db.add(resumed_turn)
         await db.flush()
     await store.bind_resume(
@@ -575,7 +581,10 @@ async def test_unstarted_answer_correction_revokes_stale_queue_and_consumes_old_
     assert new.resume is not None
     assert new.resume.answer == "sky"
     async with questions_db.factory() as db, db.begin():
-        queued = AgentTurn(session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice")
+        queued = AgentTurn(
+            session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice",
+            trigger_message_id=new.resume.message_id,
+        )
         db.add(queued)
         await db.flush()
     with pytest.raises(ValueError, match="no longer authorized"):
@@ -822,7 +831,10 @@ async def test_native_answer_mutation_before_fence_cannot_execute_stale_session(
     event = (MessageDeletedEvent if deleted else MessageUpdatedEvent)(native_transport.account, origin)
     await observe_native_event(event, mutation="delete" if deleted else "update", session_factory=questions_db.factory)
     async with questions_db.factory() as db, db.begin():
-        pending_turn = AgentTurn(session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice")
+        pending_turn = AgentTurn(
+            session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice",
+            trigger_message_id=result.resume.message_id,
+        )
         db.add(pending_turn)
         await db.flush()
     # The latest journal version fences stale evidence even before the question observer runs.
@@ -937,7 +949,10 @@ async def test_multiple_questions_retain_original_and_prior_genuine_answers(ques
         session_factory=questions_db.factory,
     )
     async with questions_db.factory() as db, db.begin():
-        fresh = AgentTurn(session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice")
+        fresh = AgentTurn(
+            session_id=questions_db.session.id, sequence=2, user_id="alice", user_name="Alice",
+            trigger_message_id="shade-answer",
+        )
         db.add(fresh)
         await db.flush()
     await store.bind_resume(
@@ -976,6 +991,9 @@ async def test_multiple_questions_retain_original_and_prior_genuine_answers(ques
     assert resumed.original_work == questions_db.access.raw_user_text
     assert "navy" in resumed.authorized_work
     assert resumed.answer == "round"
+    assert resumed.model_checkpoint["previous_clarifications"] == [
+        {"question": "Which shade?", "answer": "navy", "selected_option": ""}
+    ]
 
 
 @pytest.mark.asyncio
@@ -986,10 +1004,13 @@ async def test_native_late_question_quote_is_consumed_without_new_model(question
     )
     late = native_transport.session(message="late-quoted-answer", content='<quote id="question-receipt"/>navy')
 
-    async def forbidden_model(*_args, **_kwargs):
-        raise AssertionError("A late question answer must never start classification or task generation")
+    model_calls = []
 
-    monkeypatch.setattr(runtime, "strict_completion", forbidden_model)
+    async def unexpected_model(*args, **_kwargs):
+        model_calls.append(args)
+        return '{}'
+
+    monkeypatch.setattr(runtime, "routed_completion", unexpected_model)
     assert await runtime.has_pending_for_input(late)
     result = await runtime.associate_question_input(
         late,
@@ -1001,6 +1022,7 @@ async def test_native_late_question_quote_is_consumed_without_new_model(question
     )
     assert result.consumed
     assert result.resume is None
+    assert not model_calls
 
 
 @pytest.mark.asyncio
@@ -1025,7 +1047,10 @@ async def test_carried_manual_rollover_survives_sealed_reminder_session(question
         )
         db.add(fresh_session)
         await db.flush()
-        fresh_turn = AgentTurn(session_id=fresh_session.id, sequence=1, user_id="alice", user_name="Alice")
+        fresh_turn = AgentTurn(
+            session_id=fresh_session.id, sequence=1, user_id="alice", user_name="Alice",
+            trigger_message_id="carried-answer",
+        )
         db.add(fresh_turn)
         await db.flush()
     assert await store.accept_answer(

@@ -10,12 +10,11 @@ from satori.model import Member, IterablePageResult
 from arclet.entari import Session, ChannelType
 from launart.status import Phase
 from arclet.entari.logger import log
-from graia.amnesia.builtins.sqla import SqlalchemyService
 
 from utils.sqlite_errors import sqlite_error_label
-from utils.startup.onebot_identity import require_migrated_onebot_identities
 
-from .core import clean_text, collect_image_sources
+from utils.channel_text import clean_text
+from .core import collect_image_sources
 from .config import ChannelPerceptionConfig
 from .queries import (
     get_participant,
@@ -23,6 +22,8 @@ from .queries import (
     get_exact_message,
     get_recent_messages,
     get_replied_message,
+    get_message_file_target,
+    get_message_image_state,
     get_message_image_target,
 )
 from .schemas import (
@@ -31,12 +32,13 @@ from .schemas import (
     MessageMutation,
     ParticipantView,
     PerceptionScope,
+    MessageImageState,
     MessageObservation,
     ParticipantSnapshot,
     ParticipantObservation,
 )
 from .migration import initialize_message_store
-from .message_store import store_observation
+from .message_store import MAX_PARTICIPANTS_PER_CHANNEL, store_observation
 from .participant_store import (
     upsert_participant,
     update_avatar_observation,
@@ -46,7 +48,6 @@ from .participant_store import (
 _LOGGER = log.wrapper("[channel_perception]")
 Observation = MessageObservation | MessageMutation | ParticipantObservation
 MAX_QUEUE_SIZE = 10_000
-MAX_PROTOCOL_MEMBER_SCAN = 5_000
 
 
 def _guild_member_pages(session: Session) -> IterablePageResult[Member]:
@@ -231,6 +232,18 @@ class ChannelPerceptionService(Service):
         await self.flush()
         return await get_replied_message(scope, quote.id, config=self.config)
 
+    async def message_file_target(self, session: Session, cursor: str) -> tuple[str, str] | None:
+        await self.flush()
+        return await get_message_file_target(self._history_scope(session), cursor, config=self.config)
+
+    async def message_image_state(
+        self, platform: str, account_id: str, channel_id: str, cursor: str
+    ) -> MessageImageState | None:
+        await self.flush()
+        return await get_message_image_state(
+            PerceptionScope(platform, account_id, "", channel_id), cursor, config=self.config,
+        )
+
     async def message_image_sources(self, session: Session, cursor: str) -> list[str]:
         await self.flush()
         target = await get_message_image_target(self._history_scope(session), cursor, config=self.config)
@@ -256,12 +269,7 @@ class ChannelPerceptionService(Service):
         scope = scope_from_session(session)
         observed_at = datetime.utcnow()
         matched = 0
-        scanned = 0
-        match_limit = min(10, max(1, int(limit)))
         async for member in _guild_member_pages(session):
-            scanned += 1
-            if scanned > MAX_PROTOCOL_MEMBER_SCAN:
-                break
             user = member.user
             if user is None:
                 continue
@@ -282,7 +290,7 @@ class ChannelPerceptionService(Service):
                 )
             )
             matched += 1
-            if matched >= match_limit:
+            if matched >= limit:
                 break
 
     async def find_participants(
@@ -293,19 +301,20 @@ class ChannelPerceptionService(Service):
         limit: int,
     ) -> list[ParticipantView]:
         await self.flush()
-        bounded_limit = min(10, max(1, int(limit)))
+        retained = min(MAX_PARTICIPANTS_PER_CHANNEL, max(1, int(self.config.max_participants_per_channel)))
+        bounded_limit = min(retained, max(1, limit))
         scope = scope_from_session(session)
-        rows = await find_participants(scope, query, limit=bounded_limit)
+        rows = await find_participants(scope, query, limit=bounded_limit, config=self.config)
         if not query.strip() or len(rows) >= bounded_limit:
             return rows
         try:
             await self._refresh_matching_participants(session, query, limit=bounded_limit)
         except Exception:
-            fallback = await find_participants(scope, query, limit=bounded_limit)
+            fallback = await find_participants(scope, query, limit=bounded_limit, config=self.config)
             if fallback:
                 return fallback
             raise
-        return await find_participants(scope, query, limit=bounded_limit)
+        return await find_participants(scope, query, limit=bounded_limit, config=self.config)
 
     async def update_avatar(
         self,
@@ -328,10 +337,6 @@ class ChannelPerceptionService(Service):
 
     async def launch(self, manager: Launart):
         async with self.stage("preparing"):
-            # Embedded Entari startup must not create a second set of identities.
-            database = manager.get_component(SqlalchemyService)
-            async with database.engines[""].connect() as connection:
-                await connection.run_sync(require_migrated_onebot_identities)
             await initialize_message_store()
             self._worker = asyncio.create_task(self._run_worker(), name="channel-perception-writer")
         async with self.stage("blocking"):

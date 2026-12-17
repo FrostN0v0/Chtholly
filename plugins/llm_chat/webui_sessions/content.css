@@ -63,7 +63,6 @@
   white-space: normal;
 }
 
-.content-truncated-badge,
 .content-role,
 .content-mention,
 .content-meta-label,
@@ -84,11 +83,7 @@
   overflow-wrap: anywhere;
 }
 
-.content-truncated-badge {
-  color: var(--content-danger);
-  border-color: color-mix(in srgb, var(--content-danger) 35%, var(--content-border));
-  background: color-mix(in srgb, var(--content-danger) 9%, var(--content-bg));
-}
+.message-input-kind { color: var(--content-muted); font-size: 11px; }
 
 .content-role,
 .content-segment-type {

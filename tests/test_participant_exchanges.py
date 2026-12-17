@@ -103,7 +103,7 @@ async def test_policy_cas_preserves_persona_binding_and_fences_exchange(chat_db)
         await update_scope_policy(native.id, expected_revision=policy.revision, participation="followup",
             persona_key="alpha", now=NOW, session_factory=chat_db.factory)
     with pytest.raises(ValueError, match="Invalid scope policy"):
-        await update_scope_policy(native.id, expected_revision=current.revision, participation="ambient",
+        await update_scope_policy(native.id, expected_revision=current.revision, participation="outreach",
             persona_key="beta", now=NOW, session_factory=chat_db.factory)
     same = await update_scope_policy(native.id, expected_revision=current.revision,
         participation="directed", persona_key="beta", now=NOW, session_factory=chat_db.factory)

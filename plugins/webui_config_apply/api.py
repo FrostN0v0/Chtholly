@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from hashlib import sha256
 from urllib.parse import urlsplit
 from collections.abc import Callable
 
@@ -11,13 +12,14 @@ from starlette.types import Send, Scope, ASGIApp, Receive
 from fastapi.responses import JSONResponse
 from starlette.middleware import Middleware
 from arclet.entari.config.file import EntariConfig
-from entari_plugin_webui.api.deps import require_auth
+from entari_plugin_webui.api.deps import get_session_store, require_auth
 from entari_plugin_webui.services import config_service
 from entari_plugin_webui.core.error import AppError
 
 from utils.webui_config_core import ConfigValidationError
 from utils.webui_config_core.file_set import ConfigSetError, capture_config_set
 from utils.webui_config_core.native_source import clone_saved_config
+from utils.webui_config_core.config_audit import config_actor
 from utils.webui_config_core.templates import interpolate_config_values
 
 from .saving import SaveError, ConfigSaver, requires_managed_restart
@@ -88,7 +90,9 @@ class ConfigMutationGuard:
         guarded = path.startswith(("/api/plugins", "/api/config/", "/api/market"))
         if scope["type"] == "http" and scope["method"] not in {"GET", "HEAD", "OPTIONS"} and guarded:
             try:
-                require_same_origin(Request(scope))
+                request = Request(scope)
+                require_same_origin(request)
+                session = require_auth(request, get_session_store())
                 action = re.fullmatch(r"/api/plugins/([^/]+)/(toggle|reload|unload|uninstall)", path)
                 if action:
                     plugin_id = action.group(1)
@@ -109,9 +113,13 @@ class ConfigMutationGuard:
                 response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
                 await response(scope, receive, send)
                 return
-            except SaveError as exc:
+            except (AppError, SaveError) as exc:
                 await _error(exc)(scope, receive, send)
                 return
+            actor = "webui:local" if session is None else f"webui:session:{sha256(session.sid.encode()).hexdigest()}"
+            with config_actor(actor):
+                await self.app(scope, receive, send)
+            return
         await self.app(scope, receive, send)
 
 

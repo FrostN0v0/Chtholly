@@ -46,7 +46,7 @@ from .session_manager import (
     seal_scope_sessions,
 )
 from .activity_changes import activity_revisions
-from .agent_event_view import serialize_event_view, project_relationship_views
+from .agent_event_view import serialize_event_view, project_relationship_views, turn_relationship_style
 from .core.personality import ResolvedPersona, resolve_persona
 from .session_activity import conversation_activity
 from .session_reading import reading_tool_calls, reading_model_calls, reading_turn_events
@@ -75,7 +75,7 @@ from .message_images.runtime import MessageImageReader
 from .canonical_identity import resolve_canonical_owners
 from .scope_policy_store import (
     policy_baseline, load_scope_policy, ScopePolicyConflict, ensure_scope_policy, update_scope_policy,
-    invalidate_scope_participation,
+    PARTICIPATION_LABELS, invalidate_scope_participation,
 )
 from .companion_admin_queries import companion_reviews, companion_review_detail
 from .companion_admin_projection import CompanionAdminError, project_companion
@@ -267,6 +267,8 @@ class AgentAdminService:
         }
 
     async def scope_settings(self, scope_ref: str) -> dict[str, object]:
+        from utils.llm_model_core.provider import requests_fast_tier
+
         scope = await self._scope(scope_ref)
         async with persona_scope_lock(scope.id):
             persona = await resolve_scope_persona(self.config, scope.id)
@@ -299,12 +301,37 @@ class AgentAdminService:
                 "etag": f'"{scope.scope_ref}:{revision}:{fingerprint}"',
                 "personas": [{"key": key, "name": definition.name} for key, definition in self.config.persona.personas.items()],
                 "model": model,
+                "fast_requested": requests_fast_tier(model),
             }
+
+    async def preview_group_trigger(self, scope_ref: str, sample: Mapping[str, object]) -> dict[str, object]:
+        """Bind an administrator's sample to an already observed public channel."""
+        from pydantic import ValidationError
+
+        from .triggering import TriggerProbe, trigger_runtime
+
+        scope = await self._scope(scope_ref)
+        async with get_session() as db:
+            kind = await db.get(ScopeChannelKind, scope.id)
+        if kind is None or kind.kind != "text":
+            raise AgentAdminError("只能在公开频道试跑群聊规则", code="not_public_channel", status=400)
+        try:
+            probe = TriggerProbe.model_validate({
+                **dict(sample),
+                "platform": scope.platform,
+                "account_id": scope.account_id,
+                "channel_id": scope.channel_id,
+                "guild_id": scope.guild_id,
+            })
+        except ValidationError as exc:
+            raise AgentAdminError("无效的规则试跑样本", code="invalid_trigger_sample", status=400) from exc
+        decision = trigger_runtime.evaluate(self.config.participation.triggers, probe, dry_run=True)
+        return {"status": decision.status, "rule": decision.rule, "retry_after_seconds": decision.retry_after_seconds}
 
     async def update_scope_settings(self, scope_ref: str, payload: dict[str, object], *, etag: str) -> dict[str, object]:
         if set(payload) - {"persona_key", "participation"} or "participation" not in payload:
             raise AgentAdminError("设置字段无效", code="invalid_settings")
-        if payload["participation"] not in ("directed", "followup"):
+        if not isinstance(payload["participation"], str) or payload["participation"] not in PARTICIPATION_LABELS:
             raise AgentAdminError("参与方式无效", code="invalid_settings")
         explicit = "persona_key" in payload
         if explicit and (not isinstance(payload["persona_key"], str) or payload["persona_key"] not in self.config.persona.personas):
@@ -546,7 +573,10 @@ class AgentAdminService:
         return {
             "view": view,
             "inspection": inspection,
-            "events": [self._serialize_event(event) for event in events],
+            "events": [
+                self._serialize_event(event) for event in events
+                if view != "reading" or event.event_type != "persona_state"
+            ],
             "revision": digest.hexdigest(),
         }
 
@@ -587,6 +617,7 @@ class AgentAdminService:
                 **result,
                 "persona": None,
                 "context": None,
+                "relationship_style": turn_relationship_style(events) if turn.trigger_kind == "message" else [],
                 "tool_calls": reading_tool_calls(events, reading_paths, turn_status=turn.status),
                 "evidence_turns": [],
             }

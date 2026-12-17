@@ -7,7 +7,7 @@ import json
 from typing import Literal
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import field, dataclass
 from collections.abc import Mapping, Iterator, Sequence
 
 from utils.request_text import request_clauses
@@ -16,7 +16,37 @@ from .types import ChatMessage
 
 MEDIA_UNAVAILABLE_MARKER = "[MEDIA_UNAVAILABLE]"
 
-_RENDER_TOOL = r"(?:html2pic|markdown2pic|md2pic|jinja2pic)"
+MediaKind = Literal["image", "audio", "video", "file", "message"]
+_DELIVERY_ACTION = (
+    r"(?:发(?:送)?|传|贴|补发|给我|提供|交付|下载|导出|打包|生成|制作|做成|转成|绘制|画(?!画)|"
+    r"send|share|attach|provide|deliver|export|download|generate|create|draw)"
+)
+_EXPLICIT_MEDIA_TERMS: dict[MediaKind, str] = {
+    "audio": r"语音|音频|声音|\b(?:audio|voice|mp3|wav|ogg)\b",
+    "video": r"视频|录像|\b(?:video|mp4|webm)\b",
+    "file": r"文件|附件|压缩包|源码包|\b(?:files?|attachments?|archive|zip|pdf|csv|svg|txt|docx|xlsx|pptx)\b",
+    "message": r"合并转发|合并消息|\bmerged forward\b",
+}
+_TYPED_DELIVERY = {
+    kind: re.compile(
+        rf"{_DELIVERY_ACTION}.{{0,24}}(?:{term})|(?:{term}).{{0,16}}{_DELIVERY_ACTION}"
+        rf"|(?:{term})\s*(?:呢|在哪里|在哪儿|没发|漏发)", re.IGNORECASE,
+    )
+    for kind, term in _EXPLICIT_MEDIA_TERMS.items()
+}
+_IMAGE_DELIVERY = re.compile(
+    rf"{_DELIVERY_ACTION}.{{0,24}}(?:头像|原图|照片|图片|插图|图像|贴纸|表情包|\b(?:image|picture|photo|sticker|gif|png|jpeg|webp)\b)"
+    r"|(?:头像|原图|图片|照片)(?:呢|在哪|没发|漏发|发来|发给我)", re.IGNORECASE,
+)
+
+_AUDIO_REQUEST = re.compile(
+    r"(?:用|以)\s*(?:语音|音频|声音)\s*(?:说|讲|念|读|回复|回答|告诉)"
+    r"|(?:说|讲|念|读)\s*(?:一|两|几)?(?:句|段|下)?\s*(?:语音|音频)"
+    r"|(?:speak|say|read|reply|answer).{0,12}(?:by|in|with|using)\s+(?:voice|audio)",
+    re.IGNORECASE,
+)
+
+_RENDER_TOOL = r"(?:html2pic|markdown2pic|md2pic|jinja2pic|render_mermaid)"
 _MEDIA_TERM = r"(?:图|图片|照片|表情包|贴纸|语音|音频|image|picture|photo|sticker|voice|audio)"
 _IMAGE_OUTPUT_TERM = r"(?:图|图片|照片|形象|画面|插画|头像|海报|场景|\[图片\])"
 _MEDIA_GENERATION_ACTION = r"(?:画(?!画)|绘制|生成|创作)"
@@ -69,12 +99,7 @@ _MEDIA_REQUEST_PATTERNS = (
         r"(?:渲染|转成|转为|转换成)\s*(?:图片|图).{0,12}(?:发我|发给我|给我)",
         re.IGNORECASE,
     ),
-    re.compile(
-        r"(?:用|以)\s*(?:语音|音频|声音)\s*(?:说|讲|念|读|回复|回答|告诉)"
-        r"|(?:说|讲|念|读)\s*(?:一|两|几)?(?:句|段|下)?\s*(?:语音|音频)"
-        r"|(?:speak|say|read|reply|answer).{0,12}(?:by|in|with|using)\s+(?:voice|audio)",
-        re.IGNORECASE,
-    ),
+    _AUDIO_REQUEST,
     re.compile(
         rf"(?:来|发|传|贴|补|给我|让我|想看|看看|看下|瞧瞧).{{0,10}}"
         rf"(?:一|两|几)?(?:张|个|段)?\s*{_MEDIA_TERM}",
@@ -151,9 +176,6 @@ _WEB_IMAGE_REFERENCE_REQUEST = re.compile(
 )
 
 
-MAX_IMAGE_REFERENCES = 4
-
-
 @dataclass(frozen=True, slots=True)
 class MediaIntent:
     """Host decisions derived only from the current unquoted user request."""
@@ -161,6 +183,7 @@ class MediaIntent:
     media_requested: bool = False
     requires_source_edit: bool = False
     requires_web_reference: bool = False
+    delivery_kinds: frozenset[MediaKind] = frozenset()
 
     @property
     def requires_provenance(self) -> bool:
@@ -178,24 +201,30 @@ class ImageProvenance:
     source_digest: str = ""
     reference_digests: tuple[str, ...] = ()
 
-    def satisfies(self, intent: MediaIntent) -> bool:
-        if intent.requires_source_edit and (self.kind != "edited" or not self.source_image_ref):
-            return False
-        if len(self.reference_image_refs) != len(self.reference_sources):
-            return False
-        if intent.requires_web_reference and not any(
-            ref and source == "web" for ref, source in zip(self.reference_image_refs, self.reference_sources)
-        ):
-            return False
-        return True
-
-
 @dataclass(slots=True)
 class MediaDeliveryRequirements:
     intent: MediaIntent
-    confirmed: bool = False
     required_source: tuple[str, str] | None = None
     required_references: tuple[tuple[str, str], ...] = ()
+    contextual_kind: MediaKind | None = None
+    receipts: list[tuple[MediaKind, ImageProvenance | None]] = field(default_factory=list)
+
+    @property
+    def requested(self) -> bool:
+        return self.intent.media_requested or self.intent.requires_provenance or self.contextual_kind is not None
+
+    @property
+    def missing_kinds(self) -> frozenset[MediaKind]:
+        requested = self.intent.delivery_kinds
+        if self.intent.requires_provenance:
+            requested |= {"image"}
+        if self.contextual_kind is not None:
+            requested |= {self.contextual_kind}
+        if not requested and self.intent.media_requested:
+            requested = frozenset({"image"})
+        return requested.difference(
+            kind for kind, provenance in self.receipts if kind != "image" or self.accepts(provenance)
+        )
 
     def bind_source(self, image_ref: str, digest: str) -> None:
         """Bind an explicitly selected source to its actual immutable pixels."""
@@ -205,17 +234,24 @@ class MediaDeliveryRequirements:
         self.required_references = tuple(images)
 
     def accepts(self, provenance: ImageProvenance | None) -> bool:
+        if not self.intent.requires_provenance and self.required_source is None and not self.required_references:
+            return True
+        if provenance is None:
+            return False
+        if self.intent.requires_source_edit and (provenance.kind != "edited" or not provenance.source_image_ref):
+            return False
         if self.required_source is not None and (
-            provenance is None or (provenance.source_image_ref, provenance.source_digest) != self.required_source
+            provenance.source_image_ref, provenance.source_digest
+        ) != self.required_source:
+            return False
+        if self.required_references and not set(self.required_references).issubset(
+            zip(provenance.reference_image_refs, provenance.reference_digests)
         ):
             return False
-        if self.required_references:
-            if provenance is None or len(provenance.reference_image_refs) != len(provenance.reference_digests):
-                return False
-            actual = set(zip(provenance.reference_image_refs, provenance.reference_digests))
-            if any(reference not in actual for reference in self.required_references):
-                return False
-        return not self.intent.requires_provenance or (provenance is not None and provenance.satisfies(self.intent))
+        return not self.intent.requires_web_reference or any(
+            ref and source in {"web", "web_page"}
+            for ref, source in zip(provenance.reference_image_refs, provenance.reference_sources)
+        )
 
 
 _MEDIA_REQUIREMENTS: ContextVar[MediaDeliveryRequirements | None] = ContextVar(
@@ -247,22 +283,33 @@ _CANCEL = re.compile(
     r"|^(?:never mind|nevermind|cancel(?: that)?|stop|do not do (?:it|that))$",
     re.IGNORECASE,
 )
+_REPAIR_ACTION = r"修(?:一下|一修|下|复|补|图)"
 _NEGATED_ACTION = re.compile(
     r"(?:别|不要(?!只)|不用|无需|禁止|不是(?:让|要)?|不需要).{0,60}"
-    r"(?:删|移除|消除|去掉|抹掉|擦除|替换|换|改|调整|修正|编辑|重绘|重画|画|生成|参考|搜索|截图|发)"
+    rf"(?:删|移除|消除|去掉|抹掉|擦除|替换|换|改|调整|修正|{_REPAIR_ACTION}|编辑|重绘|重画|画|生成|参考|搜索|截图|发)"
     r"|\b(?:do not|don't|dont|without|no need to|stop)\b",
     re.IGNORECASE,
 )
 _SOURCE_TARGET = re.compile(
-    r"(?:这|那|原|源|上传|提供|刚才|群里).{0,12}(?:图|照片|头像)|头像|背景|底图|图中|图里|图片中"
-    r"|\b(?:this|that|source|original|uploaded)\s+(?:image|picture|photo)|\b(?:avatar|background)\b",
+    r"(?:这|那|原|源|上传|提供|刚才|群里|引用|回复|编辑|修复|修改).{0,12}(?:图|照片|头像)|头像|背景|底图|图中|图里|图片中|修图"
+    r"|\b(?:this|that|source|original|uploaded|quoted|replied-to|edit|retouch)\s+(?:an?\s+)?(?:image|picture|photo)"
+    r"|\b(?:avatar|background)\b",
     re.IGNORECASE,
 )
+_EDIT_ACTION = (
+    rf"(?:删(?:掉|除)?|移除|消除|去掉|抹掉|擦除|替换|换(?:掉|成)?|改(?:下|一下|一改|成)?|"
+    rf"修改|调整|修正|{_REPAIR_ACTION}|编辑|重绘|重画|弄成|变成|转成|裁(?:掉|剪)|加(?:上|个|一条))"
+)
 _EDIT_COMMAND = re.compile(
-    r"^(?:(?:请(?:你)?|帮我|给我|麻烦(?:你)?|能不能|可以|能否)\s*)*(?:把|将).{0,100}"
-    r"(?:删(?:掉|除)?|移除|消除|去掉|抹掉|擦除|替换|换(?:掉|成)?|修改|调整|修正|编辑|重绘|重画|改成)"
-    r"|^(?:(?:请(?:你)?|帮我|给我|麻烦(?:你)?|直接)\s*)*(?:删(?:掉|除)?|移除|消除|去掉|抹掉|擦除|替换|换(?:掉|成)?|修改|调整|修正|编辑|重绘|重画).{0,100}"
-    r"|^(?:please\s+)?(?:edit|replace|remove|erase|change|redraw|modify)\b",
+    rf"^(?:(?:请(?:你)?|帮我|给我|麻烦(?:你)?|能不能|可以|能否|你)\s*)*(?:把|将|给|在).{{0,100}}{_EDIT_ACTION}"
+    rf"|^(?:(?:请(?:你)?|帮我|给我|麻烦(?:你)?|直接|你|能不能|可以|能否)\s*)*{_EDIT_ACTION}"
+    rf"|^(?:这|那|原|引用|回复).{{0,8}}(?:图|照片).{{0,28}}{_EDIT_ACTION}"
+    r"|^(?:(?:please|can you|could you|would you)\s+)*(?:edit|replace|remove|erase|change|redraw|modify|retouch)\b",
+    re.IGNORECASE,
+)
+_NON_IMAGE_SUBJECT = re.compile(
+    r"网页|网站|页面|前端|源码|代码|视频|音频|语音|文档|文件"
+    r"|\b(?:webpage|web\s+page|website|code|document|video|audio|voice|file)\b",
     re.IGNORECASE,
 )
 
@@ -270,11 +317,13 @@ _EDIT_COMMAND = re.compile(
 def build_media_intent(raw_user_text: str, *, has_image_inputs: bool = False) -> MediaIntent:
     """Parse once before enrichment; observations and historical text confer no rights."""
 
-    media = edit = web = screenshot = False
+    edit = web = screenshot = False
+    kinds: set[MediaKind] = set()
     active_clauses: list[str] = []
     for clause in request_clauses(raw_user_text):
         if _CANCEL.search(clause):
-            media = edit = web = screenshot = False
+            edit = web = screenshot = False
+            kinds.clear()
             active_clauses.clear()
             continue
         if _DISCUSSION.search(clause):
@@ -286,14 +335,19 @@ def build_media_intent(raw_user_text: str, *, has_image_inputs: bool = False) ->
                 clause,
                 re.IGNORECASE,
             ):
-                media = edit = web = screenshot = False
+                removed = _explicit_media_kinds(clause)
+                if removed and "image" not in removed:
+                    kinds.difference_update(removed)
+                    continue
+                edit = web = screenshot = False
+                kinds.clear()
                 active_clauses.clear()
                 continue
             if re.search(r"参考|搜索|网上|网页|\b(?:web|online|reference)\b", clause, re.IGNORECASE):
                 web = False
                 active_clauses.clear()
             if re.search(
-                r"删|移除|消除|去掉|擦除|替换|换|改|编辑|重绘|重画|\b(?:edit|replace|remove|erase|change|redraw|modify)\b",
+                rf"删|移除|消除|去掉|擦除|替换|换|改|{_REPAIR_ACTION}|编辑|重绘|重画|\b(?:edit|replace|remove|erase|change|redraw|modify)\b",
                 clause,
                 re.IGNORECASE,
             ):
@@ -301,30 +355,45 @@ def build_media_intent(raw_user_text: str, *, has_image_inputs: bool = False) ->
             if _WEBPAGE_SCREENSHOT_NEGATION.search(clause):
                 screenshot = False
             if _NEGATED_MEDIA_REQUEST.search(clause) or not (edit or web or screenshot):
-                media = False
+                kinds.discard("image")
             continue
         active_clauses.append(clause)
-        command = bool(_EDIT_COMMAND.search(clause))
+        non_image = bool(_NON_IMAGE_SUBJECT.search(clause) and not re.search(_IMAGE_OUTPUT_TERM, clause))
+        command = not non_image and bool(_EDIT_COMMAND.search(clause))
         edit = edit or (command and (has_image_inputs or bool(_SOURCE_TARGET.search(clause))))
         screenshot = screenshot or bool(
             _WEBPAGE_SCREENSHOT_REQUEST.search(clause) and not _WEBPAGE_SCREENSHOT_REFERENCE.search(clause)
         )
         web = web or bool(_WEB_IMAGE_REFERENCE_REQUEST.search(" ".join(active_clauses)))
-        media = (
-            media
-            or edit
-            or screenshot
-            or web
-            or any(pattern.search(clause) for pattern in _MEDIA_REQUEST_PATTERNS if pattern is not _IMAGE_EDIT_PATTERN)
-        )
-    return MediaIntent(media, edit, web)
+        explicit = _explicit_media_kinds(clause)
+        if explicit:
+            kinds.update(explicit)
+        elif (not non_image or re.search(_RENDER_TOOL, clause, re.IGNORECASE)) and any(
+            pattern.search(clause) for pattern in _MEDIA_REQUEST_PATTERNS if pattern is not _IMAGE_EDIT_PATTERN
+        ):
+            kinds.add("image")
+    if edit or web or screenshot:
+        kinds.add("image")
+    return MediaIntent(bool(kinds), edit, web, frozenset(kinds))
 
 
-def requests_contextual_media_delivery(raw_user_text: str, messages: Sequence[ChatMessage]) -> bool:
+def _explicit_media_kinds(clause: str) -> set[MediaKind]:
+    kinds = {kind for kind, pattern in _TYPED_DELIVERY.items() if pattern.search(clause)}
+    if _AUDIO_REQUEST.search(clause):
+        kinds.add("audio")
+    # A video/audio file or a standalone SVG is one deliverable, not two.
+    if re.search(r"(?:音频|语音|视频)文件|\b(?:audio|voice|video) files?\b", clause, re.IGNORECASE):
+        kinds.discard("file")
+    if _IMAGE_DELIVERY.search(clause) and not re.search(r"\bsvg\b", clause, re.IGNORECASE):
+        kinds.add("image")
+    return kinds
+
+
+def contextual_media_kind(raw_user_text: str, messages: Sequence[ChatMessage]) -> MediaKind | None:
     """Use history only to resolve the target of an explicit current send request."""
     clauses = request_clauses(raw_user_text)
     if not clauses or not _CONTEXTUAL_MEDIA_DELIVERY.fullmatch(clauses[-1]):
-        return False
+        return None
     latest = next(
         (index for index in range(len(messages) - 1, -1, -1) if messages[index].get("role") == "user"), len(messages)
     )
@@ -337,10 +406,18 @@ def requests_contextual_media_delivery(raw_user_text: str, messages: Sequence[Ch
             text,
             re.IGNORECASE,
         ):
-            return False
+            return None
+        if re.search(_EXPLICIT_MEDIA_TERMS["audio"], text, re.IGNORECASE):
+            return "audio"
+        if re.search(_EXPLICIT_MEDIA_TERMS["video"], text, re.IGNORECASE):
+            return "video"
         if _RECENT_MEDIA_CONTEXT.search(text):
-            return True
-    return False
+            return "image"
+    return None
+
+
+def requests_contextual_media_delivery(raw_user_text: str, messages: Sequence[ChatMessage]) -> bool:
+    return contextual_media_kind(raw_user_text, messages) is not None
 
 
 def _user_text(content: object) -> str:

@@ -217,7 +217,7 @@ async def test_web_creation_and_source_edit_upload_original_pixels_then_confirm(
                 with (
                     image_inputs_scope(inputs),
                     llm_chat_delivery_scope(state),
-                    media_intent_scope(intent) as requirements,
+                    media_intent_scope(intent),
                     turn_resolution_scope(TurnResolution()),
                     llm_chat_tool_trace_scope(recorder),
                     llm_chat_tool_execution_scope(call.execution_ref),
@@ -239,14 +239,10 @@ async def test_web_creation_and_source_edit_upload_original_pixels_then_confirm(
                             item["audit_status"] == "unrecorded" and item["status"] == "ready" for item in attachments
                         )
                         assert all("image_ref" not in item and "attachment_ref" not in item for item in attachments)
-                        assert not requirements.confirmed
                         assert state.confirmed_media_deliveries == 0
                         with pytest.raises(DeliveryError):
                             await finish_turn("delivered")
-                        with pytest.raises(DeliveryError):
-                            await send(session, [{"type": "text", "text": "Already done"}])
                         await send(session, [{"type": "media", "media_ref": prepared["media_ref"]}])
-                        assert requirements.confirmed
                         assert state.confirmed_media_deliveries == 1
                         assert await finish_turn("delivered") == {"outcome": "delivered"}
                         image = cast(Any, session).sent[-1].get(Image)[0]
@@ -258,7 +254,7 @@ async def test_web_creation_and_source_edit_upload_original_pixels_then_confirm(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("failure", ["unknown", "cancelled"])
-async def test_unconfirmed_send_never_completes_or_reuses_resource(tmp_path: Path, failure: str) -> None:
+async def test_unconfirmed_send_never_completes_or_reuses_resource(failure: str) -> None:
     from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
     from plugins.llm_chat.tools._rendering import prepare_image_bytes
     from plugins.llm_chat.tools.finish_turn import finish_turn
@@ -270,7 +266,7 @@ async def test_unconfirmed_send_never_completes_or_reuses_resource(tmp_path: Pat
     intent = MediaIntent(True, False, True)
     with (
         llm_chat_delivery_scope(state),
-        media_intent_scope(intent) as requirements,
+        media_intent_scope(intent),
         turn_resolution_scope(TurnResolution()),
     ):
         async with prepared_media_scope():
@@ -286,7 +282,6 @@ async def test_unconfirmed_send_never_completes_or_reuses_resource(tmp_path: Pat
             error = asyncio.CancelledError if failure == "cancelled" else DeliveryError
             with pytest.raises(error):
                 await send(session, [{"type": "media", "media_ref": prepared["media_ref"]}])
-            assert not requirements.confirmed
             assert state.delivery_attempts == 1
             assert state.confirmed_deliveries == 0
             with pytest.raises(DeliveryError):
@@ -297,12 +292,9 @@ async def test_unconfirmed_send_never_completes_or_reuses_resource(tmp_path: Pat
 
 
 @pytest.mark.asyncio
-async def test_web_requirement_rejects_nonweb_foreign_and_missing_references(tmp_path: Path) -> None:
-    from agno.media import Image as AgnoImage
-
+async def test_foreign_and_literal_image_references_never_reach_provider(tmp_path: Path) -> None:
     from plugins.llm_chat.tools.edit_image import ImageEditToolContext, register_edit_image
     from plugins.llm_chat.tools.generate_image import ImageGenerationToolContext, register_generate_image
-    from plugins.llm_chat.native_image_delivery import NativeImageBuffer
 
     async def forbidden_provider(**_kwargs: Any) -> object:
         pytest.fail("Unauthorized inputs must fail before reaching the provider")
@@ -343,8 +335,6 @@ async def test_web_requirement_rejects_nonweb_foreign_and_missing_references(tmp
     session = cast(Session, _Session())
     inputs = ImageInputs(attachment_root=tmp_path / "current")
     foreign = ImageInputs(attachment_root=tmp_path / "foreign")
-    direct_ref = inputs.register_bytes(session, source="direct", key="direct", data=_PNG, index=1)
-    web_ref = inputs.register_bytes(session, source="web", key="web", data=_PNG)
     foreign_ref = foreign.register_bytes(session, source="web", key="foreign", data=_PNG)
     try:
         with (
@@ -354,16 +344,11 @@ async def test_web_requirement_rejects_nonweb_foreign_and_missing_references(tmp
         ):
             async with prepared_media_scope():
                 with pytest.raises(DeliveryError):
-                    await generate(session, "A new image")
-                with pytest.raises(DeliveryError):
-                    await generate(session, "A new image", reference_image_refs=[direct_ref])
-                with pytest.raises(DeliveryError):
                     await generate(session, "A new image", reference_image_refs=[foreign_ref])
                 with pytest.raises(DeliveryError):
-                    await edit(session, "Modify this image", web_ref)
-                native = NativeImageBuffer(None)
-                assert native.capture(object(), (AgnoImage(content=_PNG),))
-                assert native.images == []
+                    await edit(session, "Modify this image", foreign_ref)
+                with pytest.raises(DeliveryError, match="Unknown image reference"):
+                    await generate(session, "A new image", reference_image_refs=["https://example.com/image.png"])
     finally:
         await inputs.aclose()
         await foreign.aclose()

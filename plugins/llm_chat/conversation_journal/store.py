@@ -710,6 +710,7 @@ async def native_message_state(
                         JournalMessage.speaker_id,
                         JournalMessage.direction,
                         JournalMessageVersion.image_count,
+                        JournalMessageVersion.content_available,
                         JournalMessageVersion.fingerprint,
                         JournalMessageVersion.reply_to_native_id,
                     )

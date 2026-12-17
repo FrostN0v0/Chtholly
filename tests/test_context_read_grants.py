@@ -60,19 +60,19 @@ async def _session(channel="channel"):
     return scope, context_session
 
 
-async def _turn(context_session):
+async def _turn(context_session, *, user_id="alice"):
     return await session_manager.start_turn(
         context_session,
         trigger_message_id="trigger",
-        user_id="alice",
-        user_name="Alice",
+        user_id=user_id,
+        user_name=user_id.title(),
         conversation_user_id=None,
         fresh_context=False,
     )
 
 
 async def _execution(factory, context_session, *, arguments=None, result=None):
-    turn = await _turn(context_session)
+    turn = await _turn(context_session, user_id="bob")
     async with factory() as db:
         call = AgentEvent(
             turn_id=turn.id,
@@ -255,10 +255,10 @@ async def test_anchor_is_authoritative_and_private_fields_never_become_grants(gr
             "audit_result": {"secret": "private"},
         },
     )
-    anchor = await session_manager.pin_event(scope.id, call.id, label="Original", created_by_user_id="alice")
+    anchor = await session_manager.pin_event(scope.id, call.id, label="Original", created_by_user_id="webui")
     inactive_call, _ = await _execution(grant_store, first)
     inactive_anchor = await session_manager.pin_event(
-        scope.id, inactive_call.id, label="Old", created_by_user_id="alice"
+        scope.id, inactive_call.id, label="Old", created_by_user_id="webui"
     )
     async with grant_store() as db:
         attached = await db.merge(inactive_anchor)
@@ -354,7 +354,7 @@ async def test_private_audit_never_issues_anchor_grants_or_handoff(grant_store, 
         await agent_query.read_event_payload(access, event_ref=call.event_ref, path="arguments", max_chars=2000)
     with pytest.raises(agent_query.AgentQueryError):
         await agent_query.pin_context_payload(
-            replace(access, allow_context_pin=True), event_ref=call.event_ref, label="No receipt grant"
+            access, event_ref=call.event_ref, label="No receipt grant"
         )
 
 

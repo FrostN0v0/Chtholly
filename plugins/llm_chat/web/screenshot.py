@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, cast
 from playwright.async_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeoutError
 
 from .policy import WebAccessError, normalize_public_url
-from .safe_browser import public_browser_page
+from .safe_browser import public_browser_page, navigate_public_browser
 from .screenshot_dom import (
     settle_page,
     hide_fixed_elements,
@@ -67,11 +67,7 @@ async def capture_public_page_screenshot(
     ) as (page, proxy):
         page.set_default_timeout(5000)
         try:
-            response = await page.goto(
-                normalized_url,
-                wait_until="domcontentloaded",
-                timeout=_SCREENSHOT_PAGE_TIMEOUT_MS,
-            )
+            response = await navigate_public_browser(page, proxy, normalized_url, timeout_ms=_SCREENSHOT_PAGE_TIMEOUT_MS)
         except (PlaywrightError, PlaywrightTimeoutError) as exc:
             if proxy.main_error is not None:
                 raise proxy.main_error from exc

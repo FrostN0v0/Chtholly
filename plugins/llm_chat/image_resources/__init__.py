@@ -10,7 +10,6 @@ from .store import (
     resources_for_task,
     resources_for_turn,
     bind_resources_to_task,
-    restore_required_resources,
     initialize_image_resource_store,
 )
 from .tools import register_image_resource_tools
@@ -26,5 +25,4 @@ __all__ = [
     "bind_resources_to_task",
     "initialize_image_resource_store",
     "register_image_resource_tools",
-    "restore_required_resources",
 ]

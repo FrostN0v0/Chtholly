@@ -15,15 +15,14 @@ from ..steering import SteerPending, current_steering, check_steer_boundary
 from ._delivery import send_with_delivery
 from ..questions import store
 from ..core.types import JSONType
-from ..image_inputs import current_image_inputs
 from ._registration import register_tool
 from ..agent_context import current_agent_access, current_agent_access_is_live
 from ..core.delivery import DeliveryRejected, reserve_message, release_unstarted_message, require_llm_chat_delivery
 from ..core.tool_trace import current_tool_trace
 from ..image_resources import resources_for_task, resources_for_turn, bind_resources_to_task
 from ..questions.delivery import settle, question_delivery_scope
+from ..questions.media import capture_question_media
 from ..questions.checkpoint import build_checkpoint
-from ..core.prose_linebreaks import prose_layout_error
 
 
 def _question_text(text: str, options: list[str]) -> str:
@@ -76,25 +75,21 @@ def register_ask_tool(
         if not isinstance(allow_free_text, bool) or (not allow_free_text and not labels):
             raise DeliveryRejected("A question needs options or free text")
         text = _question_text(question.strip(), labels)
-        if error := prose_layout_error(text):
-            raise DeliveryRejected(error)
         steering = current_steering()
 
         def seal_question() -> None:
             if steering is not None and not steering.seal():
                 raise SteerPending("New input arrived before question delivery")
 
-        # Reserve before checkpointing; a rejected layout/budget must not persist a send intent.
+        # Validate the message before persisting a send intent.
         reserve_message(text, media_count=0)
         trace = current_tool_trace()
         try:
-            inputs = current_image_inputs()
-            if inputs is not None:
-                await inputs.bind_media_requirements(session)
+            media = await capture_question_media(session)
             resources = await resources_for_turn(access.scope_id, access.user_id, access.turn_id)
             if access.task_ref:
                 resources = [*resources, *await resources_for_task(access.scope_id, access.user_id, access.task_ref)]
-            checkpoint = build_checkpoint(trace.events if trace is not None else (), resources)
+            checkpoint = build_checkpoint(trace.events if trace is not None else (), resources, media=media)
             task, row, created = await store.create_intent(
                 access=access,
                 platform_user_id=str(session.user.id),

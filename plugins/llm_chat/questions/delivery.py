@@ -21,6 +21,12 @@ class QuestionDelivery:
 _ACTIVE: ContextVar[QuestionDelivery | None] = ContextVar("llm_chat_question_delivery", default=None)
 
 
+def question_is_sending() -> bool:
+    """The persisted question and its outgoing labels must remain identical."""
+    state = _ACTIVE.get()
+    return state is not None and not state.closed
+
+
 @contextmanager
 def question_delivery_scope(question_ref: str):
     state = QuestionDelivery(question_ref)

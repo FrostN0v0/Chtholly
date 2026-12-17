@@ -11,7 +11,7 @@ from arclet.entari import File, Session
 
 from utils.web_artifacts_core import Artifact, ArtifactOwner, ArtifactFileInfo
 
-from ..agent_context import current_agent_access
+from ..agent_context import current_agent_access, current_agent_access_is_live
 from ..core.delivery import DeliveryError, current_llm_chat_delivery
 from ..prepared_media import prepare_media
 from ..core.tool_trace import record_tool_evidence
@@ -41,23 +41,19 @@ class AuthorizedArtifactAccess:
 
     owner: ArtifactOwner
     is_operator: bool
-    turn_key: str
-    raw_user_text: str
 
 
 def require_authorized_access() -> AuthorizedArtifactAccess:
     """Bind model-selected operations to their active generation and trusted owner."""
 
     access = current_agent_access()
-    if access is None or current_llm_chat_delivery() is None:
+    if access is None or not current_agent_access_is_live() or current_llm_chat_delivery() is None:
         raise DeliveryError("web artifact tools must run inside an active llm_chat generation")
     if access.scope_id <= 0 or access.turn_id <= 0 or not access.user_id.strip():
         raise DeliveryError("valid current artifact owner and turn are required")
     return AuthorizedArtifactAccess(
         ArtifactOwner(access.scope_id, access.user_id),
         access.is_operator is True,
-        str(access.turn_id),
-        access.raw_user_text,
     )
 
 
@@ -213,12 +209,6 @@ def json_result(payload: Mapping[str, object]) -> str:
     return json.dumps(dict(payload), ensure_ascii=False, separators=(",", ":"))
 
 
-def normalized_limit(value: object, *, default: int, maximum: int) -> int:
-    if type(value) is not int:
-        return default
-    return min(maximum, max(1, value))
-
-
 def normalized_offset(value: object) -> int:
     if type(value) is not int or value < 0:
         raise DeliveryError("offset must be a non-negative integer")
@@ -238,7 +228,6 @@ __all__ = [
     "is_text_artifact_file",
     "json_result",
     "links_payload",
-    "normalized_limit",
     "normalized_offset",
     "record_artifact_evidence",
     "MAX_SOURCE_ZIP_BYTES",

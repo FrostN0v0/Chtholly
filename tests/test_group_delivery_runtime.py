@@ -26,7 +26,7 @@ from satori.adapters.onebot11.message import OneBot11MessageEncoder
 
 from plugins.llm_chat.steering import SteerPending, current_steering
 from plugins.llm_chat.channel_turns import steer_participant_turn
-from plugins.llm_chat.core.delivery import DeliveryState, llm_chat_delivery_scope
+from plugins.llm_chat.core.delivery import DeliveryRejected, DeliveryState, llm_chat_delivery_scope
 from plugins.llm_chat.group_delivery import (
     group_delivery_scope,
     install_group_delivery,
@@ -72,7 +72,7 @@ async def transport(monkeypatch, tmp_path):
         config.write_text("basic: {}\nplugins: {}\n", encoding="utf-8")
         EntariConfig.instance = EntariConfig.load(config)
     clock = Clock()
-    login = Login(sn=0, platform="qq-client", adapter="onebot", user=User("10", name="Bot"))
+    login = Login(sn=0, platform="onebot", adapter="onebot", user=User("10", name="Bot"))
     account = Account(login, ApiInfo(), [], EntariProtocol)
     network = SimpleNamespace(wire=[], hold="", entered=asyncio.Event(), gate=asyncio.Event(), outcome="success")
     prepared = {}
@@ -390,7 +390,9 @@ async def test_image_after_text_and_audio_preserves_model_order(transport) -> No
     assert state.delivered_texts == ["Listen first", "[audio]", "[image]"]
 
 
-async def test_audio_keeps_a_real_final_explanation_and_quotes_only_that_text(transport) -> None:
+@pytest.mark.parametrize("platform", ["onebot", "onebot11", "qq-client"])
+async def test_audio_keeps_a_real_final_explanation_and_quotes_only_that_text(transport, platform) -> None:
+    transport.login.platform = platform
     session, state = transport.session("voice-and-explanation"), transport.state()
     explanation = "The spoken phrase uses a formal register."
     with group_delivery_scope(session), llm_chat_delivery_scope(state):
@@ -402,6 +404,11 @@ async def test_audio_keeps_a_real_final_explanation_and_quotes_only_that_text(tr
                 tool_name="prepare_audio",
                 history_marker="[audio]",
             )
+            with pytest.raises(DeliveryRejected, match="standalone media message"):
+                await _send_msg(session, [
+                    {"type": "text", "text": "Intro"},
+                    {"type": "media", "media_ref": audio["media_ref"]},
+                ])
             await _send_msg(session, [{"type": "media", "media_ref": audio["media_ref"]}])
             assert await active_turn(session, state).deliver_model_reply(session, explanation)
     wire = transport.network.wire

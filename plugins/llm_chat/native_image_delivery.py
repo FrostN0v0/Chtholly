@@ -9,8 +9,7 @@ from collections.abc import Callable, Iterator, Awaitable
 
 from agno.media import Image
 
-from .core.delivery import DEFAULT_DELIVERY_LIMITS, DeliveryError, current_llm_chat_delivery
-from .core.media_delivery import current_media_requirements
+from .core.delivery import DeliveryError
 
 NativeImageSender = Callable[[object], Awaitable[bool]]
 
@@ -39,17 +38,6 @@ class NativeImageBuffer:
             self.owner = owner
         if self.owner is not owner:
             return False
-        requirements = current_media_requirements()
-        if requirements is not None and requirements.intent.requires_provenance:
-            return True
-        state = current_llm_chat_delivery()
-        remaining = (
-            state.limits.max_media_messages - state.media_messages
-            if state is not None
-            else DEFAULT_DELIVERY_LIMITS.max_media_messages
-        )
-        if len(self.images) + len(images) > remaining:
-            raise NativeImageDeliveryError("Native images exceed the remaining media delivery budget")
         self.images.extend(images)
         return True
 

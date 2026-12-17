@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from secrets import token_hex
 from sqlalchemy import update
 from .participant_exchange_models import ParticipantExchange, OWNED_TABLES
 from .db import transaction
-from .scope_policy_store import load_scope_policy
+from .scope_policy_store import ScopePolicySnapshot, load_scope_policy
+
+
+_FOLLOWUP_MINUTES = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,12 +33,17 @@ async def initialize_exchanges(db, *, now):
         updated_at=now.astimezone(UTC).replace(tzinfo=None) if now.tzinfo is not None else now))
 
 
-async def can_follow(db, scope_id: int, platform_user_id: str, policy) -> bool:
-    if policy.scope_id != scope_id or policy.participation != "followup":
+async def can_follow(
+    db, scope_id: int, platform_user_id: str, policy: ScopePolicySnapshot, *, idle_minutes: int = _FOLLOWUP_MINUTES,
+) -> bool:
+    if policy.scope_id != scope_id or not policy.allows_followup:
         return False
     row = await db.get(ParticipantExchange, (scope_id, platform_user_id))
-    return bool(row and row.status == "listening" and row.policy_revision == policy.revision
-                and row.persona_key == policy.persona_key and row.participation == "followup")
+    if (row is None or row.status != "listening" or row.policy_revision != policy.revision
+            or row.persona_key != policy.persona_key or row.participation != policy.participation):
+        return False
+    window = min(idle_minutes, _FOLLOWUP_MINUTES) if idle_minutes > 0 else _FOLLOWUP_MINUTES
+    return datetime.utcnow() - row.updated_at < timedelta(minutes=window)
 
 
 async def begin_exchange(policy, platform_user_id: str, turn_id: int, *, session_factory=None) -> ExchangeClaim | None:
@@ -68,7 +76,7 @@ async def settle_exchange(claim: ExchangeClaim, *, status: str, confirmed: int, 
         policy = await load_scope_policy(db, claim.scope_id)
         listening = (status == "completed" and confirmed > 0 and attempts == confirmed
                      and continuation == "listen" and policy is not None
-                     and policy.participation == row.participation == "followup"
+                     and policy.allows_followup and policy.participation == row.participation
                      and (policy.revision, policy.persona_key) == (claim.policy_revision, claim.persona_key))
         row.status = "listening" if listening else "closed"
         row.updated_at = datetime.utcnow()

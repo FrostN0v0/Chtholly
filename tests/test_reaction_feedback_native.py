@@ -75,9 +75,9 @@ async def test_late_old_worker_and_cleanup_cannot_erase_replacement(reaction_tra
     old = reaction_feedback.MessageReactionFeedback(session, pytest.fail)
     replacement = reaction_feedback.MessageReactionFeedback(session, pytest.fail)
     try:
-        await old.set_stage("processing")
+        await old.start()
         await transport.gate.entered.wait()
-        await replacement.tool_started("web_search")
+        await replacement.start()
         finishing = asyncio.create_task(replacement.finish("success"))
         await asyncio.sleep(0)
         transport.gate.release.set()
@@ -97,7 +97,7 @@ async def test_silent_finish_clears_processing_without_adding_read_state(reactio
     transport = reaction_transport
     feedback = reaction_feedback.MessageReactionFeedback(transport.session(message="701"), pytest.fail)
     try:
-        await feedback.set_stage("processing")
+        await feedback.start()
         await asyncio.wait_for(transport.applied.wait(), timeout=1)
         await feedback.finish_silent()
         assert transport.active == set()
@@ -124,11 +124,10 @@ async def test_native_protocol_timeout_fails_open_and_clears_worker(reaction_tra
     feedback = reaction_feedback.MessageReactionFeedback(session, warn, timeout_seconds=0.1)
     tasks_before = asyncio.all_tasks()
     try:
-        await feedback.set_stage("processing")
+        await feedback.start()
         await asyncio.wait_for(transport.gate.entered.wait(), timeout=1)
         assert await asyncio.wait_for(session.send("Reply without waiting for feedback"), timeout=1)
         await asyncio.wait_for(timed_out.wait(), timeout=1)
-        await feedback.tool_started("web_search")
         await feedback.finish("failed")
         assert len(warnings) == 1
         assert transport.wire == []

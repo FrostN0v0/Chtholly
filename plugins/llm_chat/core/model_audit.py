@@ -10,6 +10,7 @@ from dataclasses import field, dataclass
 from collections.abc import Mapping
 
 from .tool_trace_safety import redact_reference_text
+from .tool_privacy import private_tool_body
 
 ADMIN_ONLY_EVENT_TYPES = frozenset(
     {
@@ -80,13 +81,14 @@ def normalize_usage(value: object) -> dict[str, int | None]:
         return None
 
     result = {
-        "input_tokens": count("input_tokens", "prompt_tokens", "promptTokenCount"),
-        "output_tokens": count("output_tokens", "completion_tokens", "candidatesTokenCount"),
-        "total_tokens": count("total_tokens", "totalTokenCount"),
+        "input_tokens": count("input_tokens", "prompt_tokens", "promptTokenCount", "prompt_token_count"),
+        "output_tokens": count("output_tokens", "completion_tokens", "candidatesTokenCount", "candidates_token_count"),
+        "total_tokens": count("total_tokens", "totalTokenCount", "total_token_count"),
         "cached_input_tokens": count(
-            "cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens", "cachedContentTokenCount"
+            "cached_input_tokens", "cache_read_input_tokens", "cache_read_tokens", "cachedContentTokenCount",
+            "cached_content_token_count",
         ),
-        "reasoning_tokens": count("reasoning_tokens", "thoughtsTokenCount"),
+        "reasoning_tokens": count("reasoning_tokens", "thoughtsTokenCount", "thoughts_token_count"),
     }
     for detail_name, field_name, target in (
         ("prompt_tokens_details", "cached_tokens", "cached_input_tokens"),
@@ -109,6 +111,7 @@ class _Snapshot:
     redactions: list[dict[str, object]] = field(default_factory=list)
     overflow: bool = False
     active: set[int] = field(default_factory=set)
+    private_calls: set[str] = field(default_factory=set)
 
     def omit(self, path: str, kind: str, value: object) -> dict[str, object]:
         item: dict[str, object] = {"path": path, "type": kind}
@@ -195,6 +198,18 @@ class _Snapshot:
             try:
                 if isinstance(value, Mapping):
                     result: dict[str, object] = {}
+                    private = False
+                    if not schema:
+                        function = value.get("function")
+                        name = function.get("name") if isinstance(function, Mapping) else value.get("name")
+                        reference = value.get("tool_call_id") or value.get("tool_use_id") or value.get("call_id")
+                        private = private_tool_body(name) or (
+                            isinstance(reference, str) and reference in self.private_calls
+                        )
+                        if private:
+                            reference = value.get("id") or reference
+                            if isinstance(reference, str):
+                                self.private_calls.add(reference)
                     for key, child in value.items():
                         if self.nodes < 0:
                             result["__audit_overflow__"] = self.omit(path, "structure_limit", value)
@@ -210,7 +225,9 @@ class _Snapshot:
                         is_schema = schema or (
                             key in {"parameters", "input_schema"} and ("tools" in path or "functions" in path)
                         )
-                        if not schema and (_SECRET_KEY.search(key) or key.casefold() == "token"):
+                        if private and key in {"arguments", "args", "input", "output", "response", "content", "result"}:
+                            result[safe_key] = self.omit(child_path, "private_tool_body", child)
+                        elif not schema and (_SECRET_KEY.search(key) or key.casefold() == "token"):
                             result[safe_key] = self.omit(child_path, "credential", child)
                         elif schema and key in {"default", "example", "examples"} and _SECRET_KEY.search(path):
                             result[safe_key] = self.omit(child_path, "credential", child)

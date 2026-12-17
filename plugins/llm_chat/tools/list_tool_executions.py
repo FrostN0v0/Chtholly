@@ -15,7 +15,7 @@ from ..agent_context import current_agent_access
 
 def register_list_tool_executions(dispatcher: PluginDispatcher[JSONType]) -> Subscriber[JSONType]:
     async def list_tool_executions(session_ref: str = "", limit: int = 20) -> str:
-        """List tool executions from the current or explicitly authorized archived context session.
+        """List the current participant's tool executions from a session in this chat scope.
 
         Use this to locate a prior execution before reading a specific result. Empty session_ref selects the current
         session. Internal references must not be exposed to the user.

@@ -18,6 +18,7 @@ from .agent_admin import AgentAdminService
 from .tool_runtime import get_registered_tool_schemas
 from .agent_webui_api import create_agent_sessions_router
 from .activity_stream import ActivityStream, create_activity_updates_router
+from .triggering.webui import create_trigger_router
 
 _EXTENSION_ID = "llm_chat.sessions"
 _PAGE_KEY = "llm-chat-sessions"
@@ -61,6 +62,7 @@ if plug is not None:
     route_start = len(app.router.routes)
     app.include_router(router)
     app.include_router(create_activity_updates_router(updates))
+    app.include_router(create_trigger_router(lambda: config.participation.triggers, auth_dependency=require_auth))
     registered_routes = tuple(app.router.routes[route_start:])
     plugin.collect_disposes(lambda: _remove_registered_routes(app, registered_routes))
 

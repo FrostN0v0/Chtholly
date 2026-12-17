@@ -34,7 +34,6 @@ from .validation import (
     validate_entry,
     validate_title,
     sniff_image_mime,
-    validate_turn_key,
     validate_ttl_hours,
     validate_input_files,
     validate_delete_paths,
@@ -87,13 +86,6 @@ CREATE TABLE IF NOT EXISTS artifact_files (
     encoding TEXT NOT NULL,
     PRIMARY KEY (artifact_ref, path)
 );
-CREATE TABLE IF NOT EXISTS turn_publications (
-    owner_scope INTEGER NOT NULL,
-    owner_user TEXT NOT NULL,
-    turn_key TEXT NOT NULL,
-    publication_count INTEGER NOT NULL,
-    PRIMARY KEY (owner_scope, owner_user, turn_key)
-);
 CREATE TABLE IF NOT EXISTS project_versions (
     project_ref TEXT PRIMARY KEY,
     high_water INTEGER NOT NULL CHECK (high_water > 0)
@@ -125,7 +117,6 @@ _REQUIRED_ARTIFACT_COLUMNS = frozenset(
     }
 )
 _REQUIRED_FILE_COLUMNS = frozenset({"artifact_ref", "path", "mime", "size", "sha256", "encoding"})
-_REQUIRED_TURN_COLUMNS = frozenset({"owner_scope", "owner_user", "turn_key", "publication_count"})
 _REQUIRED_PROJECT_VERSION_COLUMNS = frozenset({"project_ref", "high_water"})
 
 
@@ -252,7 +243,6 @@ class ArtifactStore:
         entry: str = "index.html",
         previous_ref: str = "",
         ttl_hours: float = 24,
-        turn_key: str = "",
         delete_paths: Sequence[str] = (),
     ) -> Artifact:
         """Validate, stage, and atomically publish one immutable version."""
@@ -262,7 +252,6 @@ class ArtifactStore:
         clean_title = validate_title(title)
         clean_entry = validate_entry(entry)
         clean_ttl = validate_ttl_hours(ttl_hours)
-        clean_turn_key = validate_turn_key(turn_key)
         if not isinstance(previous_ref, str):
             raise ArtifactError("previous_ref must be a string")
         submitted = validate_input_files(files, self.limits)
@@ -327,7 +316,6 @@ class ArtifactStore:
                     now,
                     source_bytes=source_bytes,
                     zip_bytes=len(zip_data),
-                    turn_key=clean_turn_key,
                 )
                 os.replace(stage, final_dir)
                 self._fsync_directory(self._artifact_root)
@@ -366,16 +354,6 @@ class ArtifactStore:
                         for item in merged
                     ],
                 )
-                if clean_turn_key:
-                    conn.execute(
-                        """
-                        INSERT INTO turn_publications (owner_scope, owner_user, turn_key, publication_count)
-                        VALUES (?, ?, ?, 1)
-                        ON CONFLICT(owner_scope, owner_user, turn_key)
-                        DO UPDATE SET publication_count = publication_count + 1
-                        """,
-                        (owner.scope_id, owner.user_id, clean_turn_key),
-                    )
                 conn.commit()
                 transaction_started = False
                 moved_to_final = False
@@ -420,12 +398,14 @@ class ArtifactStore:
             self._require_active(row, self._now())
             return self._artifact_from_row(conn, row)
 
-    def list_owned(self, owner: ArtifactOwner, *, admin: bool = False, limit: int = 10) -> list[Artifact]:
-        """List active metadata newest first inside the owner's scope."""
+    def list_owned(self, owner: ArtifactOwner, *, admin: bool = False, limit: int = 10, offset: int = 0) -> list[Artifact]:
+        """Page through active metadata newest first inside the owner's scope."""
 
         self._require_owner(owner)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > _MAX_LIST_LIMIT:
             raise ArtifactError(f"limit must be an integer from 1 to {_MAX_LIST_LIMIT}")
+        if type(offset) is not int or not 0 <= offset <= 2**63 - 1:
+            raise ArtifactError("offset must be a non-negative SQLite integer")
         with self._lock:
             conn = self._connection()
             now = self._now()
@@ -434,18 +414,18 @@ class ArtifactStore:
                     """
                     SELECT * FROM artifacts
                     WHERE owner_scope = ? AND revoked = 0 AND expires_at > ?
-                    ORDER BY created_at DESC, id DESC LIMIT ?
+                    ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
                     """,
-                    (owner.scope_id, now, limit),
+                    (owner.scope_id, now, limit, offset),
                 ).fetchall()
             else:
                 rows = conn.execute(
                     """
                     SELECT * FROM artifacts
                     WHERE owner_scope = ? AND owner_user = ? AND revoked = 0 AND expires_at > ?
-                    ORDER BY created_at DESC, id DESC LIMIT ?
+                    ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
                     """,
-                    (owner.scope_id, owner.user_id, now, limit),
+                    (owner.scope_id, owner.user_id, now, limit, offset),
                 ).fetchall()
             return [self._artifact_from_row(conn, row) for row in rows]
 
@@ -703,8 +683,8 @@ class ArtifactStore:
 
     @staticmethod
     def _validate_schema(conn: sqlite3.Connection, *, require_project_versions: bool = True) -> None:
-        required_tables = {"artifacts", "artifact_files", "turn_publications"}
-        table_names = "'artifacts', 'artifact_files', 'turn_publications', 'project_versions'"
+        required_tables = {"artifacts", "artifact_files"}
+        table_names = "'artifacts', 'artifact_files', 'project_versions'"
         tables = {
             str(row[0])
             for row in conn.execute(f"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ({table_names})")
@@ -716,7 +696,6 @@ class ArtifactStore:
         required_columns = [
             ("artifacts", _REQUIRED_ARTIFACT_COLUMNS),
             ("artifact_files", _REQUIRED_FILE_COLUMNS),
-            ("turn_publications", _REQUIRED_TURN_COLUMNS),
         ]
         if "project_versions" in tables:
             required_columns.append(("project_versions", _REQUIRED_PROJECT_VERSION_COLUMNS))
@@ -975,7 +954,6 @@ class ArtifactStore:
         *,
         source_bytes: int,
         zip_bytes: int,
-        turn_key: str,
     ) -> None:
         owner_row = conn.execute(
             """SELECT COUNT(*) AS count FROM artifacts
@@ -989,16 +967,6 @@ class ArtifactStore:
         ).fetchone()
         if int(global_row["count"]) >= self.limits.max_active_global:
             raise ArtifactLimitError("store exceeds max_active_global")
-        if turn_key:
-            turn_row = conn.execute(
-                """
-                SELECT publication_count FROM turn_publications
-                WHERE owner_scope = ? AND owner_user = ? AND turn_key = ?
-                """,
-                (owner.scope_id, owner.user_id, turn_key),
-            ).fetchone()
-            if turn_row is not None and int(turn_row["publication_count"]) >= self.limits.max_per_turn:
-                raise ArtifactLimitError("owner exceeds max_per_turn")
         total = self._total_disk_bytes(conn)
         if total + source_bytes + zip_bytes > self.limits.max_total_bytes:
             raise ArtifactLimitError("store exceeds max_total_bytes")

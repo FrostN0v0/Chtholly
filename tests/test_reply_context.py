@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 import base64
+from io import BytesIO
 from typing import cast
 from pathlib import Path
 
 import pytest
+from PIL import Image as PillowImage
+from satori import MessageObject
 from arclet.entari import Text, Image, Quote, Author, Session, MessageChain
 
 from plugins.llm_chat import chat_context, session_handoff
@@ -122,6 +125,48 @@ def test_text_and_image_only_replies_keep_dedicated_shape(image_only):
     assert payload["content"] == "Current question"
     assert payload["reply_to"]["content"]
     assert "forwarded_messages" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("platform", ["onebot", "milky"])
+async def test_quoted_market_sticker_is_visible_and_keeps_original_gif(platform, tmp_path):
+    url = "https://images.example/market-face.gif"
+    markup = (
+        f'<onebot:mface url="{url}" summary="[表情]"/>' if platform == "onebot"
+        else f'<qq:sticker src="{url}" sub-type="market_face"><img src="{url}"/></qq:sticker>'
+    )
+    session = _session(author=Author("67890", "Alice"), body=MessageObject("sticker", markup).message)
+    session.account.platform = platform
+    with BytesIO() as buffer:
+        PillowImage.new("RGB", (2, 2), "red").save(
+            buffer, "GIF", save_all=True, append_images=[PillowImage.new("RGB", (2, 2), "blue")], duration=100,
+        )
+        original = buffer.getvalue()
+
+    async def download(source: str) -> bytes:
+        assert source == url
+        return original
+
+    cast(SimpleNamespace, session).download = download
+    reply = collect_reply_context(session)
+    assert reply is not None and reply["content_status"] == "available"
+    assert reply["content"] == "[Image]"
+    inputs = ImageInputs(attachment_root=tmp_path)
+    try:
+        with image_inputs_scope(inputs):
+            register_message_image_inputs(session, inputs, reply_to=reply)
+            content, _ = await build_multimodal_user_content(
+                LLMChatConfig(), session, "Bob", "把引用里的表情改一下", pytest.fail, reply_to=reply,
+            )
+            assert isinstance(content, list)
+            (preview,) = [part["image_url"]["url"] for part in content if part["type"] == "image_url"]
+            assert preview.startswith("data:image/png;base64,")
+            (image,) = json.loads(content[0]["text"])["reply_to"]["images"]
+            assert (image["source"], image["observation"]) == ("quoted", "pixels")
+            snapshot = await inputs.resolve(session, image["image_ref"], purpose="edit")
+            assert (snapshot.data, snapshot.mime) == (original, "image/gif")
+    finally:
+        await inputs.aclose()
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from typing import Any
+import asyncio
 from contextvars import ContextVar
 from collections.abc import Callable, Awaitable
 
@@ -12,8 +13,8 @@ from utils.llm_model_core.messages import normalize_model_messages
 
 from .steering import SteeringState, current_steering
 from .context_builder import estimate_tokens
-from .core.model_messages import project_model_messages
 from .core.tool_trace import current_tool_trace, current_tool_execution_ref
+from .core.model_messages import project_model_messages
 from .model_audit_runtime import current_model_audit
 from .native_image_delivery import discard_pending_native_images
 
@@ -29,7 +30,7 @@ def _request_steering() -> SteeringState | None:
 def steer_request_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
     state = _request_steering()
     if state is not None and state.media_requested and state.media_request_timeout is not None:
-        parameters.update(timeout=state.media_request_timeout, max_retries=0, parallel_tool_calls=False)
+        parameters.update(timeout=state.media_request_timeout, max_retries=0)
     return parameters
 
 
@@ -84,9 +85,21 @@ async def invoke_with_steering(
                     await recorder.flush()
                 raise RuntimeError("Steered request exceeds the captured input budget")
         revision = state.applied_revision
-        response = await invoke(messages, *args, **kwargs)
-        if not state.pending:
-            return response
+        # Only the provider wait lives in the child. Revocation and unload
+        # cancel the parent too, and must still propagate through the SDK.
+        request = asyncio.create_task(invoke(messages, *args, **kwargs))
+        state.model_wait = request
+        try:
+            response = await request
+        except asyncio.CancelledError:
+            owner = asyncio.current_task()
+            if not state.pending or state.closed or (owner is not None and owner.cancelling()):
+                raise
+        else:
+            if not state.pending:
+                return response
+        finally:
+            state.model_wait = None
         # Nothing from this candidate has crossed the external-tool boundary.
         discard_pending_native_images()
         recorder = current_model_audit()

@@ -7,7 +7,10 @@ from dataclasses import dataclass
 
 from arclet.entari import Image, Author, Session, MessageChain
 
+from utils.message_images import message_image_source, collect_top_level_images
+
 from .core.forward import ForwardedSpeakerRole
+from .core.user_turns import SpeakerRelation
 
 
 class ReplyContext(TypedDict):
@@ -16,6 +19,7 @@ class ReplyContext(TypedDict):
     content: str
     content_status: Literal["available", "unavailable", "recorded"]
     record_status: NotRequired[Literal["matched", "unavailable"]]
+    addressed_to: NotRequired[SpeakerRelation]
     images: NotRequired[list[dict[str, object]]]
 
 
@@ -74,7 +78,7 @@ def collect_reply_context(session: Session) -> ReplyContext | None:
     if source is None:
         return None
     parts = [source.elements.extract_plain_text().strip()]
-    parts.extend("[Image]" for element in source.elements if isinstance(element, Image))
+    parts.extend("[Image]" for element in source.elements if message_image_source(element) is not None)
     content = " ".join(part for part in parts if part)
     return {
         "speaker": source.speaker,
@@ -87,4 +91,4 @@ def collect_reply_context(session: Session) -> ReplyContext | None:
 def collect_reply_images(session: Session) -> list[Image]:
     """Use the same hydrated body and author resolution as the reply collector."""
     source = _reply_source(session)
-    return [element for element in source.elements if isinstance(element, Image)] if source is not None else []
+    return collect_top_level_images(source.elements) if source is not None else []

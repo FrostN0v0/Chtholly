@@ -7,10 +7,19 @@ import json
 from hashlib import sha256
 from collections.abc import Mapping, Sequence
 
+from ..core.tool_privacy import private_tool_body
+from ..core.workshop_records import WORKSHOP_TOOLS
+
 _FORBIDDEN_KEYS = frozenset(
     {
         "image_ref",
         "image_refs",
+        "source_image_ref",
+        "reference_image_refs",
+        "message_ref",
+        "reply_to_ref",
+        "next_cursor",
+        "before_cursor",
         "media_ref",
         "media_refs",
         "participant_ref",
@@ -31,7 +40,14 @@ _FORBIDDEN_KEYS = frozenset(
         "account",
     }
 )
-_EPHEMERAL = re.compile(r"\b(?:img|image|media|participant|attachment)_[A-Za-z0-9_-]{6,}\b|data:[^\s]+|https?://[^\s]+")
+_EPHEMERAL = re.compile(
+    r"\b(?:(?:img|image|media|participant|attachment)_[A-Za-z0-9_-]{6,}|(?:message|page)_[0-9a-f]{32})\b"
+    r"|data:[^\s]+|https?://[^\s]+"
+)
+_CURRENT_READ_REQUIRED = WORKSHOP_TOOLS | {
+    "read_channel_messages", "read_agent_event", "read_tool_execution", "read_session_handoff",
+    "list_sessions", "list_tool_executions", "list_web_artifacts", "read_web_artifact",
+}
 
 
 def safe_value(value: object, *, depth: int = 0) -> object:
@@ -84,7 +100,12 @@ async def canonical_arguments_digest(session, tool_name: str, arguments: Mapping
     return arguments_digest(await canonical(arguments))
 
 
-def build_checkpoint(events: Sequence[object], resources: Sequence[Mapping[str, object]]) -> dict[str, object]:
+def build_checkpoint(
+    events: Sequence[object],
+    resources: Sequence[Mapping[str, object]],
+    *,
+    media: Sequence[dict[str, object]] = (),
+) -> dict[str, object]:
     effects = []
     for event in events:
         if getattr(event, "tool_name", "") == "ask":
@@ -104,9 +125,57 @@ def build_checkpoint(events: Sequence[object], resources: Sequence[Mapping[str, 
             }
         )
     result = {"version": 1, "effects": effects, "resources": safe_value(list(resources))}
+    if media:
+        result["media"] = list(media)
     if len(json.dumps(result, ensure_ascii=False)) > 200000:
         raise ValueError("Task continuation exceeds durable checkpoint size")
     return result
+
+
+def checkpoint_media(checkpoint: Mapping[str, object]) -> list[dict[str, object]]:
+    media = checkpoint.get("media")
+    if isinstance(media, list):
+        return media
+    resources = checkpoint.get("resources")
+    if not isinstance(resources, list):
+        return []
+    return [
+        {**item, "role": item["required_role"]}
+        for item in resources
+        if isinstance(item, dict) and item.get("required_role") in {"source", "reference"}
+    ]
+
+
+def visible_checkpoint(checkpoint: Mapping[str, object]) -> dict[str, object]:
+    """Prior effects are facts; neither native locators nor previous read access carry over."""
+    effects = checkpoint.get("effects", [])
+    return {
+        "effects": [
+            {key: value for key, value in effect.items() if key in {"tool", "status", "effect"}}
+            if private_tool_body(name) or name in _CURRENT_READ_REQUIRED
+            else effect
+            for effect in effects
+            if (name := effect.get("tool")) is not None
+        ] if isinstance(effects, list) else [],
+        "resources": checkpoint.get("resources", []),
+        "previous_clarifications": checkpoint.get("previous_clarifications", []),
+    }
+
+
+def _merge_media(previous: Mapping[str, object], current: Mapping[str, object]) -> list[dict[str, object]]:
+    # The first established base stays the base. Keep all ordered references,
+    # distinguishing positions even when two pictures have identical pixels.
+    selected: dict[tuple[object, ...], dict[str, object]] = {}
+    for item in (*checkpoint_media(previous), *checkpoint_media(current)):
+        role, record = item["role"], item.get("record")
+        if role == "source":
+            key = (role,)
+        elif isinstance(record, Mapping):
+            key = (role, record["native_id"], record["revision"], record["index"])
+        else:
+            key = (role, item.get("resource_ref") or item.get("digest") or arguments_digest(item))
+        selected.setdefault(key, item)
+    return list(selected.values())
 
 
 def merge_checkpoint(previous: dict[str, object], current: dict[str, object]) -> dict[str, object]:
@@ -121,6 +190,15 @@ def merge_checkpoint(previous: dict[str, object], current: dict[str, object]) ->
         if isinstance(item, dict) and isinstance(item.get("resource_ref"), str)
     }
     result = {"version": 1, "effects": list(effects.values()), "resources": list(resources.values())}
+    if media := _merge_media(previous, current):
+        result["media"] = media
+    for key in ("input_sources", "previous_clarifications"):
+        old, new = previous.get(key), current.get(key)
+        if isinstance(old, list) or isinstance(new, list):
+            entries = list(old) if isinstance(old, list) else []
+            if isinstance(new, list):
+                entries.extend(entry for entry in new if entry not in entries)
+            result[key] = entries
     if len(json.dumps(result, ensure_ascii=False)) > 200000:
         raise ValueError("Task continuation exceeds durable checkpoint size")
     return result

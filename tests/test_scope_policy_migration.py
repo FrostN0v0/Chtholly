@@ -188,7 +188,7 @@ async def test_v1_cutover_preserves_explicit_choices_but_cannot_reclaim_old_send
     async with policy_db() as db:
         rows = [await load_scope_policy(db, scope.id) for scope in scopes]
         assert [(row.participation, row.revision, row.persona_key) for row in rows] == [
-            ("directed", 12, "old-role"), ("followup", 12, "selected-role"), ("directed", 12, "old-role"),
+            ("ambient", 12, "old-role"), ("followup", 12, "selected-role"), ("directed", 12, "old-role"),
         ]
         assert not await can_follow(db, followup.id, "alice", rows[1])
         contact = await db.get(CompanionContact, "old-contact")

@@ -10,6 +10,7 @@ def register_password_authentication() -> None:
     from entari_plugin_webui.config import Config
     from arclet.entari.config.action import Proxy
     from entari_plugin_webui.api.deps import get_session_store
+    from entari_plugin_webui.core.session import SessionStore
     from entari_plugin_webui.core.security import (
         hash_password,
         is_local_mode,
@@ -17,13 +18,16 @@ def register_password_authentication() -> None:
         is_hashed_password,
     )
 
-    def require_password() -> None:
+    def require_password(*, startup: bool = False) -> None:
         password = webui.webui_config.password
         if not password:
             raise RuntimeError("Plugin workshop requires an explicitly configured WebUI password")
         # Never promote cookies created by passwordless login into administrator sessions.
         if is_local_mode() and get_session_store().count():
-            raise RuntimeError("Restart the Bot to invalidate existing passwordless WebUI sessions")
+            if not startup:
+                raise RuntimeError("Restart the Bot to invalidate existing passwordless WebUI sessions")
+            # Discard sessions issued before the upstream startup mode settles.
+            webui._session_store = SessionStore(ttl=webui.webui_config.session_ttl)
         if not is_hashed_password(password):
             runtime = webui.webui_config
             if isinstance(runtime, Proxy):
@@ -41,4 +45,4 @@ def register_password_authentication() -> None:
     @_owner.dispatch(Startup).register(priority=200)
     def enforce_password_after_webui_startup() -> None:
         # Upstream startup unconditionally enables passwordless mode for loopback hosts.
-        require_password()
+        require_password(startup=True)

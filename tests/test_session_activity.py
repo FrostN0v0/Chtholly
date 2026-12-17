@@ -1425,16 +1425,16 @@ async def test_scope_settings_are_read_only_on_get_and_require_origin_and_cas(ac
         async with factory() as db:
             assert await db.get(ScopePolicy, scope.id) is None
             assert await db.get(ScopePersonaSelection, scope.id) is None
-        payload = {"participation": "directed"}
+        payload = {"participation": "ambient"}
         assert (await client.put(path, json=payload, headers={"Origin": "http://test"})).status_code == 428
         assert (await client.put(path, json=payload, headers={"Origin": "http://evil", "If-Match": item["etag"]})).status_code == 403
         headers = {"Origin": "http://test", "If-Match": item["etag"]}
-        for obsolete in ({**payload, "proactive_contact": True}, {"participation": "ambient"}):
+        for obsolete in ({**payload, "proactive_contact": True}, {"participation": "outreach"}):
             assert (await client.put(path, json=obsolete, headers=headers)).status_code == 400
         saved = await client.put(path, json=payload, headers=headers)
         assert saved.status_code == 200
         updated = saved.json()["item"]
-        assert updated["participation"] == "directed" and "proactive_contact" not in updated
+        assert updated["participation"] == "ambient" and "proactive_contact" not in updated
         assert updated["revision"] == item["revision"] + 1
         assert updated["persona_inherited"] is True
         assert (await client.put(path, json=payload, headers=headers)).status_code == 409

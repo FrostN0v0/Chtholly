@@ -13,9 +13,11 @@
       <details id="scope-picker" class="context-picker">
         <summary id="scope-picker-label">选择频道</summary>
         <div class="scope-picker-popover">
-          <form id="scope-search-form" class="scope-search" role="search"><input id="scope-search" aria-label="搜索频道" maxlength="200" placeholder="频道名或 ID"><button type="submit">查找</button></form>
-          <label for="scope-select">频道</label>
-          <select id="scope-select" aria-label="选择聊天范围"></select>
+          <form id="scope-search-form" class="scope-search" role="search" aria-label="频道搜索">
+            <input id="scope-search" type="search" aria-label="搜索频道" maxlength="200" placeholder="频道名或 ID">
+            <button type="submit">查找</button>
+          </form>
+          <select id="scope-select" aria-label="选择频道"></select>
           <div class="scope-page-controls" role="group" aria-label="频道分页">
             <button id="scope-previous" class="quiet-button" type="button" disabled aria-label="上一页频道">←</button>
             <span id="scope-search-state" class="muted" role="status" aria-live="polite"></span>
@@ -23,20 +25,22 @@
           </div>
         </div>
       </details>
-      <div class="context-actions">
+      <div class="context-status">
         <span id="status" role="status" aria-live="polite">正在连接…</span>
         <span id="auto-refresh" class="is-hidden">自动刷新中</span>
-        <button id="refresh-button" type="button">刷新</button>
-        <button id="session-details-button" class="session-info" type="button" disabled>&#39057;&#36947;&#20449;&#24687;</button>
-        <details class="admin-menu">
-          <summary>&#31649;&#29702;</summary>
-          <div class="context-popover session-controls">
-            <button id="new-session-button" type="button" disabled>&#26032;&#20250;&#35805;</button>
-            <button id="rollover-button" type="button" disabled>&#25658;&#24102;&#19978;&#19979;&#25991;&#32493;&#25509;</button>
-            <button id="hard-reset-button" class="danger" type="button" disabled>&#30828;&#37325;&#32622;</button>
-          </div>
-        </details>
       </div>
+      <div class="context-actions">
+        <button id="refresh-button" type="button">刷新</button>
+        <button id="session-details-button" type="button" disabled>频道设置</button>
+      </div>
+      <details class="admin-menu">
+        <summary>管理</summary>
+        <div class="context-popover session-controls">
+          <button id="new-session-button" type="button" disabled>新会话</button>
+          <button id="rollover-button" type="button" disabled>携带上下文续接</button>
+          <div class="session-danger"><button id="hard-reset-button" class="danger" type="button" disabled>硬重置</button></div>
+        </div>
+      </details>
     </div>
     <main id="sessions-workspace" class="workspace" data-view="list">
       <section class="panel turn-panel session-panel" aria-label="会话列表">
@@ -45,14 +49,20 @@
           <button id="turn-order-button" class="quiet-button" type="button" aria-pressed="true">最新在上</button>
         </div>
         <form id="session-search-form" class="session-search" role="search" aria-label="筛选会话">
-          <div class="session-search-primary"><label class="session-search-text">正文<input id="session-search-text" maxlength="200" placeholder="搜索真实消息正文"></label><button type="submit">搜索</button><button id="session-search-clear" class="quiet-button" type="button">清除</button>
-            <details id="session-advanced" class="session-advanced"><summary>高级筛选<span id="session-filter-count"></span></summary><div class="session-advanced-fields">
-              <label>成员<input id="session-search-member" maxlength="200" placeholder="姓名或完整成员 ID"></label>
+          <div class="session-search-primary">
+            <input id="session-search-text" type="search" aria-label="消息正文" maxlength="200" placeholder="搜索消息正文">
+            <button type="submit">搜索</button>
+            <button id="session-search-clear" class="quiet-button" type="button">清除</button>
+          </div>
+          <details id="session-advanced" class="session-advanced">
+            <summary>高级筛选<span id="session-filter-count"></span></summary>
+            <div class="session-advanced-fields">
+              <label class="filter-member">成员<input id="session-search-member" maxlength="200" placeholder="姓名或完整成员 ID"></label>
               <label>从（UTC）<input id="session-search-start" type="date"></label>
               <label>至（UTC，含当日）<input id="session-search-end" type="date"></label>
               <button type="submit">应用筛选</button>
-            </div></details>
-          </div>
+            </div>
+          </details>
           <div id="session-active-filters" class="active-filters" aria-label="当前筛选条件"></div>
           <p id="session-search-state" class="muted" role="status" aria-live="polite"></p>
         </form>
@@ -66,7 +76,7 @@
       <div class="reader-panel"><section class="panel inspector" aria-label="会话阅读区">
         <button id="back-to-turns" class="back-button" type="button">← 返回会话列表</button>
         <div class="detail-heading">
-          <div id="turn-header" class="turn-header">&#35831;&#36873;&#25321;&#19968;&#20010;&#20250;&#35805;&#12290;</div>
+          <div id="turn-header" class="turn-header"><h2>请选择一个会话</h2></div>
           <div class="detail-actions actions">
             <button id="reader-view-button" class="quiet-button" type="button" aria-controls="io-view" disabled>完整动态</button>
             <button id="collapse-details-button" class="collapse-button" type="button" aria-label="折叠全部调用详情" hidden disabled>全部折叠</button>
@@ -78,8 +88,16 @@
   </div>
   <dialog id="session-dialog" class="modal modal-session" aria-labelledby="session-title">
     <form method="dialog" class="modal-card">
-      <header class="modal-head"><div><p class="eyebrow">&#39057;&#36947;&#20449;&#24687;</p><h2 id="session-title">&#39057;&#36947;&#20449;&#24687;</h2></div><button type="submit" aria-label="&#20851;&#38381;&#39057;&#36947;&#20449;&#24687;">&#20851;&#38381;</button></header>
-      <div class="modal-body"><div id="scope-meta" class="muted"></div><section id="scope-settings" class="section"></section><div id="scope-review-history"></div><div id="session-detail" class="session-detail"></div></div>
+      <header class="modal-head">
+        <h2 id="session-title">频道设置</h2>
+        <button type="submit" formnovalidate aria-label="关闭频道设置">关闭</button>
+      </header>
+      <div class="modal-body settings-body">
+        <section id="scope-settings" aria-label="频道设置"></section>
+        <div id="scope-meta" class="muted"></div>
+        <div id="scope-review-history"></div>
+        <div id="session-detail" class="session-detail"></div>
+      </div>
     </form>
   </dialog>
   <dialog id="native-dialog" class="modal modal-wide" aria-labelledby="native-title">

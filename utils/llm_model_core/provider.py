@@ -15,6 +15,19 @@ from agno.models.base import Model
 RequestObserver = Callable[[dict[str, Any], Callable[[], Awaitable[Any]]], Awaitable[Any]]
 ResponseObserver = Callable[[object], None]
 _FUNCTION_FIELDS = frozenset({"name", "description", "parameters", "strict"})
+_ASTRA = frozenset({"gpt-6.3-astra", "openai/gpt-6.3-astra", "openai:gpt-6.3-astra"})
+
+
+def requests_fast_tier(name: str | None) -> bool:
+    return name in _ASTRA
+
+
+def _completion_parameters(parameters: dict[str, Any]) -> dict[str, Any]:
+    """Set Fast on the resolved model, not the route (which may fall back)."""
+    cleaned = sanitize_wire_tools(parameters)
+    if not requests_fast_tier(cleaned.get("model")) or cleaned.get("service_tier") == "priority":
+        return cleaned
+    return {**cleaned, "service_tier": "priority"}
 
 
 def sanitize_wire_tools(parameters: dict[str, Any]) -> dict[str, Any]:
@@ -74,7 +87,7 @@ async def _send_provider_request(
         key in parameters for key in ("messages", "input", "contents")
     ):
         return await send(request, **kwargs)
-    cleaned = sanitize_wire_tools(parameters)
+    cleaned = _completion_parameters(parameters)
     if cleaned is not parameters:
         headers = request.headers.copy()
         headers.pop("content-length", None)
@@ -159,7 +172,7 @@ class CompletionClientBoundary:
         return getattr(self.client, name)
 
     async def acompletion(self, **kwargs: Any) -> Any:
-        parameters = sanitize_wire_tools(kwargs)
+        parameters = _completion_parameters(kwargs)
 
         async def invoke() -> Any:
             response = await self.client.acompletion(**parameters)

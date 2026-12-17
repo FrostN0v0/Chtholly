@@ -27,7 +27,7 @@ from ._image_provider import (
 from ..core.tool_trace import record_tool_evidence
 from ..agent_attachments import store_agent_attachment
 from ..core.image_options import ImageSize, ImageQuality, ImageBackground, ImageComplexity, ImageEditOutputFormat
-from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current_media_requirements
+from ..core.media_delivery import ImageProvenance, current_media_requirements
 from ..core.image_origin import image_origin
 
 
@@ -68,7 +68,10 @@ def register_edit_image(
     ) -> dict[str, JSONType]:
         """Edit an authorized source image and prepare its result without sending it.
 
-        source_image_ref is required: select the exact incoming, forwarded, channel-history or avatar image_ref.
+        Select the exact source_image_ref, such as an incoming, forwarded, channel-history, avatar or web image.
+        For a reply-image edit, use the image of that exact quoted message, even when other images are visible.
+        If missing, read_channel_messages(quoted=true) first; never substitute another image. With no explicit
+        target, find the intended image in channel history before asking the user to send it again.
         Its original pixels are always the first provider input. Subsequent images follow reference_image_refs order,
         with an optional persona image last. Explain each image's task-specific role in prompt: identity, style,
         composition, background, or another requested visual property. References are not limited to identity.
@@ -76,8 +79,7 @@ def register_edit_image(
         Keep the user's visual request in its original language; add only the needed image numbering and roles.
         Describe requested changes, not the source appearance. Do not invent a detailed drawing specification
         for a request to match a reference: the image model receives the actual pixels.
-        Web and persona references cannot be source images. The prompt is forwarded without extra visual rules.
-        When the user requires a real web reference, include at least one from capture_web_reference.
+        The configured persona reference is available only as an additional reference. The prompt is forwarded as written.
         Set use_persona_reference=true to upload the configured persona reference after the other inputs.
         Do not put paths, URLs, base64, secrets or unrelated history in prompt. Pass the returned media_ref to
         send_msg to deliver the result; preparing it alone does not complete the request.
@@ -85,7 +87,7 @@ def register_edit_image(
         Args:
             prompt: Complete task instructions and ordered image roles, at most 32000 characters.
             source_image_ref: Required current-generation source image_ref.
-            reference_image_refs: Zero to four current-generation visual reference image_refs.
+            reference_image_refs: Ordered list of authorized current-turn visual reference image_refs.
             size: auto or WIDTHxHEIGHT, with positive multiples of 16 and aspect ratio between 1:3 and 3:1.
                 Host limits are 3840 per edge and 8294400 pixels. Examples: 2048x2048 (2K), 3840x2160 (4K),
                 2160x3840 (4K portrait), or 512x512 for GIF frames; provider-specific limits also apply.
@@ -121,16 +123,15 @@ def register_edit_image(
             operation="edit",
         )
         try:
-            await inputs.bind_media_requirements(session)
+            await inputs.bind_media_requirements(session, edit_ref=source_image_ref)
             source = await inputs.resolve(session, source_image_ref, purpose="edit")
             requested_refs = [] if reference_image_refs is None else reference_image_refs
             if not isinstance(requested_refs, list) or not all(isinstance(item, str) for item in requested_refs):
                 raise DeliveryError("reference_image_refs must be a list of authorized image references")
-            if len(requested_refs) > MAX_IMAGE_REFERENCES:
-                raise DeliveryError(f"reference_image_refs exceeds the configured limit ({MAX_IMAGE_REFERENCES})")
             references = [await inputs.resolve(session, ref, purpose="reference") for ref in requested_refs]
             if use_persona_reference:
                 references.append(await inputs.resolve_persona(session))
+            no_save = source.no_save or any(reference.no_save for reference in references)
             provenance = ImageProvenance(
                 "edited",
                 source_image_ref=source.image_ref,
@@ -141,7 +142,7 @@ def register_edit_image(
             )
             requirements = current_media_requirements()
             if requirements is not None and not requirements.accepts(provenance):
-                raise DeliveryError("selected source/reference bytes do not satisfy this turn's required image sources")
+                raise DeliveryError("The actual source or reference pixels do not satisfy the requested edit")
             model = runtime.resolve_model(session.channel.id)
             record_tool_evidence(
                 {
@@ -178,33 +179,34 @@ def register_edit_image(
             data = await image_response_bytes(
                 session, response, output_format=cast(ImageEditOutputFormat, options["output_format"])
             )
-            try:
-                attachment = store_agent_attachment(
-                    data,
-                    kind="output",
-                    source="image_edit",
-                    index=1,
-                    label="Prepared edited image",
-                    root=inputs.attachment_root,
-                )
-            except Exception as exc:
-                runtime.warn(f"edit_image output audit unavailable: {type(exc).__name__}")
-                record_tool_evidence(
-                    {
-                        "attachments": [
-                            {
-                                "kind": "output",
-                                "source": "image_edit",
-                                "index": 1,
-                                "status": "ready",
-                                "audit_status": "unrecorded",
-                                "label": "Prepared edited image",
-                            }
-                        ]
-                    }
-                )
-            else:
-                record_tool_evidence({"attachments": [attachment]})
+            if not no_save:
+                try:
+                    attachment = store_agent_attachment(
+                        data,
+                        kind="output",
+                        source="image_edit",
+                        index=1,
+                        label="Prepared edited image",
+                        root=inputs.attachment_root,
+                    )
+                except Exception as exc:
+                    runtime.warn(f"edit_image output audit unavailable: {type(exc).__name__}")
+                    record_tool_evidence(
+                        {
+                            "attachments": [
+                                {
+                                    "kind": "output",
+                                    "source": "image_edit",
+                                    "index": 1,
+                                    "status": "ready",
+                                    "audit_status": "unrecorded",
+                                    "label": "Prepared edited image",
+                                }
+                            ]
+                        }
+                    )
+                else:
+                    record_tool_evidence({"attachments": [attachment]})
         except asyncio.CancelledError:
             raise
         except DeliveryError:
@@ -225,7 +227,7 @@ def register_edit_image(
             tool_name="edit_image",
             provenance=provenance,
             origin=image_origin("edited", prompt=normalized_prompt),
-            no_save=source.no_save or any(reference.no_save for reference in references),
+            no_save=no_save,
             collection_allowed=source.collection_allowed
             and all(reference.collection_allowed for reference in references),
         )

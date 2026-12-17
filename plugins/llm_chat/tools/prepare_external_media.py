@@ -17,7 +17,7 @@ from ..web.policy import WebAccessError, normalize_public_url
 from ._registration import register_tool
 from ..core.delivery import DeliveryError
 from ..core.image_origin import image_origin
-from ..prepared_media import prepare_media, ensure_media_capacity
+from ..prepared_media import prepare_media
 from ..core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES, fetch_image_bytes
 from ..web.public_resolver import PublicResolver
 
@@ -152,7 +152,6 @@ def register_prepare_external_media(
             raise DeliveryError("Unsupported media kind")
         if not isinstance(source, str) or not source.strip():
             raise DeliveryError("Media source is required")
-        ensure_media_capacity(1, byte_count=0)
         candidate = source.strip()
         origin = None
         if candidate.lower().startswith(("http://", "https://")):

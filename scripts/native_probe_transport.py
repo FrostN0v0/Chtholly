@@ -7,6 +7,7 @@ SDK serialization; no Agent, model response parser or tool runner is replaced.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 import inspect
 import json
@@ -26,6 +27,15 @@ def probe_environment(root: Path, directory: Path) -> dict[str, str]:
         key: value for key, value in os.environ.items()
         if key.upper() in {"SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "COMSPEC", "TEMP", "TMP"}
     }
+    # Probes use an empty home. Keep the preinstalled browser binaries separate
+    # from the disposable browser profile rather than downloading them again.
+    browser_cache = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
+    if browser_cache:
+        environment["PLAYWRIGHT_BROWSERS_PATH"] = browser_cache
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        installed = Path(os.environ["LOCALAPPDATA"]) / "ms-playwright"
+        if installed.is_dir():
+            environment["PLAYWRIGHT_BROWSERS_PATH"] = str(installed)
     environment.update(
         PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1", PYTHONUTF8="1",
         LITELLM_LOCAL_MODEL_COST_MAP="True",

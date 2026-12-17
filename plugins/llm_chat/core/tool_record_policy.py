@@ -9,6 +9,7 @@ from .types import JSONType
 from .artifact_records import ARTIFACT_TOOLS, project_artifact_result, project_artifact_arguments
 from .workshop_records import WORKSHOP_TOOLS, project_workshop_result, project_workshop_arguments
 from .tool_trace_policy import _PREPARATION_TOOLS, project_prepared_result
+from .tool_privacy import private_tool_body
 from .tool_trace_safety import (
     safe_url,
     sanitize_json,
@@ -55,6 +56,8 @@ def _text_descriptor(value: object) -> dict[str, JSONType]:
 
 def record_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> dict[str, JSONType]:
     """Return the durable, model-readable subset of one tool request."""
+    if private_tool_body(tool_name):
+        return {}
 
     if tool_name == "finish_turn":
         return _record_selected(arguments, "outcome", "continuation")
@@ -81,9 +84,10 @@ def record_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> di
         )
     if tool_name == "prepare_external_media":
         source = arguments.get("source")
+        source_type = external_source_type(source)
         return {
-            "source_type": external_source_type(source),
-            "source": safe_url(source) if external_source_type(source) == "public_url" else _text_descriptor(source),
+            "source_type": source_type,
+            "source": safe_url(source) if source_type == "public_url" else _text_descriptor(source),
         }
     if tool_name == "prepare_image":
         paths = arguments.get("image_paths")
@@ -133,7 +137,7 @@ def record_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> di
     if tool_name == "prepare_merged_forward":
         return _record_selected(arguments, "messages")
     if tool_name == "read_web_page":
-        return {"url": safe_url(arguments.get("url")), **_record_selected(arguments, "focus")}
+        return {"url": safe_url(arguments.get("url")), **_record_selected(arguments, "focus", "render")}
     if tool_name == "capture_web_reference":
         return {
             "url": safe_url(arguments.get("url")),
@@ -173,6 +177,8 @@ def record_tool_result(
     projected_result: JSONType | None = None,
 ) -> JSONType:
     """Return the durable, model-readable subset of one tool result."""
+    if private_tool_body(tool_name):
+        return {}
 
     if tool_name in _PREPARATION_TOOLS:
         if projected_result is not None:

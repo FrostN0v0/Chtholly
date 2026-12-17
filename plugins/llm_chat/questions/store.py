@@ -85,6 +85,15 @@ async def _stored_persona_key(db, scope_id: int, session_id: int) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+async def _inputs_current(db, scope_id: int, checkpoint: dict[str, Any]) -> bool:
+    from ..conversation_journal.runtime import source_is_current
+
+    for source in checkpoint.get("input_sources", []):
+        if not await source_is_current(scope_id, source, db=db):
+            return False
+    return True
+
+
 async def _current(db, row, task) -> bool:
     session = await db.get(ContextSession, row.session_id)
     persona_key = await _stored_persona_key(db, row.scope_id, row.session_id)
@@ -108,6 +117,7 @@ async def _current(db, row, task) -> bool:
     )
     return bool(
         task is not None
+        and (task.scope_id, task.user_id, task.platform_user_id) == (row.scope_id, row.user_id, row.platform_user_id)
         and allowed
         and session.purpose == "chat"
         and session.scope_id == row.scope_id
@@ -115,6 +125,7 @@ async def _current(db, row, task) -> bool:
         and session.persona_hash == task.persona_hash
         and persona_key is not None
         and persona_key == task.persona_key
+        and await _inputs_current(db, row.scope_id, json.loads(task.checkpoint_json))
     )
 
 
@@ -149,6 +160,10 @@ async def create_intent(
             )
         if existing is not None:
             task = await db.scalar(select(QuestionTask).where(QuestionTask.task_ref == existing.task_ref))
+            if (existing.scope_id, existing.user_id, existing.platform_user_id) != (
+                access.scope_id, access.user_id, platform_user_id,
+            ):
+                raise ValueError("Question belongs to another member or conversation")
             if task is None:
                 raise ValueError("Question task is missing")
             return task, existing, False
@@ -164,6 +179,14 @@ async def create_intent(
             or persona_key is None
         ):
             raise ValueError("Question identity/session is no longer current")
+        input_payloads = await db.scalars(
+            select(AgentEvent.payload_json).where(AgentEvent.turn_id == turn.id, AgentEvent.event_type == "user_input")
+        )
+        sources = [source for payload in input_payloads if (source := json.loads(payload).get("journal_source"))]
+        if sources:
+            checkpoint = {**checkpoint, "input_sources": sources}
+            if not await _inputs_current(db, access.scope_id, checkpoint):
+                raise ValueError("Question work includes a withdrawn or edited input")
         if access.task_ref:
             task = await db.scalar(select(QuestionTask).where(QuestionTask.task_ref == access.task_ref))
             if (
@@ -177,9 +200,18 @@ async def create_intent(
                 or task.persona_hash != session.persona_hash
             ):
                 raise ValueError("Question task authorization is no longer current")
-            task.checkpoint_json = json.dumps(
-                merge_checkpoint(json.loads(task.checkpoint_json), checkpoint), ensure_ascii=False
-            )
+            bound = await db.scalar(select(PendingQuestion.id).where(
+                PendingQuestion.task_ref == task.task_ref,
+                PendingQuestion.resume_turn_id == turn.id,
+                PendingQuestion.answer_message_id == turn.trigger_message_id,
+                PendingQuestion.status == "resuming",
+            ))
+            if bound is None:
+                raise ValueError("Question task belongs to another continuation turn")
+            previous = json.loads(task.checkpoint_json)
+            if not await _inputs_current(db, access.scope_id, previous):
+                raise ValueError("Question work includes a withdrawn or edited input")
+            task.checkpoint_json = json.dumps(merge_checkpoint(previous, checkpoint), ensure_ascii=False)
             task.authorized_work = access.authorized_work or task.authorized_work or task.original_work
         else:
             if len(access.authorized_work or access.raw_user_text) > 64000:
@@ -458,6 +490,7 @@ async def bind_resume(
             or turn is None
             or turn.user_id != user_id
             or turn.session_id != session_id
+            or turn.trigger_message_id != message_id
             or current is None
             or current.scope_id != scope_id
             or current.status != "active"
@@ -476,6 +509,13 @@ async def bind_resume(
         row.status, row.resume_turn_id = "resuming", turn_id
         if row.answer_text:
             task.authorized_work = (task.authorized_work or task.original_work) + "\n\n" + row.answer_text
+        clarification = {"question": row.text, "answer": row.answer_text, "selected_option": row.selected_option}
+        continuation: dict[str, object] = {"previous_clarifications": [clarification]}
+        if journal_source:
+            continuation["input_sources"] = [journal_source]
+        task.checkpoint_json = json.dumps(
+            merge_checkpoint(json.loads(task.checkpoint_json), continuation), ensure_ascii=False,
+        )
         task.status = "running"
         task.session_id = session_id
         task.revision += 1

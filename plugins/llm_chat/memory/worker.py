@@ -13,10 +13,12 @@ from sqlalchemy.exc import OperationalError
 
 from ..config import LLMChatConfig
 from ..core.errors import summarize_exception
+from ..group_knowledge.privacy import batch_group_scope, batch_sources_current
 from ..persona.memory_context import load_evaluator_profile_facts
 from ..persona.memory_update import prepare_memory_updates
 from .evidence import enqueue_memory_evidence, enqueue_participant_memory_evidence
-from .extraction import run_memory_extraction
+from .extraction import MemoryExtractionResult, run_memory_extraction
+from .provenance import captured_sources
 from .recovery import recover_interrupted_extractions, recover_unqueued_memory_evidence
 from .sqlite import commit_memory_write, is_sqlite_busy
 from .store import claim_memory_extraction, commit_memory_extraction, pending_memory_owners, release_memory_extraction
@@ -163,7 +165,24 @@ async def _extract_pending(config: LLMChatConfig, key: OwnerKey, warn: WarningSi
 
             try:
                 async with _gate():
-                    facts = await _retry_database(
+                    sources = captured_sources(claimed.episodes)
+                    knowledge = batch_group_scope(sources)
+
+                    async def allowed() -> bool:
+                        if knowledge is not None and not config.group_knowledge.enabled:
+                            return False
+                        async with get_session() as db:
+                            return await batch_sources_current(db, claimed.turn_ids, sources)
+
+                    async def discard() -> None:
+                        nonlocal batch
+                        await commit_memory_extraction(claimed, MemoryExtractionResult(claimed.turn_ids, [], []))
+                        batch = None
+
+                    if not await allowed():
+                        await _retry_database(discard, warn, write=True)
+                        continue
+                    facts = [] if knowledge is not None else await _retry_database(
                         lambda: load_evaluator_profile_facts(config, claimed.user_id, claimed.channel_id), warn,
                     )
                     result = await run_memory_extraction(
@@ -171,6 +190,9 @@ async def _extract_pending(config: LLMChatConfig, key: OwnerKey, warn: WarningSi
                     )
                     if result is None:
                         raise ValueError("Extractor returned invalid or incomplete memory evidence")
+                    if knowledge is not None and not await allowed():
+                        await _retry_database(discard, warn, write=True)
+                        continue
                     # Preparation reads the database before it calls the embedding provider.
                     prepared = await _retry_database(
                         lambda: prepare_memory_updates(config, claimed.user_id, claimed.channel_id, result), warn,

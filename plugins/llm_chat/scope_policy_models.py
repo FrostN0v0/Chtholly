@@ -9,10 +9,10 @@ from entari_plugin_database import Base, Mapped, mapped_column
 
 
 class ScopePolicy(Base):
-    # The v1 table has legacy NOT NULL columns and is retained untouched.
-    __tablename__ = "chat_scope_policies_v2"
+    # Keep archived policy tables intact, including their older CHECK constraints.
+    __tablename__ = "chat_scope_policies_v3"
     __table_args__ = (
-        CheckConstraint("participation IN ('directed', 'followup')", name="ck_scope_participation_v2"),
+        CheckConstraint("participation IN ('directed', 'followup', 'ambient')", name="ck_scope_participation_v3"),
     )
     scope_id: Mapped[int] = mapped_column(primary_key=True)
     participation: Mapped[str]

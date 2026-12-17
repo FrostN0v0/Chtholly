@@ -12,7 +12,6 @@ from .validation import (
     validate_entry,
     validate_title,
     sniff_image_mime,
-    validate_turn_key,
     validate_ttl_hours,
     validate_input_files,
     validate_delete_paths,
@@ -45,5 +44,4 @@ __all__ = [
     "validate_input_files",
     "validate_title",
     "validate_ttl_hours",
-    "validate_turn_key",
 ]

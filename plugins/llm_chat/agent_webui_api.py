@@ -195,6 +195,16 @@ def create_agent_sessions_router(
             return _error_response(exc)
         return JSONResponse({"success": True, "item": item}, headers={"ETag": item["etag"]})
 
+    @router.post("/scopes/{scope_ref}/triggers/dry-run", response_model=None)
+    async def preview_trigger(scope_ref: str, request: Request) -> Response:
+        try:
+            _require_same_origin(request)
+            sample = await _read_json(request)
+            result = await service.preview_group_trigger(scope_ref, sample)
+        except AgentAdminError as exc:
+            return _error_response(exc)
+        return JSONResponse({"success": True, "item": result}, headers={"Cache-Control": "no-store"})
+
     @router.get("/scopes/{scope_ref}/reviews", response_model=None)
     async def companion_reviews(
         scope_ref: str,

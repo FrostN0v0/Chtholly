@@ -10,7 +10,7 @@ from collections.abc import Callable, Sequence, Awaitable
 
 from aiohttp.abc import ResolveResult, AbstractResolver
 
-from .policy import WebAccessError, normalize_public_url
+from .policy import WebAccessError, normalize_public_url, _validate_public_host
 from .screenshot_models import WebScreenshotError
 
 AddrInfo = tuple[
@@ -56,19 +56,13 @@ def _validate_host(host: str) -> None:
 
 def _validate_address(address: str) -> None:
     try:
-        parsed = ipaddress.ip_address(address)
+        ipaddress.ip_address(address)
     except ValueError as exc:
         raise WebScreenshotError("page host resolved to an invalid address") from exc
-    if (
-        not parsed.is_global
-        or parsed.is_loopback
-        or parsed.is_private
-        or parsed.is_link_local
-        or parsed.is_multicast
-        or parsed.is_reserved
-        or parsed.is_unspecified
-    ):
-        raise WebScreenshotError("page host resolved to a non-public address")
+    try:
+        _validate_public_host(address)
+    except WebAccessError as exc:
+        raise WebScreenshotError("page host resolved to a non-public address") from exc
 
 
 class PublicResolver(AbstractResolver):

@@ -149,11 +149,17 @@ async def read(account, source, *, downloader=None):
     )
 
 
-async def test_native_message_image_positions_preserve_distinct_original_bytes(accounts):
-    account = accounts()
+@pytest.mark.parametrize("platform", ["onebot", "milky"])
+async def test_native_message_image_positions_preserve_distinct_original_bytes(accounts, platform):
+    account = accounts(platform=platform)
+    url = inline(BLUE)
+    sticker = (
+        f'<onebot:mface url="{url}"/>' if platform == "onebot"
+        else f'<qq:sticker src="{url}"><img src="{url}"/></qq:sticker>'
+    )
     account.protocol.response = native_message(
         f'<quote id="quoted"><img src="{inline(BLUE)}"/></quote>'
-        f'<img src="{inline(RED)}"/><b><img src="{inline(BLUE)}"/></b>'
+        f'<img src="{inline(RED)}"/><b>{sticker}</b>'
     )
     first, second = source_for(account), source_for(account, index=1)
     assert first.image_count == second.image_count == 2
@@ -169,7 +175,7 @@ async def test_native_message_image_positions_preserve_distinct_original_bytes(a
 async def test_native_receipt_projection_keeps_reply_marker_but_excludes_quote_pixels(accounts):
     account = accounts()
     account.protocol.response = native_message(
-        f'<quote id="quoted"><img src="{inline(RED)}"/></quote><img src="{inline(BLUE)}"/>'
+        f'<quote id="quoted"><img src="{inline(RED)}"/></quote><onebot:mface url="{inline(BLUE)}"/>'
     )
     account.protocol.response["user"] = {"id": "bot"}
     account.protocol.response["member"] = {"user": {"id": "bot"}}

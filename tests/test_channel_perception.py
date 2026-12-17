@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from arclet.entari.event.base import MessageCreatedEvent
 
 import plugins as plugins_package
+from utils.channel_text import display_name, is_prefixed_command
 
 _ROOT = Path(__file__).resolve().parents[1]
 if not hasattr(EntariConfig, "instance"):
@@ -99,9 +100,9 @@ async def perception_store(monkeypatch: pytest.MonkeyPatch):
         await engine.dispose()
 
 
-def _scope(*, account_id: str = "bot-1", channel_id: str = "group-1"):
+def _scope(*, platform: str = "onebot", account_id: str = "bot-1", channel_id: str = "group-1"):
     return PerceptionScope(
-        platform="onebot",
+        platform=platform,
         account_id=account_id,
         guild_id=channel_id,
         channel_id=channel_id,
@@ -153,22 +154,37 @@ def test_normalize_message_preserves_safe_structure_and_bounds() -> None:
     assert "https://" not in normalized.content
     assert "quoted secret" not in normalized.content
     assert core_module.collect_image_sources(chain) == ["https://example.com/image.png"]
-    assert core_module.display_name("Group Card", "Nickname", "fallback") == "Group Card"
-    assert core_module.is_prefixed_command("  /help", ["/"], "Chtholly") is True
-    assert core_module.is_prefixed_command("@Chtholly, hello", [], "Chtholly") is True
+    assert display_name("Group Card", "Nickname", "fallback") == "Group Card"
+    assert is_prefixed_command("  /help", ["/"], "Chtholly") is True
+    assert is_prefixed_command("@Chtholly, hello", [], "Chtholly") is True
 
 
+@pytest.mark.parametrize(
+    ("platform", "sticker"),
+    [
+        ("onebot", '<onebot:mface url="https://example.com/sticker.gif"/>'),
+        (
+            "milky",
+            '<qq:sticker src="https://example.com/sticker.gif"><img src="https://example.com/sticker.gif"/></qq:sticker>',
+        ),
+    ],
+)
 @pytest.mark.asyncio
-async def test_message_image_sources_are_resolved_on_demand_within_current_scope(perception_store) -> None:
-    scope = _scope()
+async def test_message_image_sources_are_resolved_on_demand_within_current_scope(perception_store, platform, sticker):
+    scope = _scope(platform=platform)
     observed_at = datetime.utcnow() - timedelta(hours=1)
     config = ChannelPerceptionConfig(retention_days=7, max_messages_per_channel=20)
+    live = MessageObject(
+        "image-message",
+        '<img src="https://example.com/direct.png"/>' + sticker
+        + '<quote id="quoted"><img src="https://example.com/quoted.png"/></quote>',
+    ).message
     await message_store_module.store_observation(
         MessageObservation(
             kind="message",
             participant=_participant(scope, card="Alice", observed_at=observed_at),
             message_id="image-message",
-            message=NormalizedMessage(content="[Image]", reply_to_message_id="", image_count=1),
+            message=core_module.normalize_message(live, max_chars=100),
             display_name="Alice",
             directed_to_bot=False,
             is_command=False,
@@ -178,22 +194,14 @@ async def test_message_image_sources_are_resolved_on_demand_within_current_scope
         config,
     )
     messages, _ = await queries_module.get_recent_messages(scope, limit=5)
-    assert messages[0]["image_count"] == 1
+    assert messages[0]["image_count"] == 2
+    assert messages[0]["content"] == "[Image] [Image] [Reply]"
 
-    message_get = AsyncMock(
-        return_value=SimpleNamespace(
-            message=MessageChain(
-                [
-                    Image(src="https://example.com/direct.png"),
-                    Quote(id="quoted", content=[Image(src="https://example.com/quoted.png")]),
-                ]
-            )
-        )
-    )
+    message_get = AsyncMock(return_value=SimpleNamespace(message=live))
     session = cast(
         Session,
         SimpleNamespace(
-            account=SimpleNamespace(platform="onebot", self_id="bot-1"),
+            account=SimpleNamespace(platform=platform, self_id="bot-1"),
             guild=SimpleNamespace(id="group-1"),
             event=SimpleNamespace(guild=SimpleNamespace(id="group-1")),
             channel=SimpleNamespace(id="group-1"),
@@ -204,13 +212,13 @@ async def test_message_image_sources_are_resolved_on_demand_within_current_scope
 
     sources = await service.message_image_sources(session, messages[0]["cursor"])
 
-    assert sources == ["https://example.com/direct.png"]
+    assert sources == ["https://example.com/direct.png", "https://example.com/sticker.gif"]
     message_get.assert_awaited_once_with("image-message")
 
     other_session = cast(
         Session,
         SimpleNamespace(
-            account=SimpleNamespace(platform="onebot", self_id="bot-2"),
+            account=SimpleNamespace(platform=platform, self_id="bot-2"),
             guild=SimpleNamespace(id="group-1"),
             event=SimpleNamespace(guild=SimpleNamespace(id="group-1")),
             channel=SimpleNamespace(id="group-1"),
@@ -923,3 +931,29 @@ async def test_recent_messages_honors_configured_windows_larger_than_fifty(perce
     assert previous_cursor == ""
     disabled, _ = await queries_module.get_recent_messages(scope, limit=0)
     assert disabled == []
+
+
+@pytest.mark.asyncio
+async def test_participant_search_reaches_older_matches_within_retained_window(perception_store) -> None:
+    scope = _scope()
+    started = datetime.utcnow() - timedelta(minutes=5)
+    async with perception_store.session_factory() as db:
+        db.add_all([
+            ChannelParticipant(
+                platform=scope.platform,
+                account_id=scope.account_id,
+                channel_id=scope.channel_id,
+                platform_user_id=str(index),
+                person_id=index + 1,
+                public_ref=f"member-{index}",
+                group_card="Report team" if index < 12 else "Other member",
+                last_seen_at=started + timedelta(seconds=index),
+            )
+            for index in range(215)
+        ])
+        await db.commit()
+
+    matches = await queries_module.find_participants(
+        scope, "report team", limit=12, config=ChannelPerceptionConfig(max_participants_per_channel=215),
+    )
+    assert [match["participant_ref"] for match in matches] == [f"member-{index}" for index in range(11, -1, -1)]

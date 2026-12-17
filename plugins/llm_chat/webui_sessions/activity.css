@@ -18,6 +18,7 @@
 .activity-call-detail.tool-record .disclosure-heading { flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; }
 .search-source-titles { padding-inline-start: 18px; }
 .image-tool-prompt { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-search-query { overflow-wrap: anywhere; }
 .activity-call-detail > .disclosure-summary { min-height: 26px; flex-wrap: wrap; gap: 2px 7px; cursor: pointer; }
 .activity-call-detail > .disclosure-summary:focus-visible { outline: 2px solid var(--primary); outline-offset: 3px; }
 .activity-call-detail > .disclosure-summary .disclosure-title { font-family: inherit; font-size: 12px; font-weight: 500; }
@@ -58,6 +59,9 @@
 .companion-inspection .companion-contact { gap: 5px; padding-top: 7px; font-size: 12px; }
 #native-body { display: grid; gap: 16px; }
 #native-body > button { justify-self: start; }
+.turn-member-context { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 0; padding-block-end: 10px; border-bottom: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
+.turn-member-context dt { color: var(--muted); }
+.turn-member-context dd { margin: 0; min-width: 0; }
 #scope-review-history { margin-top: 16px; }
 .review-history-list { display: grid; gap: 8px; margin-top: 12px; }
 .review-history-item { padding: 10px; border: 1px solid var(--border); border-radius: 8px; }

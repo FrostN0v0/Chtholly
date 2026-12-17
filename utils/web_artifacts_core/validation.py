@@ -149,20 +149,6 @@ def validate_title(title: str) -> str:
     return value
 
 
-def validate_turn_key(turn_key: str) -> str:
-    """Validate the persistent per-turn quota key."""
-
-    if not isinstance(turn_key, str):
-        raise ValidationError("turn_key must be a string")
-    if len(turn_key) > 256 or any(char in _CONTROL_CHARS for char in turn_key):
-        raise ValidationError("turn_key is invalid")
-    try:
-        turn_key.encode("utf-8")
-    except UnicodeError as exc:
-        raise ValidationError("turn_key must be valid UTF-8") from exc
-    return turn_key
-
-
 def validate_ttl_hours(ttl_hours: float) -> float:
     """Validate the TTL's numeric representation without changing its duration."""
 

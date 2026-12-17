@@ -17,7 +17,7 @@ from utils.llm_model_core.provider import (
     is_moderation_empty_choices_response,
 )
 
-from .model_audit_runtime import audit_http_request, audit_sdk_request, capture_model_call
+from .model_audit_runtime import audit_http_request, audit_sdk_request, capture_model_call, current_model_audit
 
 
 class ModerationEmptyChoicesError(RuntimeError):
@@ -138,9 +138,13 @@ def _configure_model(model: Model, *, product: bool, http_client: Any) -> Model:
                 raise ModerationEmptyChoicesError()
             return response
 
+        audit_parameters: dict[str, Any] = {"model": model.id}
+        if current_model_audit() is not None:
+            audit_parameters["messages"] = [message.model_dump(exclude_none=True) for message in messages]
         response = await capture_model_call(
             call,
-            {"model": model.id, "messages": [message.model_dump(exclude_none=True) for message in messages]},
+            audit_parameters,
+            observed_transport=boundary is not None or completion_client,
         )
         if product:
             from .core.native_images import extract_native_images

@@ -18,14 +18,14 @@ def register_list_sessions(
     *,
     maximum: int,
 ) -> Subscriber[JSONType]:
-    async def list_sessions(limit: int = 10) -> str:
-        """List archived context sessions for this chat scope.
+    async def list_sessions(limit: int = 10, before_session_ref: str = "") -> str:
+        """List context sessions containing the current participant's work in this chat scope.
 
-        Call only when the current user explicitly asks about an earlier or previous session. Session references are
-        internal lookup handles and must never be quoted to the user.
+        Session references are internal lookup handles. Keep them out of replies to the user.
 
         Args:
             limit (int): Maximum recent sessions to list.
+            before_session_ref (str): Pass next_session_ref from the prior page to reach older sessions.
         Returns:
             str: Compact JSON metadata for sessions in the current chat scope.
         """
@@ -34,6 +34,7 @@ def register_list_sessions(
         payload = await list_sessions_payload(
             current_agent_access(),
             limit=min(max(1, requested), maximum),
+            before_session_ref=before_session_ref,
         )
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 

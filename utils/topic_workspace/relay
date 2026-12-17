@@ -1,0 +1,18 @@
+#!/usr/local/bin/python
+import json
+import os
+import socket
+import sys
+
+prompt = sys.stdin.buffer.read(12289)
+if not prompt or len(prompt) > 12288 or not os.environ.get("WORKSPACE_RELAY_TOKEN"):
+    sys.exit("workspace relay unavailable or prompt exceeds 12 KiB")
+with socket.socket(socket.AF_UNIX) as conn:
+    conn.settimeout(120)
+    conn.connect("/tmp/topic-workspace-relay.sock")
+    conn.sendall(json.dumps({"token": os.environ["WORKSPACE_RELAY_TOKEN"], "prompt": prompt.decode("utf-8")}).encode() + b"\n")
+    with conn.makefile("rb") as stream:
+        reply = json.loads(stream.readline(131072))
+if "error" in reply:
+    sys.exit(reply["error"])
+print(reply["text"])

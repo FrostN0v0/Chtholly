@@ -22,7 +22,7 @@ from .core.user_turns import (
     derive_speaker_id,
     update_user_payload,
     attribute_user_payload,
-    describe_previous_turn,
+    describe_speaker_relation,
     project_event_user_content,
 )
 from .session_manager import BaselineFingerprint, load_model_handoff, model_history_filter, matches_turn_origin
@@ -31,42 +31,14 @@ from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 from .conversation_journal import models as _journal_models  # noqa: F401 -- register temporal source tables
 from .temporal import model_time_evidence, turn_time_evidence
 
-SYSTEM_SCAFFOLD_VERSION = "agent-context-v19-source-time-evidence"
+SYSTEM_SCAFFOLD_VERSION = "agent-context-v21-conversation-voice"
 AGENT_POLICY_VERSION = "agent-events-v3-context-grants"
-_ARCHIVED_CONTEXT_TERMS = (
-    "上次",
-    "之前",
-    "以前",
-    "旧会话",
-    "历史会话",
-    "上一轮会话",
-)
 _FRESH_CONTEXT_TERMS = (
     "别管之前",
     "忽略前文",
     "不要参考前文",
     "重新开始这个问题",
     "当成新问题",
-)
-_PAYLOAD_REQUEST_TERMS = (
-    "源码",
-    "源代码",
-    "工具返回",
-    "调用结果",
-    "完整结果",
-    "继续发",
-    "那个页面",
-    "那个结果",
-    "刚才那个",
-    "前面那个",
-    "继续修改",
-    "继续调整",
-)
-_PIN_CONTEXT_TERMS = (
-    "记住这个上下文",
-    "后面都按这个",
-    "固定这个",
-    "保留这个上下文",
 )
 
 
@@ -97,24 +69,9 @@ def build_baseline_fingerprint(
     )
 
 
-def requests_archived_context(text: str) -> bool:
-    normalized = "".join(text.split()).casefold()
-    return any(term in normalized for term in _ARCHIVED_CONTEXT_TERMS)
-
-
 def requests_fresh_context(text: str) -> bool:
     normalized = "".join(text.split()).casefold()
     return any(term in normalized for term in _FRESH_CONTEXT_TERMS)
-
-
-def requests_tool_payload(text: str) -> bool:
-    normalized = "".join(text.split()).casefold()
-    return any(term in normalized for term in _PAYLOAD_REQUEST_TERMS)
-
-
-def requests_context_pin(text: str) -> bool:
-    normalized = "".join(text.split()).casefold()
-    return any(term in normalized for term in _PIN_CONTEXT_TERMS)
 
 
 def question_continuation_message(current: ChatMessage, resume: object) -> ChatMessage:
@@ -130,7 +87,9 @@ def question_continuation_message(current: ChatMessage, resume: object) -> ChatM
         "accepted_answer": getattr(resume, "answer"),
         "selected_option": getattr(resume, "selected_option", ""),
         "answer_has_new_image": getattr(resume, "answer_has_image", False),
-        "completed_unknown_pending_effects_and_resources": getattr(resume, "checkpoint"),
+        "completed_unknown_pending_effects_and_resources": getattr(
+            resume, "model_checkpoint", getattr(resume, "checkpoint"),
+        ),
     }
     return update_user_payload(current, lambda payload: {**payload, "task_continuation": facts})
 
@@ -432,7 +391,7 @@ def _attribute_current_message(
     if user_id is None:
         return message
     speaker_id = derive_speaker_id(scope_ref, user_id)
-    previous_turn = None if previous is None else describe_previous_turn(*previous, speaker_id)
+    previous_turn = None if previous is None else describe_speaker_relation(*previous, speaker_id)
     return update_user_payload(
         message,
         lambda payload: attribute_user_payload(
@@ -568,6 +527,7 @@ async def collect_context_read_grants(
             or turn.session_id != current.id
         ):
             return ()
+        admin_anchor_events = {anchor.event_id for anchor, _event in anchors if anchor.created_by_user_id == "webui"}
         anchor_ids = [anchor.id for anchor, _event in anchors]
         active_anchor_events = (
             set(
@@ -613,7 +573,10 @@ async def collect_context_read_grants(
             references = []
             if source_session.id == current.id and source_turn.turn_ref in selection.included_turn_refs:
                 references.extend(selected_refs.get(event.event_ref, ()))
-            if event.id in active_anchor_events or (
+            anchored = event.id in active_anchor_events and (
+                source_turn.user_id == turn.user_id or event.id in admin_anchor_events
+            )
+            if anchored or (
                 event.event_ref in handoff_refs and source_session.id == current.previous_session_id
             ):
                 references.extend(

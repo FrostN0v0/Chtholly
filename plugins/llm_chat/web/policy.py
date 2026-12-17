@@ -45,6 +45,7 @@ _SENSITIVE_QUERY_KEYS = {
     "cookie",
 }
 _SENSITIVE_QUERY_PREFIXES = ("x_amz_", "x_goog_", "oauth_")
+_IPV6_TRANSITION = tuple(map(ipaddress.IPv6Network, ("64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32")))
 WebToolName = Literal["web_search", "read_web_page", "screenshot_web_page", "capture_web_reference"]
 
 
@@ -75,11 +76,9 @@ def normalize_web_access_limits(
 @dataclass
 class WebAccessBudget:
     limits: WebAccessLimits
-    allow_reference_capture: bool = False
     search_calls: int = 0
     read_calls: int = 0
     total_calls: int = 0
-
 
 _WEB_ACCESS_BUDGET: ContextVar[WebAccessBudget | None] = ContextVar(
     "llm_chat_web_access_budget",
@@ -108,30 +107,14 @@ class WebPageData(TypedDict):
 
 
 @contextmanager
-def llm_chat_web_access_scope(
-    limits: WebAccessLimits = DEFAULT_WEB_ACCESS_LIMITS,
-    *,
-    allow_reference_capture: bool = False,
-) -> Iterator[None]:
+def llm_chat_web_access_scope(limits: WebAccessLimits = DEFAULT_WEB_ACCESS_LIMITS) -> Iterator[None]:
     """Create an isolated budget for the current llm_chat generation."""
 
-    token = _WEB_ACCESS_BUDGET.set(
-        WebAccessBudget(
-            limits,
-            allow_reference_capture=allow_reference_capture,
-        )
-    )
+    token = _WEB_ACCESS_BUDGET.set(WebAccessBudget(limits))
     try:
         yield
     finally:
         _WEB_ACCESS_BUDGET.reset(token)
-
-
-def update_llm_chat_web_reference_access(allowed: bool) -> None:
-    """Refresh trusted input permission without resetting the logical task's budget."""
-    budget = _WEB_ACCESS_BUDGET.get()
-    if budget is not None:
-        budget.allow_reference_capture = bool(allowed)
 
 
 def require_llm_chat_web_access() -> None:
@@ -147,10 +130,6 @@ def consume_llm_chat_web_access(tool: WebToolName) -> None:
     budget = _WEB_ACCESS_BUDGET.get()
     if budget is None:
         raise WebAccessError("Web access is unavailable outside llm_chat")
-    if tool == "capture_web_reference" and not budget.allow_reference_capture:
-        raise WebAccessError(
-            "capture_web_reference requires an explicit web-reference image request in the current user turn"
-        )
     if budget.total_calls >= budget.limits.total_limit:
         raise WebAccessError("Web access budget exhausted; answer from collected evidence without more web tools")
     if tool == "web_search":
@@ -183,7 +162,7 @@ def normalize_public_url(url: str) -> str:
     if not isinstance(url, str):
         raise WebAccessError("A valid public URL is required")
     candidate = url.strip()
-    if not candidate or len(candidate) > URL_MAX_CHARS:
+    if not candidate or len(candidate) > URL_MAX_CHARS or any(ord(char) < 32 or char == "\\" for char in candidate):
         raise WebAccessError("A valid public URL is required")
 
     try:
@@ -237,6 +216,10 @@ def _validate_public_host(host: str) -> None:
             or address.is_multicast
             or address.is_reserved
             or address.is_unspecified
+            or (
+                isinstance(address, ipaddress.IPv6Address)
+                and (address.ipv4_mapped is not None or any(address in network for network in _IPV6_TRANSITION))
+            )
         ):
             raise WebAccessError("A valid public URL is required")
         return

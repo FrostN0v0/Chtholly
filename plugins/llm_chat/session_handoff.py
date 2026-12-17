@@ -5,16 +5,13 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 
-from entari_plugin_llm.config import get_model_config
-
-from utils.llm_model_core.completion import strict_completion
-
 from .models import ChatScope, ContextSession
 from .agent_events import load_event_payload, load_session_events
 from .context_reads import model_readable_payload
 from .core.model_json import load_model_json
 from .core.user_turns import derive_speaker_id, event_user_author, project_event_user_content
 from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
+from .operations.routing import routed_completion
 from .scheduled_chat_context import _user_content, _join_user_inputs
 from . import session_manager
 from .temporal import clock_context, model_time_evidence, turn_time_evidence
@@ -296,9 +293,8 @@ async def generate_session_handoff(
     fallback = _fallback_handoff(events, output_max_chars)
     source = {"clock": clock_context(), "participants": _participants(events), "events": events}
     try:
-        conf = get_model_config(model_name, scope.channel_id)
-        content = await strict_completion(
-            conf,
+        content = await routed_completion(
+            "handoff", model_name, channel_id=scope.channel_id,
             timeout=timeout,
             messages=[
                 {"role": "system", "content": _HANDOFF_INSTRUCTIONS},

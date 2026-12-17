@@ -28,7 +28,7 @@ from ._image_provider import (
 from ..core.tool_trace import record_tool_evidence
 from ..agent_attachments import store_agent_attachment
 from ..core.image_options import ImageSize, ImageQuality, ImageBackground, ImageComplexity, ImageOutputFormat
-from ..core.media_delivery import MAX_IMAGE_REFERENCES, ImageProvenance, current_media_requirements
+from ..core.media_delivery import ImageProvenance, current_media_requirements
 from ..core.image_origin import image_origin
 
 
@@ -73,8 +73,8 @@ def register_generate_image(
         For an image of yourself/current persona, set use_persona_reference=true when runtime_context reports a
         configured reference. The runtime uploads the original image to the dedicated image model. Do not redescribe
         it or supply a path. Leave false for unrelated subjects. Missing requested references fail without text-only
-        fallback. Use edit_image only when modifying a specific source image. For new creations based on real web
-        images, pass matched refs from capture_web_reference in reference_image_refs; no source upload is needed.
+        fallback. Use edit_image to modify a specific source image. For a new composition using existing images,
+        pass their authorized image_refs in reference_image_refs.
         Images are uploaded in reference_image_refs order, with the optional persona image last. State each image's
         task-specific role in prompt, such as identity, style, composition, or background. Preserve the user's
         visual request in its original language; add only necessary image numbering, not an invented detailed
@@ -87,7 +87,7 @@ def register_generate_image(
                 Host limits are 3840 per edge and 8294400 pixels. Examples: 2048x2048 (2K), 3840x2160 (4K),
                 2160x3840 (4K portrait), or 512x512 for GIF frames; provider-specific limits also apply.
             use_persona_reference: Use the current persona's configured reference as actual image input.
-            reference_image_refs: Zero to four authorized image_refs uploaded as real visual references.
+            reference_image_refs: Ordered list of authorized image_refs uploaded as real visual references.
             quality: Per-call quality override. Omit to inherit configured quality; auto omits the provider field.
                 xhigh and max can cost more and take longer than the other quality levels.
             background: auto lets the provider decide; transparent cannot be combined with JPEG.
@@ -104,7 +104,7 @@ def register_generate_image(
         inputs = current_image_inputs()
         requirements = current_media_requirements()
         if requirements is not None and requirements.intent.requires_source_edit:
-            raise DeliveryError("this turn requires editing a specific source image; use edit_image")
+            raise DeliveryError("The user requested an edit of an existing source image; use edit_image")
         normalized_prompt = normalize_image_prompt(prompt)
         options = image_request_options(
             size,
@@ -128,8 +128,6 @@ def register_generate_image(
             requested_refs = [] if reference_image_refs is None else reference_image_refs
             if not isinstance(requested_refs, list) or not all(isinstance(item, str) for item in requested_refs):
                 raise DeliveryError("reference_image_refs must be a list of authorized image references")
-            if len(requested_refs) > MAX_IMAGE_REFERENCES:
-                raise DeliveryError(f"reference_image_refs exceeds the configured limit ({MAX_IMAGE_REFERENCES})")
             if (requested_refs or use_persona_reference) and inputs is None:
                 raise DeliveryError("image references require an active llm_chat generation")
             references = []
@@ -138,6 +136,7 @@ def register_generate_image(
                 references = [await inputs.resolve(session, ref, purpose="reference") for ref in requested_refs]
                 if use_persona_reference:
                     references.append(await inputs.resolve_persona(session))
+            no_save = any(reference.no_save for reference in references)
             provenance = ImageProvenance(
                 "generated",
                 reference_image_refs=tuple(reference.image_ref for reference in references),
@@ -145,7 +144,7 @@ def register_generate_image(
                 reference_digests=tuple(reference.digest for reference in references),
             )
             if requirements is not None and not requirements.accepts(provenance):
-                raise DeliveryError("selected reference bytes do not satisfy this turn's required image sources")
+                raise DeliveryError("The actual reference pixels do not satisfy the requested image")
             request: dict[str, object] = {
                 "model": model.name,
                 "prompt": normalized_prompt,
@@ -180,7 +179,7 @@ def register_generate_image(
                 record_tool_evidence({"external_effect_attempted": True, "external_effect_kind": "image_provider"})
                 response = await asyncio.wait_for(provider(**request), timeout=runtime.timeout_seconds)
             data = await image_response_bytes(session, response, output_format=selected_format)
-            if references:
+            if references and not no_save:
                 try:
                     output_attachment = store_agent_attachment(
                         data,
@@ -231,7 +230,7 @@ def register_generate_image(
             tool_name="generate_image",
             provenance=provenance,
             origin=image_origin("generated", prompt=normalized_prompt),
-            no_save=any(reference.no_save for reference in references),
+            no_save=no_save,
             collection_allowed=all(reference.collection_allowed for reference in references),
         )
 

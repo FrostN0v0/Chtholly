@@ -36,7 +36,7 @@ from .session_inspection import session_usage, session_context_summary
 from .core.self_reference import resolve_self_reference_image
 from .scope_policy_store import (
     policy_baseline, load_scope_policy, ensure_scope_policy, update_scope_policy, rebind_scope_persona,
-    invalidate_scope_participation,
+    PARTICIPATION_LABELS, invalidate_scope_participation,
 )
 
 config = plugin_config(LLMChatConfig)
@@ -74,10 +74,10 @@ async def _existing_scope(session: Session) -> ChatScope | None:
 
 @command.on("llmchat participation {requested}", args={"requested": Args["requested?", str]})
 async def participation_command(session: Session, requested: str = "") -> str:
-    """Choose how an addressed member conversation continues; never initiate one."""
+    """Read or change how the bot can respond to new group messages."""
     if session.channel.type != ChannelType.TEXT:
         return "参与方式只用于群聊；私聊直接回应本人消息。"
-    labels = {"directed": "仅点名回应", "followup": "连续对话"}
+    labels = PARTICIPATION_LABELS
     if not requested:
         scope = await _existing_scope(session)
         async with get_session() as db:
@@ -86,7 +86,7 @@ async def participation_command(session: Session, requested: str = "") -> str:
             return f"尚未设置；新群聊默认：{labels[config.participation.default_mode]}。"
         return f"群聊参与方式：{labels[policy.participation]}。"
     if requested not in labels:
-        return "用法：/llmchat participation [directed|followup]"
+        return "用法：/llmchat participation [directed|followup|ambient]"
     if current_agent_access() is not None or not await _is_superuser(session):
         return "权限不足：请由配置的超级用户直接发送设置指令。"
     from .agent_runtime import initialize_agent_store

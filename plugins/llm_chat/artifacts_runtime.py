@@ -431,7 +431,6 @@ class WebArtifactService(Service):
         entry: str = "index.html",
         previous_ref: str = "",
         ttl_hours: int | None = None,
-        turn_key: str = "",
         delete_paths: Sequence[str] = (),
         on_commit: CommitObserver | None = None,
     ) -> Artifact:
@@ -445,7 +444,6 @@ class WebArtifactService(Service):
                     entry=entry,
                     previous_ref=previous_ref,
                     ttl_hours=self.ttl_hours if ttl_hours is None else ttl_hours,
-                    turn_key=turn_key,
                     delete_paths=delete_paths,
                 ),
                 name="llm-chat-web-artifact-publish",
@@ -507,8 +505,8 @@ class WebArtifactService(Service):
     async def get_owned(self, artifact_ref: str, owner: ArtifactOwner, *, admin: bool = False) -> Artifact:
         return await self._store_call(self.store.get_owned, artifact_ref, owner, admin=admin)
 
-    async def list_owned(self, owner: ArtifactOwner, *, admin: bool = False, limit: int = 10) -> list[Artifact]:
-        return await self._store_call(self.store.list_owned, owner, admin=admin, limit=limit)
+    async def list_owned(self, owner: ArtifactOwner, *, admin: bool = False, limit: int = 10, offset: int = 0) -> list[Artifact]:
+        return await self._store_call(self.store.list_owned, owner, admin=admin, limit=limit, offset=offset)
 
     async def read_owned_file(
         self,

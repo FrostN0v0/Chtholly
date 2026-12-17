@@ -1,4 +1,4 @@
-"""Model-controlled composition of exactly one native message chain per call."""
+"""Model-controlled native messages with ordered rich segments and plain prose bubbles."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from ..steering import SteerPending, check_steer_boundary
 from ._delivery import send_with_delivery
 from ..core.media import has_meaningful_text
 from ..core.types import JSONType
+from ..core.reply_layout import prose_bubbles
 from ..web.policy import WebAccessError, normalize_public_url
 from ._registration import register_tool
 from ..core.delivery import (
@@ -49,7 +50,10 @@ from ..core.delivery import (
     release_unstarted_message,
     require_llm_chat_delivery,
 )
-from ..prepared_media import PreparedMedia, confirm_media, consume_media, resolve_media, prepared_image_delivery_scope
+from ..prepared_media import (
+    PreparedMedia, confirm_media, consume_media, resolve_media, record_media_receipt, validate_media_delivery,
+    prepared_image_delivery_scope,
+)
 from ._message_models import (
     MESSAGE_SEGMENTS,
     LinkSegment,
@@ -60,11 +64,6 @@ from ._message_models import (
     StyleSegment,
     MentionSegment,
     MessageSegment,
-)
-from ..core.media_delivery import current_media_requirements
-from ..core.prose_linebreaks import (
-    CODE_LAYOUT_MARKER,
-    prose_layout_error,
 )
 
 _NATIVE_EMOJI_ID = re.compile(r"(?:0|[1-9][0-9]{0,9})\Z", re.ASCII)
@@ -98,7 +97,6 @@ class SendMsgToolContext:
     """Runtime resolver for opaque current-channel mention targets."""
 
     resolve_participant: MentionResolver
-    max_mentions: int = 3
 
 
 def _segment_validation_error(error: ValidationError) -> str:
@@ -137,7 +135,7 @@ def _segment_validation_error(error: ValidationError) -> str:
     )
 
 
-def _clean_segments(segments: object, *, onebot: bool) -> list[MessageSegment]:
+def _clean_segments(segments: object, onebot: bool) -> tuple[list[MessageSegment], str]:
     """Validate the entire input before any resolver, reservation, or send."""
 
     try:
@@ -184,22 +182,10 @@ def _clean_segments(segments: object, *, onebot: bool) -> list[MessageSegment]:
     )
     if clean_delivery_fragment(authored, field="segments") != authored:
         raise DeliveryRejected("Reserved control content cannot span message segment boundaries")
-    prose = "".join(
-        (CODE_LAYOUT_MARKER if segment.text else "")
-        if isinstance(segment, StyleSegment) and segment.style == "code"
-        else segment.text
-        if isinstance(segment, (TextSegment, StyleSegment, LinkSegment))
-        else "\n"
-        if isinstance(segment, BreakSegment)
-        else "\ufffc"
-        for segment in cleaned
-    )
-    if error := prose_layout_error(prose):
-        raise DeliveryRejected(error)
-    return cleaned
+    return cleaned, authored
 
 
-def _validate_media(item: PreparedMedia, *, onebot: bool) -> None:
+def _validate_media(item: PreparedMedia, onebot: bool) -> None:
     element = item.element
     if type(element) not in _MEDIA_MARKERS:
         raise DeliveryRejected("Prepared media contains an unsupported native element")
@@ -246,11 +232,11 @@ async def _resolve_mentions(
     segments: list[MessageSegment],
     runtime: SendMsgToolContext,
 ) -> dict[str, tuple[str, str]]:
-    refs = [segment.target for segment in segments if isinstance(segment, MentionSegment)]
-    if len(refs) > max(0, min(3, runtime.max_mentions)):
-        raise DeliveryRejected("Message exceeds the configured mention occurrence limit")
     resolved: dict[str, tuple[str, str]] = {}
-    for ref in refs:
+    for segment in segments:
+        if not isinstance(segment, MentionSegment):
+            continue
+        ref = segment.target
         if ref in resolved:
             continue
         if ref == "current_user":
@@ -278,7 +264,6 @@ def _compose(
     segments: list[MessageSegment],
     mentions: dict[str, tuple[str, str]],
     media: tuple[PreparedMedia, ...],
-    *,
     onebot: bool,
 ) -> tuple[MessageChain, str]:
     elements: list[Element] = []
@@ -294,7 +279,9 @@ def _compose(
             visible.append(f"@{name}")
         elif isinstance(segment, LinkSegment):
             elements.append(Link(segment.url)(Text(segment.text)))
-            visible.append(f"{segment.text} ({segment.url})" if onebot else segment.text or segment.url)
+            visible.append(
+                f"{segment.text} ({segment.url})" if onebot else segment.text or segment.url
+            )
         elif isinstance(segment, EmojiSegment):
             elements.append(Emoji(segment.id))
             visible.append("[native emoji]")
@@ -323,8 +310,9 @@ def register_send_msg(
             TextSegment | MentionSegment | LinkSegment | EmojiSegment | MediaSegment | BreakSegment | StyleSegment
         ],
         delay_seconds: float | None = None,
+        reply_to_ref: str | None = None,
     ) -> JSONType:
-        """Send exactly one message chain, in the exact segment order and with no inserted spacing.
+        """Send a native message in exact segment order, or separate plain prose beats into chat bubbles.
 
         Every segment object MUST include its explicit type tag, including text. For example:
         {"segments":[{"type":"text","text":"Hello"}]}. A text object containing only text is invalid.
@@ -334,56 +322,46 @@ def register_send_msg(
         For media use {"type":"media","media_ref":<exact string returned by preparation>}; do not send
         a placeholder, infer a reference or prepare the same resource again to correct a rejected call.
 
-        Each call sends one conversational beat, not the whole turn. Call again for the next complete part when
-        answer, reason, advice, or a follow-up reaction naturally belong in separate messages. Keep a short answer
-        in one call; do not split every sentence or add filler. Newlines do not create new chat bubbles.
-        Multiple ordinary prose paragraphs/lines in one call are rejected, including across text/style/break
-        segments. Use separate calls for separate conversational beats, not newline layout or flattened prose.
-        Deliberate lists, code, tables and quotes stay intact. A trailing break before an image is fine when
-        the text and image form one beat. Use actual newlines or breaks for layout, never literal backslash-n.
-        Intentional escapes belong in style=code segments or delimited inline/fenced code; recognizable literal
-        filesystem paths and URLs are preserved, never escape-decoded. Invalid prose is rejected before any send.
+        In text-only content, line breaks between ordinary conversational beats create separate bubbles.
+        Keep deliberate lists, code, quotes and other structured text intact; rich segment chains stay together.
+        Media can follow earlier text or be included in the same message when supported.
         Text is literal, never Satori markup. Place mentions exactly where direct address belongs; use current_user
         or an opaque current-channel participant_ref, never a raw ID.
         Only pass fields declared in this run's schema. Never pass history references or platform message IDs.
-        At most three mention occurrences are allowed, including repeats. Obtain media_ref from a preparation tool
-        first, then place media segments anywhere in this message. Media references expire with this generation
-        and cannot be reused after a send attempt. On OneBot, audio, video, file, and merged forward must be standalone.
-        A required source edit or web-reference image must be included before any other message may be sent.
+        Media references are scoped to this generation and consumed on a send attempt. On OneBot, audio,
+        video, files and merged forwards must each be a standalone message.
         Links require public HTTP(S) URLs; OneBot emoji IDs must be numeric. Unsupported composites are rejected,
-        never split or retried through another delivery path. After success, final text is no longer delivered.
+        never split or retried through another delivery path.
+        Once your messages answer the request, finish without restating them. Add text only for a real supplement.
 
         Args:
             segments: Tagged text, mention, link, emoji, media, break, or style segments, in exact visible order.
             delay_seconds: Target interval from the preceding confirmed or possibly confirmed delivery.
+            reply_to_ref: Exact reply_to_ref shown on the current group input you are answering.
+                Use separate calls and each input's own reference for different members. In shared
+                turns, omit for a group-wide message. Never use a raw ID, history reference, or guess.
         Returns:
-            A privacy-safe confirmation and guidance, without message content or capability references.
+            A confirmed receipt with the number of messages and media items delivered.
         """
 
         delivery_state = require_llm_chat_delivery()
         if delivery_state.delivery_attempts > delivery_state.confirmed_deliveries:
             raise DeliveryRejected("A previous delivery outcome is unknown; do not send or resend")
         onebot = is_onebot(session.account)
-        parsed = _clean_segments(segments, onebot=onebot)
+        parsed, authored = _clean_segments(segments, onebot)
         delay = normalize_delivery_delay(delay_seconds)
         refs = [segment.media_ref for segment in parsed if isinstance(segment, MediaSegment)]
         media = resolve_media(session, refs) if refs else ()
+        if media:
+            await validate_media_delivery(session, media)
         for item in media:
-            _validate_media(item, onebot=onebot)
+            _validate_media(item, onebot)
         if (
             onebot
             and len(parsed) != 1
             and any(type(item.element) in {Audio, Video, File, Message} for item in media)
         ):
             raise DeliveryRejected("OneBot audio, video, file, and merged forward require a standalone media message")
-        requirements = current_media_requirements()
-        if (
-            requirements is not None
-            and requirements.intent.requires_provenance
-            and not requirements.confirmed
-            and not any(requirements.accepts(item.provenance) for item in media)
-        ):
-            raise DeliveryRejected("This message must include an image satisfying the requested source and references")
         try:
             mentions = await _resolve_mentions(session, parsed, runtime)
         except asyncio.CancelledError:
@@ -392,55 +370,61 @@ def register_send_msg(
             raise
         except Exception as exc:
             raise DeliveryError(f"send_msg mention resolution failed: {type(exc).__name__}") from None
-        payload, projection = _compose(parsed, mentions, media, onebot=onebot)
+        plain_text = all(isinstance(item, (TextSegment, BreakSegment)) for item in parsed)
+        bubbles = prose_bubbles(authored) if plain_text else ()
+        if len(bubbles) > 1:
+            messages = ((MessageChain([Text(bubble)]), bubble) for bubble in bubbles)
+        else:
+            messages = iter((_compose(parsed, mentions, media, onebot),))
         text_message = any(not isinstance(segment, (MediaSegment, BreakSegment)) for segment in parsed)
-        check_steer_boundary()
-        state = reserve_message(
-            projection,
-            media_count=len(media),
-            text_message=text_message,
-        )
-        started = False
+        sent = 0
 
         def before_start() -> None:
-            nonlocal started
-            if media:
-                consume_media(media)
-            started = True
+            consume_media(media)
 
-        try:
-            with prepared_image_delivery_scope(session, media):
-                await send_with_delivery(
-                    session,
-                    payload,
-                    state,
-                    delay_seconds=delay,
-                    texts=[projection],
-                    media=len(media),
-                    text_message=text_message,
-                    before_start=before_start,
-                )
-        except SteerPending:
-            release_unstarted_message(state, projection, media_count=len(media), text_message=text_message)
-            raise
-        except DeliveryRejected:
-            if not started:
-                release_unstarted_message(state, projection, media_count=len(media), text_message=text_message)
-            raise
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            raise DeliveryError(f"send_msg delivery outcome is unknown: {type(exc).__name__}; do not resend") from None
+        for payload, projection in messages:
+            check_steer_boundary()
+            state = reserve_message(projection, media_count=len(media), text_message=text_message)
+            previous_attempts = state.delivery_attempts
+            previous_media_receipts = state.confirmed_media_deliveries
+            try:
+                with prepared_image_delivery_scope(session, media):
+                    await send_with_delivery(
+                        session,
+                        payload,
+                        state,
+                        delay_seconds=delay,
+                        texts=(projection,),
+                        media=len(media),
+                        text_message=text_message,
+                        before_start=before_start if media else None,
+                        reply_to_ref=reply_to_ref,
+                    )
+            except BaseException as exc:
+                if state.delivery_attempts == previous_attempts:
+                    release_unstarted_message(state, projection, media_count=len(media), text_message=text_message)
+                if not isinstance(exc, Exception) or isinstance(exc, SteerPending):
+                    raise
+                if state.delivery_attempts > state.confirmed_deliveries:
+                    raise DeliveryError(
+                        f"send_msg stopped after {sent} confirmed messages; the next delivery outcome is unknown; "
+                        "do not resend"
+                    ) from None
+                if sent:
+                    raise DeliveryError(f"send_msg stopped after {sent} confirmed messages; do not resend them") from None
+                if isinstance(exc, DeliveryRejected):
+                    raise
+                raise DeliveryError(f"send_msg was not sent: {type(exc).__name__}") from None
+            finally:
+                if media and state.confirmed_media_deliveries > previous_media_receipts:
+                    record_media_receipt(media)
+            sent += 1
         if media:
             await confirm_media(media)
         return {
             "status": "delivered",
-            "messages": 1,
+            "messages": sent,
             "media_count": len(media),
-            "guidance": (
-                "This message is confirmed. Final text is no longer shown: use send_msg again for any further "
-                "part, never repeating this content, then end with [END_OF_RESPONSE] or finish_turn(delivered)."
-            ),
         }
 
     return register_tool(dispatcher, send_msg)

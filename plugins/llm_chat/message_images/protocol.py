@@ -11,6 +11,8 @@ from aiohttp import ClientSession, ClientTimeout
 from arclet.entari import Entari
 from satori.parser import Element as RawElement, parse
 
+from utils.message_images import message_image_source
+
 from .source import MessageImageSource
 from ..web.policy import URL_MAX_CHARS, normalize_public_url
 from ..core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES, _decode_inline_base64, raw_to_image_data_url
@@ -88,9 +90,8 @@ def _image_sources(elements: Iterable[object]) -> list[str]:
             if len(sources) >= _MAX_IMAGES:
                 return
             tag = element.tag() if isinstance(element, RawElement) else getattr(element, "tag", "")
-            if tag in {"img", "image"}:
-                value = element.attrs.get("src") if isinstance(element, RawElement) else getattr(element, "src", "")
-                sources.append(value if isinstance(value, str) else "")
+            if (source := message_image_source(element)) is not None:
+                sources.append(source)
             elif tag not in _LEAVES:
                 walk(getattr(element, "children", ()) or ())
 

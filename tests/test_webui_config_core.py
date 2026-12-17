@@ -212,13 +212,11 @@ def test_channel_context_limits_accept_yaml_numeric_wrappers_without_boolean_coe
     {"proactive_contact": {"review": {"model": "no-longer-selected"}}},
     {"participation": {"decision_api_key": "retired-secret-fixture"}},
     {"participation": {"decision_api_key": "${{ env.MISSING_DECISIONS_KEY }}"}},
-    {"participation": {"default_mode": "ambient"}},
-    {"participation": {"default_mode": "${{ env.LEGACY_MODE }}"}},
 ])
 def test_retired_chat_settings_report_migration_before_checking_credentials(retired):
     candidate = {"plugins": {"llm_chat": retired}}
     with pytest.raises(ConfigValidationError) as caught:
-        validate_candidate(json.dumps(candidate).encode(), {"LEGACY_MODE": "ambient"})
+        validate_candidate(json.dumps(candidate).encode(), {})
     assert caught.value.code == "legacy_llm_chat_config"
     assert "scripts/migrate_llm_chat_config.py" in str(caught.value)
     assert "retired-secret-fixture" not in str(caught.value)

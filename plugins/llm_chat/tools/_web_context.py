@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
 from typing import Protocol
 from dataclasses import dataclass
 from collections.abc import Callable
@@ -9,6 +10,9 @@ from collections.abc import Callable
 from ..config import LLMChatConfig
 from ..web.exa import ExaWebClient
 from ..web.policy import WebAccessLimits, normalize_web_access_limits
+
+if TYPE_CHECKING:
+    from entari_plugin_browser import PlaywrightService
 
 
 class WebClientFactory(Protocol):
@@ -33,8 +37,10 @@ class WebToolContext:
 
     config: LLMChatConfig
     limits: WebAccessLimits
-    get_client: Callable[[], ExaWebClient]
+    get_client: Callable[[], ExaWebClient] | None
     log_info: Callable[[str], object]
+    get_browser: Callable[[], PlaywrightService] | None = None
+    public_read: bool = False
 
 
 def build_web_tool_context(
@@ -43,6 +49,7 @@ def build_web_tool_context(
     log_warning: Callable[[str], object],
     *,
     client_factory: WebClientFactory = ExaWebClient,
+    get_browser_service: Callable[[], PlaywrightService] | None = None,
 ) -> WebToolContext | None:
     """Build enabled web-tool dependencies without opening a client eagerly."""
 
@@ -57,8 +64,11 @@ def build_web_tool_context(
 
     api_key = (config.web.exa.api_key or "").strip()
     if not api_key or "${{" in api_key or "}}" in api_key:
-        log_warning("web search tools disabled: web.exa.api_key is required")
-        return None
+        if get_browser_service is None:
+            log_warning("web search tools disabled: web.exa.api_key is required")
+            return None
+        log_warning("Exa web search is disabled: web.exa.api_key is required")
+        return WebToolContext(config, limits, None, log_info, get_browser_service, public_read=True)
 
     client: ExaWebClient | None = None
 
@@ -78,4 +88,4 @@ def build_web_tool_context(
             )
         return client
 
-    return WebToolContext(config=config, limits=limits, get_client=get_client, log_info=log_info)
+    return WebToolContext(config, limits, get_client, log_info, get_browser_service, public_read=get_browser_service is not None)

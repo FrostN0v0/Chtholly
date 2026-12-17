@@ -27,14 +27,13 @@ from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scop
 from plugins.llm_chat.core.tool_trace import ToolTraceRecorder, llm_chat_tool_trace_scope
 from plugins.llm_chat.product_runtime import create_run_options, product_generation_scope
 from plugins.llm_chat.tool_authorization import freeze_authorized_tools
-from plugins.llm_chat.tool_policy import tool_call_limit_scope
-from plugins.llm_chat.tools.call_plugin import CommandToolContext, register_call_plugin
+from plugins.llm_chat.tool_policy import tool_execution_scope
+from plugins.llm_chat.tools.call_plugin import register_call_plugin
 from plugins.llm_chat.tools.list_capabilities import register_list_capabilities
 from plugins.llm_chat.tools._registration import create_tool_dispatcher, register_tool
 from scripts.native_probe_transport import openai_wire_transport
 from utils.llm_model_core.provider import provider_clients_scope
 from utils.capability_catalog import (
-    allowed_command_capabilities,
     collect_capabilities,
     command_capabilities,
     command_is_active,
@@ -111,23 +110,22 @@ def access(*, trigger="message"):
 
 
 @pytest.mark.asyncio
-async def test_command_whitelist_preserves_actual_session_and_native_superuser_checks(native_transport, monkeypatch):
+async def test_commands_use_the_actual_session_and_native_superuser_checks(native_transport, monkeypatch):
     head = f"catalog_{uuid4().hex}"
-    other = f"unlisted_{uuid4().hex}"
+    other = f"ordinary_{uuid4().hex}"
     observed = []
-    allowed = [head]
     monkeypatch.setattr(EntariConfig.instance.basic, "prefix", ["/", "."])
-    monkeypatch.setattr(EntariConfig.instance.basic, "superusers", {"onebot": ["platform-root"]})
+    monkeypatch.setattr(EntariConfig.instance.basic, "superusers", {"qq-client": ["platform-root"]})
     async with command_owner() as owner, native_tools() as dispatcher:
         register_command(owner, head, observed, operator=True)
         register_command(owner, other, observed)
-        command_tool = register_call_plugin(dispatcher, CommandToolContext(lambda: allowed, lambda _text: None))
+        command_tool = register_call_plugin(dispatcher, log_info=lambda _text: None)
         catalog_tool = register_list_capabilities(dispatcher)
         member = native_transport.session(user="platform-alice")
         root = native_transport.session(user="platform-root")
         with (
             agent_access_scope(access()), product_generation_scope(MODEL, session=member),
-            tool_call_limit_scope(32), llm_chat_tool_trace_scope(ToolTraceRecorder()),
+            tool_execution_scope(), llm_chat_tool_trace_scope(ToolTraceRecorder()),
         ):
             create_run_options()
             rows = (await catalog_tool.callable_target(query=head, limit=20))["items"]
@@ -135,46 +133,39 @@ async def test_command_whitelist_preserves_actual_session_and_native_superuser_c
             with pytest.raises(PermissionError, match="native permission"):
                 await command_tool.callable_target(member, f"/{head} denied")
             assert observed == []
+            assert await command_tool.callable_target(member, f"{other} ordinary") == "observed:ordinary"
         with (
             agent_access_scope(access()), product_generation_scope(MODEL, session=root),
-            tool_call_limit_scope(32), llm_chat_tool_trace_scope(ToolTraceRecorder()),
+            tool_execution_scope(), llm_chat_tool_trace_scope(ToolTraceRecorder()),
         ):
             create_run_options()
             # The actual Session, not display identity or catalog labels, controls permission.
             assert await command_tool.callable_target(root, f".{head} exact-value") == "observed:exact-value"
-            assert observed == [(root, "exact-value")]
-            with pytest.raises(ValueError, match="not authorized"):
-                await command_tool.callable_target(root, f"{other} not-whitelisted")
-            allowed.clear()
-            rows = (await catalog_tool.callable_target(query=head, limit=20))["items"]
-            assert all(not row["model"] for row in rows if row["kind"] == "command")
-            with pytest.raises(PermissionError, match="authorization changed"):
-                await command_tool.callable_target(root, f"{head} revoked")
-            assert observed == [(root, "exact-value")]
+            assert observed == [(member, "ordinary"), (root, "exact-value")]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ["scheduled", "autonomous", "unknown"])
 async def test_catalog_never_grants_arbitrary_command_authority_to_nonmember_turns(trigger):
     async with native_tools() as dispatcher:
-        register_call_plugin(dispatcher, CommandToolContext(lambda: ["echo"], lambda _text: None))
+        register_call_plugin(dispatcher, log_info=lambda _text: None)
         register_list_capabilities(dispatcher)
         with agent_access_scope(access(trigger=trigger)):
             tools = freeze_authorized_tools()
             assert "call_plugin" not in tools
             assert "list_capabilities" in tools
-            rows = collect_capabilities(allowed_commands=(), authorized_tools=tools.values(), skills=())
+            rows = collect_capabilities(authorized_tools=tools.values(), skills=())
             assert not any(row.kind == "command" and row.model for row in rows)
 
 
 @pytest.mark.asyncio
-async def test_disabled_and_replaced_command_does_not_rebind_frozen_authorization(native_transport):
+async def test_disabled_and_replaced_command_invalidates_a_resolved_binding(native_transport):
     head = f"reload_{uuid4().hex}"
     observed = []
     session = native_transport.session()
     async with command_owner() as old_owner:
         register_command(old_owner, head, observed, description="Original handler")
-        old_binding, line = resolve_command(f"{head} original", allowed_command_capabilities([head]))
+        old_binding, line = resolve_command(f"{head} original", command_capabilities())
         assert await execute_command(old_binding, line, session) == "observed:original"
         old_owner.disable()
         assert not command_is_active(old_binding)
@@ -183,7 +174,7 @@ async def test_disabled_and_replaced_command_does_not_rebind_frozen_authorizatio
             register_command(new_owner, head, observed, description="Replacement handler")
             with pytest.raises(ValueError, match="registration changed"):
                 resolve_command(f"{head} stale", (old_binding,))
-            new_binding, line = resolve_command(f"{head} replacement", allowed_command_capabilities([head]))
+            new_binding, line = resolve_command(f"{head} replacement", command_capabilities())
             pending = old_owner.dispose()
             if pending:
                 await asyncio.gather(*pending)
@@ -199,15 +190,17 @@ async def test_mounted_command_discovery_does_not_invent_an_execute_route(native
     direct = f"direct_{uuid4().hex}"
     executable = f"execute_{uuid4().hex}"
     observed = []
-    async with command_owner() as owner:
+    async with command_owner() as owner, native_tools() as dispatcher:
         register_command(owner, direct, observed, mounted=True)
         register_command(owner, executable, observed, mounted=True, executable=True, finish=True)
-        rows = collect_capabilities(allowed_commands=[direct, executable], authorized_tools=(), skills=())
+        register_call_plugin(dispatcher, log_info=lambda _text: None)
+        with agent_access_scope(access()):
+            rows = collect_capabilities(authorized_tools=freeze_authorized_tools().values(), skills=())
         assert any(row.name == direct and row.direct and not row.model for row in rows)
         assert any(row.name == executable and row.model for row in rows)
-        with pytest.raises(ValueError, match="not authorized"):
-            resolve_command(f"{direct} unavailable", allowed_command_capabilities([direct]))
-        binding, line = resolve_command(f"{executable} mounted-value", allowed_command_capabilities([executable]))
+        with pytest.raises(ValueError, match="unavailable"):
+            resolve_command(f"{direct} unavailable", command_capabilities())
+        binding, line = resolve_command(f"{executable} mounted-value", command_capabilities())
         session = native_transport.session()
         assert await execute_command(binding, line, session) == "observed:mounted-value"
         assert observed == [(session, "mounted-value")]
@@ -234,46 +227,35 @@ async def test_disabled_native_tools_disappear_with_their_document_skills():
 
 
 @pytest.mark.asyncio
-async def test_native_skill_reads_share_budget_across_real_agent_runs():
+async def test_native_skill_reads_remain_available_across_model_requests():
     recorder = ToolTraceRecorder()
     replies = [
         response(calls=[tool_call("get_skill_instructions", {"skill_name": "message-composition"}, f"doc-first-{index}") for index in range(7)]),
         response("Seven native document reads completed."),
         response(calls=[
-            tool_call("get_skill_instructions", {"skill_name": "message-composition"}, "doc-recovery-allowed"),
-            tool_call("get_skill_instructions", {"skill_name": "message-composition"}, "doc-recovery-over-limit"),
+            tool_call("get_skill_instructions", {"skill_name": "message-composition"}, "doc-second-first"),
+            tool_call("get_skill_instructions", {"skill_name": "message-composition"}, "doc-second-last"),
         ]),
-        response("The shared allowance is exhausted."),
-        response(calls=[tool_call("get_skill_instructions", {"skill_name": "message-composition"}, "doc-new-run-over-limit")]),
-        response("No additional document read was executed."),
+        response("The next two reads completed."),
     ]
     async with native_tools() as dispatcher:
         async def send_msg():
-            raise AssertionError("The budget fixture must not send messages")
+            raise AssertionError("The document fixture must not send messages")
 
         send_msg.__module__ = dispatcher.plugin.module.__name__
         dispatcher(send_msg)
         with (
-            product_generation_scope(MODEL), tool_call_limit_scope(8) as budget,
+            product_generation_scope(MODEL), tool_execution_scope(),
             llm_chat_tool_trace_scope(recorder),
         ):
             async with provider_clients_scope(), openai_wire_transport(lambda **_body: replies.pop(0)) as wire:
                 await LLMService().generate("Read the document.", runtime=create_run_options(), max_retries=0)
-                assert budget.used == 7
-                assert any(
+                await LLMService().generate("Read more guidance.", runtime=create_run_options(), max_retries=0)
+                assert sum(
                     item.get("role") == "tool" and "This document is read-only guidance" in item.get("content", "")
-                    for item in wire.requests[1]["messages"]
-                )
-                await LLMService().generate("Continue within the same allowance.", runtime=create_run_options(), max_retries=0)
-                assert budget.used == 8
-                await LLMService().generate("The allowance cannot reset.", runtime=create_run_options(), max_retries=0)
-                assert budget.used == 8
-                assert len(wire.requests) == 6
-                assert any(
-                    item.get("role") == "tool" and "Tool call limit reached" in item.get("content", "")
-                    for request in wire.requests for item in request["messages"]
-                )
-            assert len(recorder.events) == 8
+                    for item in wire.requests[-1]["messages"]
+                ) == 2
+            assert len(recorder.events) == 9
             assert all(
                 event.tool_name == "get_skill_instructions" and event.status == "succeeded" and event.effect == "observed"
                 for event in recorder.events
@@ -301,7 +283,7 @@ async def test_native_skill_read_is_cancelled_after_owning_generation_exits():
             task = None
             try:
                 with (
-                    product_generation_scope(MODEL), tool_call_limit_scope(8) as budget,
+                    product_generation_scope(MODEL), tool_execution_scope(),
                     llm_chat_tool_trace_scope(recorder),
                 ):
                     task = asyncio.create_task(LLMService().generate("Read only while owned.", runtime=create_run_options(), max_retries=0))
@@ -309,7 +291,6 @@ async def test_native_skill_read_is_cancelled_after_owning_generation_exits():
                 release.set()
                 with pytest.raises(asyncio.CancelledError):
                     await task
-                assert budget.used == 0
                 assert recorder.events == []
                 assert len(wire.requests) == 1
             finally:
@@ -341,7 +322,7 @@ async def test_native_document_cannot_disclose_a_tool_disabled_during_provider_c
         dispatcher(send_msg)
         async with provider_clients_scope(), openai_wire_transport(provider_reply) as wire:
             with (
-                product_generation_scope(MODEL), tool_call_limit_scope(8) as budget,
+                product_generation_scope(MODEL), tool_execution_scope(),
                 llm_chat_tool_trace_scope(recorder),
             ):
                 task = asyncio.create_task(LLMService().generate("Read a currently allowed document.", runtime=create_run_options(), max_retries=0))
@@ -350,7 +331,6 @@ async def test_native_document_cannot_disclose_a_tool_disabled_during_provider_c
                     dispatcher.plugin.disable()
                     release.set()
                     await task
-                    assert budget.used == 1
                     assert len(recorder.events) == 1
                     assert recorder.events[0].status != "succeeded"
                     assert recorder.events[0].effect == "none"
@@ -369,14 +349,14 @@ async def test_staged_native_command_is_never_discovered_or_executable(native_tr
     observed = []
     async with command_owner() as live_owner:
         register_command(live_owner, live_head, observed)
-        live_binding, line = resolve_command(f"{live_head} preserved", allowed_command_capabilities([live_head]))
+        live_binding, line = resolve_command(f"{live_head} preserved", command_capabilities())
         candidate = Plugin(live_owner.id, ModuleType(live_owner.module.__name__), config={}, staged=True)
         try:
             register_command(candidate, candidate_head, observed)
             assert not any(row.name == candidate_head for row in command_capabilities())
-            assert not any(row.name == candidate_head for row in collect_capabilities(allowed_commands=[candidate_head]))
-            with pytest.raises(ValueError, match="not authorized"):
-                resolve_command(f"{candidate_head} forbidden", allowed_command_capabilities([candidate_head]))
+            assert not any(row.name == candidate_head for row in collect_capabilities())
+            with pytest.raises(ValueError, match="unavailable"):
+                resolve_command(f"{candidate_head} forbidden", command_capabilities())
             assert command_is_active(live_binding)
         finally:
             pending = candidate.dispose()
@@ -405,7 +385,7 @@ async def test_native_nested_tool_disable_fences_executor_even_with_outer_owner_
         binding = available_functions[subscriber.id]
         tools, executors = get_agno_tools(registered=[binding], include_configured=False)
         dispatcher.plugin.disable()
-        with tool_call_limit_scope(8), llm_chat_tool_trace_scope(ToolTraceRecorder()):
+        with tool_execution_scope(), llm_chat_tool_trace_scope(ToolTraceRecorder()):
             async with provider_clients_scope(), openai_wire_transport(lambda **_body: replies.pop(0)) as wire:
                 result = await LLMService().generate(
                     "Use the previously declared tool.",

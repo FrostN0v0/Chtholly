@@ -10,6 +10,7 @@ from sqlalchemy import case, func, update
 from entari_plugin_database import select, get_session
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from ..group_knowledge.privacy import hidden_personal_keys, link_record
 from ..models import UserMemory, UserProfileFact
 from .embedding import embed_text
 from .config_types import LLMChatConfigLike
@@ -139,6 +140,8 @@ async def prepare_memory_updates(
         session = cast(AsyncSession, raw_session)
         for key, patch in patches.items():
             fact = await _find_profile_fact(session, user_id, channel_id, patch.category, patch.key)
+            if fact is not None and await hidden_personal_keys(session, channel_id, [("profile", fact.id)], for_merge=True):
+                fact = None
             fact_vectors[key] = None if fact is None else decode_embedding(fact.embedding_json)
             snapshots[key] = (
                 None
@@ -162,6 +165,8 @@ async def prepare_memory_updates(
                 .scalars()
                 .all()
             )
+            hidden = await hidden_personal_keys(session, channel_id, [("memory", row.id) for row in rows], for_merge=True)
+            rows = [row for row in rows if ("memory", row.id) not in hidden]
             provenance = await read_provenance(session, [("memory", row.id) for row in rows])
             existing_memories = [
                 ExistingMemory(row.id, row.text, row.importance, decode_embedding(row.embedding_json),
@@ -317,6 +322,7 @@ async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUp
                 sources=item_sources(patch.source_refs, prepared.source_evidence) if accepted else [],
                 replace_origin=current_snapshot is not None and merged.value != current_snapshot.value,
             )
+        await link_record(session, "profile", current.id, prepared.source_evidence, new=current_snapshot is None)
         changes["profile_facts"] += 1
     for memory_id, importance in prepared.importance_bumps.items():
         updated = await session.execute(
@@ -334,6 +340,7 @@ async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUp
                 sources=item_sources(item.source_refs, prepared.source_evidence) if item else [],
                 replace_origin=False,
             )
+            await link_record(session, "memory", memory_id, prepared.source_evidence, new=False)
     if prepared.memories:
         count = (
             await session.scalar(
@@ -362,5 +369,6 @@ async def apply_memory_updates(session: AsyncSession, prepared: PreparedMemoryUp
                 sources=item_sources(item.source_refs, prepared.source_evidence),
                 replace_origin=False, new_record=True,
             )
+            await link_record(session, "memory", row.id, prepared.source_evidence, new=True)
             changes["new_memories"] += 1
     return changes

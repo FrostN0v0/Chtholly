@@ -258,12 +258,12 @@ def product_tool_scope(recorder):
     from plugins.llm_chat.core.tool_trace import llm_chat_tool_trace_scope
     from plugins.llm_chat.product_runtime import product_generation_scope
     from plugins.llm_chat.runtime_context import copy_llm_chat_context
-    from plugins.llm_chat.tool_policy import tool_call_limit_scope
+    from plugins.llm_chat.tool_policy import tool_execution_scope
 
     context = copy_llm_chat_context()
     with (
         product_generation_scope(MODEL, ctx=context),
-        tool_call_limit_scope(64),
+        tool_execution_scope(),
         llm_chat_tool_trace_scope(recorder),
     ):
         yield

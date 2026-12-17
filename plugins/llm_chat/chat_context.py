@@ -7,7 +7,10 @@ from typing import Any
 from collections.abc import Callable, Mapping, Sequence
 
 import litellm
-from arclet.entari import Image, Session, MessageChain
+from arclet.entari import Image, Session
+from satori.element import Element
+
+from utils.message_images import collect_top_level_images
 
 from .config import LLMChatConfig
 from .models import Conversation
@@ -17,7 +20,8 @@ from .perception import MentionedParticipant
 from .core.forward import ForwardedMessage, forwarded_storage_views
 from .image_inputs import ImageInputs, ImageInputError, current_image_inputs
 from .reply_context import ReplyContext, collect_reply_images, collect_reply_context
-from .core.image_source import fetch_image_bytes, raw_to_image_data_url
+from .core.animation import model_image_data_url
+from .core.image_source import fetch_image_bytes
 
 _RECENT_MESSAGE_PHRASES = ("前几条消息", "前面几条消息", "最近几条消息")
 _CHANNEL_SCOPE_TERMS = ("大家", "群里", "群内", "群友")
@@ -139,27 +143,26 @@ def build_chat_messages(
     return messages
 
 
-def collect_top_level_images(elements: MessageChain) -> list[Image]:
-    """Collect images that are direct children of one message chain."""
-    return [element for element in elements if isinstance(element, Image)]
-
-
-def collect_message_images(session: Session) -> list[tuple[Image, bool]]:
-    """Collect direct images first, then quoted images."""
-    direct = collect_top_level_images(session.elements)
-    quoted = collect_reply_images(session)
-    return [(img, False) for img in direct] + [(img, True) for img in quoted]
+def collect_message_images(
+    session: Session, *, quoted_body: Sequence[Element] | None = None,
+) -> list[tuple[Image, bool]]:
+    """Collect direct images first and honor an explicitly resolved quote, even when empty."""
+    images = [(image, False) for image in collect_top_level_images(session.elements)]
+    quoted = collect_reply_images(session) if quoted_body is None else collect_top_level_images(quoted_body)
+    images.extend((image, True) for image in quoted)
+    return images
 
 
 def register_message_image_inputs(
-    session: Session, inputs: ImageInputs, *, reply_to: ReplyContext | None = None
+    session: Session, inputs: ImageInputs, *, reply_to: ReplyContext | None = None,
+    quoted_body: Sequence[Element] | None = None,
 ) -> None:
     """Record every direct/quoted position before any image acquisition or perception."""
     reply = reply_to if reply_to is not None else collect_reply_context(session)
-    for index, (image, quoted) in enumerate(collect_message_images(session), start=1):
+    for index, (image, quoted) in enumerate(collect_message_images(session, quoted_body=quoted_body), start=1):
 
         async def load(source: str = image.src) -> bytes:
-            data = await fetch_image_bytes(session, source)
+            data = await fetch_image_bytes(session, source) if source else None
             if data is None:
                 raise ImageInputError("Original image could not be acquired")
             return data
@@ -214,11 +217,15 @@ async def build_multimodal_user_content(
         except ImageInputError as exc:
             warn(f"image passthrough unavailable: {exc}")
             continue
+        url = await model_image_data_url(snapshot.data)
+        if url is None:
+            warn("image passthrough unavailable: invalid visual data")
+            continue
         inputs.mark_observed(ref, pixels=True)
         image_parts.extend(
             [
                 {"type": "text", "text": json.dumps(inputs.view(ref), ensure_ascii=False)},
-                {"type": "image_url", "image_url": {"url": raw_to_image_data_url(snapshot.data)}},
+                {"type": "image_url", "image_url": {"url": url}},
             ]
         )
     if config.media.images.understanding.enabled:
@@ -256,6 +263,9 @@ async def _forward_image_content(
                 snapshot = await inputs.resolve(session, ref, purpose="inspect")
                 image["status"] = "ready"
                 if visual:
+                    url = await model_image_data_url(snapshot.data)
+                    if url is None:
+                        raise ImageInputError("Forwarded image could not be decoded")
                     inputs.mark_observed(ref, pixels=True)
                 image.update(inputs.view(ref))
                 if visual:
@@ -270,7 +280,7 @@ async def _forward_image_content(
                     parts.extend(
                         [
                             {"type": "text", "text": json.dumps(provenance, ensure_ascii=False)},
-                            {"type": "image_url", "image_url": {"url": raw_to_image_data_url(snapshot.data)}},
+                            {"type": "image_url", "image_url": {"url": url}},
                         ]
                     )
                 else:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 
-from satori.element import At, File, Text, Audio, Image, Quote, Video, Element
+from satori.element import At, File, Text, Audio, Quote, Video, Element
+
+from utils.channel_text import clean_text
+from utils.message_images import message_image_source
 
 _MEDIA_MARKERS = {
-    Image: "[Image]",
     Audio: "[Audio]",
     Video: "[Video]",
     File: "[File]",
@@ -34,33 +36,17 @@ class NormalizedMessage:
     mentions: tuple[NativeMention, ...] = ()
 
 
-def clean_text(value: object) -> str:
-    return str(value).strip() if value is not None else ""
-
-
-def display_name(group_card: str, platform_nickname: str, fallback: str) -> str:
-    return clean_text(group_card) or clean_text(platform_nickname) or clean_text(fallback)
-
-
 def collect_image_sources(elements: Iterable[Element]) -> list[str]:
     """Collect original image positions without persisting transport sources."""
     sources: list[str] = []
     for element in elements:
         if isinstance(element, Quote):
             continue
-        if isinstance(element, Image):
-            sources.append(clean_text(element.src))
-        if element.children:
+        if (source := message_image_source(element)) is not None:
+            sources.append(clean_text(source))
+        elif element.children:
             sources.extend(collect_image_sources(element.children))
     return sources
-
-
-def is_prefixed_command(text: str, prefixes: Sequence[str], nickname: str) -> bool:
-    stripped = text.lstrip()
-    if any(prefix and stripped.startswith(prefix) for prefix in prefixes):
-        return True
-    name = nickname.strip()
-    return bool(name and re.match(rf"^@?{re.escape(name)}[，,:\s]+", stripped))
 
 
 def _render_elements(
@@ -91,11 +77,16 @@ def _render_elements(
             reply_to = clean_text(element.id) or reply_to
             text_parts.append("[Reply]")
             continue
+        if message_image_source(element) is not None:
+            text_parts.append("[Image]")
+            image_count += 1
+            continue
+        if element.tag in {"onebot:file", "milky:file"}:
+            text_parts.append("[File]")
+            continue
         marker = next((value for cls, value in _MEDIA_MARKERS.items() if isinstance(element, cls)), None)
         if marker is not None:
             text_parts.append(marker)
-            if isinstance(element, Image):
-                image_count += 1
             continue
         if element.children:
             nested_reply, nested_images = _render_elements(element.children, text_parts, mentions)

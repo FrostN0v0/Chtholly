@@ -150,7 +150,6 @@ async def test_cancelled_publish_joins_double_cancellation_and_compensation_befo
             owner,
             "Demo",
             [{"path": "index.html", "content": "<html><body>demo</body></html>"}],
-            turn_key="turn-1",
         )
     )
     store.initialize_release.set()

@@ -60,15 +60,7 @@ def tool_is_authorized(name: str) -> bool:
     if name == "call_plugin":
         from .tools.call_plugin import command_actor_is_authorized
 
-        from utils.capability_catalog import allowed_command_capabilities
-
-        if not command_actor_is_authorized():
-            return False
-        return any(
-            registration_is_active(binding) and binding.function.name == name
-            and allowed_command_capabilities(getattr(binding.subscriber, "__llm_chat_command_allowlist__", lambda: ())())
-            for binding in available_functions.values()
-        )
+        return command_actor_is_authorized()
     if name == "ask":
         return bool(
             access is not None
@@ -121,6 +113,10 @@ def scope_turn_tool_arguments(executors: ToolExecutors) -> None:
 def validate_tool_arguments(name: str, arguments: dict[str, Any], parameters: dict[str, Any]) -> None:
     if arguments_have_private_references(name, arguments):
         raise ValueError("Invalid internal reference for this tool")
+    if name == "send_msg" and "reply_to_ref" in arguments and not isinstance(arguments["reply_to_ref"], str):
+        from .core.delivery import DeliveryRejected
+
+        raise DeliveryRejected("Omit reply_to_ref or choose a current group input. Nothing was sent.")
     properties = parameters.get("properties", {})
     if any(key not in properties for key in arguments) or any(
         key not in arguments for key in parameters.get("required", [])

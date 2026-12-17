@@ -3,7 +3,7 @@
 
 import litellm
 from arclet.entari import metadata
-from arclet.entari import plugin
+from arclet.entari import plugin, plugin_config
 from arclet.entari.logger import log
 from arclet.entari.plugin import PluginRole
 from arclet.entari.plugin.model import Plugin
@@ -50,6 +50,18 @@ if plug is not None and plug.module.__name__ == __name__:
 
     plugin.collect_disposes(install_journal_observer())
     plugin.collect_disposes(install_question_input_observer())
+    from .group_stickers.runtime import install_group_stickers  # entari: package
+    from .guardrails import guarded_model_call, install_guardrails  # entari: package
+    from .operations import install_operations  # entari: package
+    from .workspaces import install_workspaces  # entari: package
+
+    product_config = plugin_config(LLMChatConfig)
+    plugin.collect_disposes(install_guardrails(product_config))
+    plugin.collect_disposes(install_operations(product_config, model_call=guarded_model_call))
+    from .group_knowledge import runtime as runtime  # entari: package
+    if product_config.media.stickers.groups:
+        plugin.collect_disposes(install_group_stickers(product_config))
+    plugin.collect_disposes(install_workspaces(product_config))
     from . import model_state_runtime as model_state_runtime  # entari: package
 
     from . import tool_runtime as tool_runtime  # entari: package

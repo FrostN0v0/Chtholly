@@ -23,11 +23,11 @@ def register_read_agent_event(
         path: str = "",
         offset: int = 0,
     ) -> str:
-        """Read compact metadata or an explicitly requested stored field from one prior AgentEvent.
+        """Read compact metadata or a stored field from a prior model-readable event.
 
-        Without path this returns only compact context-safe data. Read a path such as arguments.html or result.content
-        only when the current user explicitly refers to that prior page, source, or result. Use offset for another
-        bounded text segment. Never reveal event_ref, paths, or storage details to the user.
+        Read the current participant's own history or use an exact context reference provided by the host.
+        Without path this returns compact data. Use offset for another bounded text segment. Keep internal
+        references and paths out of replies to the user.
 
         Args:
             event_ref (str): Internal opaque event reference from session context or execution listing.

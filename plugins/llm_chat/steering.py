@@ -45,6 +45,14 @@ class SteerInput:
     session: Session
     ctx: Contexts
     received_at: datetime
+    collaborator: bool = False
+
+
+@dataclass(slots=True)
+class Continuation:
+    """One-shot eligibility for input received while its owner was still settling."""
+
+    confirmed: bool = False
 
 
 class SteerPending(DeliveryRejected):
@@ -70,10 +78,11 @@ class SteeringState:
         self.request_input_budget = 0
         self.scope_policy: ScopePolicySnapshot | None = None
         self.exchange_settled = False
+        self.continuation = Continuation()
+        self.model_wait: asyncio.Task[Any] | None = None
         self.request_model_name: str | None = None
         self.media_requested = False
         self.media_request_timeout: float | None = None
-        self.media_confirmation_baseline = 0
         self._inputs = [root]
         self._events = [root_session.event]
         root_id = _message_id(root_session)
@@ -105,12 +114,30 @@ class SteeringState:
         """Atomically admit an input, or acknowledge a real protocol-ID duplicate."""
         if not self.accepts_input(session):
             return False
+        return self._receive(session, ctx, received_at=received_at, collaborator=False)
+
+    def receive_contribution(self, session: Session, ctx: Contexts, *, target_id: str) -> bool:
+        """Only a native reply to a live owner input can attach another member's text."""
+        scope = participant_scope(session)
+        if scope[:3] != self.scope[:3] or scope == self.scope or not _message_id(session):
+            return False
+        if not target_id or not any(
+            not item.collaborator and _message_id(item.session) == target_id for item in self._inputs
+        ):
+            return False
+        return self._receive(session, ctx, received_at=None, collaborator=True)
+
+    def _receive(
+        self, session: Session, ctx: Contexts, *, received_at: datetime | None, collaborator: bool,
+    ) -> bool:
         message_id = _message_id(session)
         if self.owns(session) or (message_id is not None and message_id in self._message_ids):
             return True
         if self.closed or self.input_sealed or not self.accepting or len(self._inputs) >= MAX_STEER_INPUTS:
             return False
-        entry = SteerInput(self.revision + 1, session, ctx, received_at or datetime.now(UTC).replace(tzinfo=None))
+        entry = SteerInput(
+            self.revision + 1, session, ctx, received_at or datetime.now(UTC).replace(tzinfo=None), collaborator,
+        )
         self._inputs.append(entry)
         self._events.append(session.event)
         if message_id is not None:
@@ -118,6 +145,10 @@ class SteeringState:
         self.revision = entry.sequence
         if self.on_receive is not None:
             self.on_receive(entry)
+        # Cancel only a candidate model wait, never a tool, a send or its owner.
+        waiting = self.model_wait
+        if not collaborator and waiting is not None and not waiting.done() and not waiting.cancelling():
+            waiting.cancel()
         return True
 
     async def flush(self) -> None:

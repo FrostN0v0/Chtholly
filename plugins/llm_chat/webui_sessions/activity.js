@@ -608,8 +608,14 @@
       const column = node("div", "message-column");
       const heading = node("header", "message-header");
       if (speaker) heading.append(node("strong", "message-speaker", speaker));
+      const kind = SessionContent.inputKindLabel(message.input_kind);
+      if (kind) heading.append(node("span", "message-input-kind", kind));
       const timestamp = message.created_at || record.item.created_at;
-      if (timestamp) heading.append(node("time", "message-time", date(timestamp)));
+      if (timestamp) {
+        const time = node("time", "message-time", date(timestamp));
+        time.dateTime = timestamp;
+        heading.append(time);
+      }
       if (message.edited) heading.append(node("span", "badge", "已编辑"));
       if (message.deleted) heading.append(node("span", "badge badge-danger", "已删除"));
       if (message.delivery === "legacy_unverified") heading.append(node("span", "badge", "历史摘要"));
@@ -708,14 +714,13 @@
       return texts;
     }
     function renderCallStep(step, record, deliveredFallbacks) {
-      const title = step.kind === "tool" ? step.name || "未命名工具"
+      const title = step.kind === "tool" ? step.name === "finish_turn" ? "结束回合" : step.name || "未命名工具"
         : step.kind === "model_attempt" ? "历史模型尝试"
         : step.kind === "model_response" ? "模型响应"
         : `模型请求 ${step.number ?? "?"}`;
       const tool = step.kind === "tool";
       const query = tool && step.name === "web_search" && typeof step.query === "string" && step.query.trim();
-      const note = query ? `「${query}${step.query_truncated ? "…" : ""}」`
-        : step.kind === "model" ? step.name : "";
+      const note = step.kind === "model" ? step.name : "";
       const itemClass = tool ? "tool-record" : "model-record";
       const shell = node("section", `activity-call-step ${itemClass}`);
       shell.dataset.recordKey = `step:${step.kind}:${step.event_ref}`;
@@ -732,7 +737,6 @@
       function actionOnly() {
         const row = node("div", "tool-action");
         row.append(traceIcon("tool"), node("span", "tool-action-name", title), meta);
-        if (note) row.insertBefore(node("span", "tool-action-query", note), meta);
         shell.replaceChildren(row);
       }
       if (tool && !READING_TOOL_DETAILS.has(step.name)) {
@@ -802,6 +806,7 @@
           const call = await load(signal);
           if (signal.aborted || !item.open || !item.isConnected) return;
           content.replaceChildren();
+          if (query) content.append(node("p", "tool-search-query", `搜索词：${query}${step.query_truncated ? "…" : ""}`));
           if (call.status) showOutcome(call.status, call.duration_ms ?? step.duration_ms);
           refreshPreview?.(call);
           renderCall(content, step.kind, call, deliveries(), {

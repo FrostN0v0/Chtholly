@@ -24,7 +24,7 @@ from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_ms
 from plugins.llm_chat.tools._rendering import prepare_image_bytes
 from plugins.llm_chat.core.image_source import IMAGE_FETCH_MAX_BYTES
 from plugins.llm_chat.tools._svg_output import prepare_svg_file, decode_svg_source
-from plugins.llm_chat.core.media_delivery import MediaIntent, ImageProvenance, media_intent_scope
+from plugins.llm_chat.core.media_delivery import ImageProvenance
 from plugins.llm_chat.tools._image_provider import image_response_bytes
 
 _SVG = (
@@ -54,7 +54,7 @@ def _provider_source(data: bytes) -> str:
 
 class _Session:
     def __init__(self, *, user: str = "user") -> None:
-        self.account = SimpleNamespace(platform="qq-client", adapter="onebot", self_id="bot")
+        self.account = SimpleNamespace(platform="onebot11", self_id="bot")
         self.channel = SimpleNamespace(id="room")
         self.user = SimpleNamespace(id=user)
         self.event = SimpleNamespace(message=SimpleNamespace(id="request"))
@@ -195,7 +195,6 @@ async def test_svg_file_is_unconfirmed_generation_local_and_not_an_image_asset(t
         with (
             llm_chat_delivery_scope(state),
             image_inputs_scope(inputs),
-            media_intent_scope(MediaIntent(media_requested=True)) as requirements,
         ):
             async with prepared_media_scope():
                 prepared = prepare_svg_file(session, _SVG, tool_name="generate_image", provenance=provenance)
@@ -218,7 +217,6 @@ async def test_svg_file_is_unconfirmed_generation_local_and_not_an_image_asset(t
                 assert not item.consumed
                 assert not item.confirmed
                 assert item.image_ref == item.resource_ref == ""
-                assert not requirements.confirmed
                 assert inputs.source_count("generated") == 0
                 assert inputs.input_views() == []
                 assert list(tmp_path.iterdir()) == []

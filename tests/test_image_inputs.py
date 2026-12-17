@@ -108,7 +108,7 @@ async def test_failed_source_keeps_original_position_and_does_not_retry(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_identical_bytes_share_capacity_but_never_source_permissions(tmp_path: Path):
+async def test_identical_bytes_share_capacity_without_granting_collection(tmp_path: Path):
     session = _session()
     inputs = ImageInputs(attachment_root=tmp_path, max_bytes=len(_PNG))
     direct = inputs.register_bytes(session, source="direct", key="direct", data=_PNG, index=1)
@@ -116,14 +116,34 @@ async def test_identical_bytes_share_capacity_but_never_source_permissions(tmp_p
     source = await inputs.resolve(session, direct, purpose="send")
     reference = await inputs.resolve(session, web, purpose="reference")
     assert source.data is reference.data
-    with pytest.raises(ImageInputError):
-        await inputs.resolve(session, web, purpose="send")
+    assert (await inputs.resolve(session, web, purpose="send")).data == _PNG
+    assert (await inputs.resolve(session, web, purpose="edit")).data == _PNG
     with pytest.raises(ImageInputError):
         await inputs.resolve(session, web, purpose="collect")
     with pytest.raises(ImageInputError, match="capacity"):
         inputs.register_bytes(session, source="avatar", key="avatar", data=_PNG + b"different")
     assert (await inputs.resolve(session, direct, purpose="edit")).data == _PNG
     await inputs.aclose()
+
+
+@pytest.mark.asyncio
+async def test_history_references_resolve_past_old_count_limits(tmp_path: Path):
+    session = _session()
+    pixels = [_PNG + index.to_bytes(2, "big") for index in range(260)]
+    inputs = ImageInputs(attachment_root=tmp_path, max_bytes=sum(map(len, pixels)))
+
+    async def original(index: int) -> bytes:
+        return pixels[index]
+
+    try:
+        refs = [
+            inputs.register(session, source="channel", key=index, load=lambda i=index: original(i))
+            for index in range(len(pixels))
+        ]
+        for index in (32, 256):
+            assert (await inputs.resolve(session, refs[index], purpose="edit")).data == pixels[index]
+    finally:
+        await inputs.aclose()
 
 
 @pytest.mark.asyncio
@@ -230,14 +250,15 @@ async def test_nested_forward_pixels_keep_node_identity_and_failed_image_positio
     runtime_session.elements = MessageChain()
     runtime_session.quote = SimpleNamespace(children=[Custom("onebot:forward", {"id": "root"})])
     runtime_session.reply = None
+    image_url = "base64://" + base64.b64encode(_PNG).decode("ascii")
     payloads = {
         "root": {
             "messages": [
                 {
                     "sender": {"user_id": "one", "nickname": "Same name"},
                     "message": [
-                        {"type": "image", "data": {"url": "missing"}},
-                        {"type": "image", "data": {"url": "pixels"}},
+                        {"type": "image", "data": {"url": "http://127.0.0.1/not-allowed"}},
+                        {"type": "image", "data": {"url": image_url}},
                         {"type": "forward", "data": {"id": "nested"}},
                     ],
                 }
@@ -248,31 +269,22 @@ async def test_nested_forward_pixels_keep_node_identity_and_failed_image_positio
                 {
                     "sender": {"user_id": "two", "nickname": "Same name"},
                     "message": [
-                        {"type": "image", "data": {"url": "pixels"}},
+                        {"type": "image", "data": {"url": image_url}},
                     ],
                 }
             ]
         },
     }
-    downloads: list[str] = []
 
     async def internal(action: str, *, message_id: str):
         assert action == "get_forward_msg"
         return payloads[message_id]
 
-    async def download(source: str) -> bytes:
-        downloads.append(source)
-        if source == "missing":
-            raise OSError("unavailable")
-        return _PNG
-
     runtime_session.internal = internal
-    runtime_session.download = download
     inputs = ImageInputs(attachment_root=tmp_path)
     config = LLMChatConfig(context={"forward": {"max_images": 4}})
     with image_inputs_scope(inputs):
         messages = await resolve_merged_forward_messages(config, session, lambda _: None)
-        assert downloads == []
         assert messages[0]["speaker"] == messages[1]["speaker"]
         assert messages[0].get("speaker_ref") != messages[1].get("speaker_ref")
         assert messages[0].get("node_ref") is not None
@@ -289,7 +301,6 @@ async def test_nested_forward_pixels_keep_node_identity_and_failed_image_positio
     images = [part for part in content if part["type"] == "image_url"]
     assert len(images) == 2
     assert all(base64.b64decode(part["image_url"]["url"].split(",", 1)[1]) == _PNG for part in images)
-    assert downloads == ["missing", "pixels"]
     original_images = messages[0].get("images", [])
     assert original_images[0]["index"] == 1
     assert original_images[0]["status"] == "unavailable"

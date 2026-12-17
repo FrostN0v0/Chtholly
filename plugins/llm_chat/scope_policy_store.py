@@ -17,7 +17,7 @@ from .scope_policy_migration import MIGRATION_KEY
 if TYPE_CHECKING:
     from .session_manager import BaselineFingerprint
 
-_PARTICIPATION = frozenset({"directed", "followup"})
+PARTICIPATION_LABELS = {"directed": "仅点名回应", "followup": "连续对话", "ambient": "自然参与"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,13 +27,17 @@ class ScopePolicySnapshot:
     revision: int
     persona_key: str
 
+    @property
+    def allows_followup(self) -> bool:
+        return self.participation in ("followup", "ambient")
+
 
 class ScopePolicyConflict(RuntimeError):
     """A native scope or its policy changed before a mutation."""
 
 
 def policy_baseline(baseline: BaselineFingerprint, participation: str) -> BaselineFingerprint:
-    if participation not in _PARTICIPATION:
+    if participation not in PARTICIPATION_LABELS:
         raise ValueError("Unknown participation policy")
     return replace(baseline, policy_version=f"{baseline.policy_version}:participation:{participation}:v2")
 
@@ -53,7 +57,7 @@ async def load_scope_policy(db, scope_id: int) -> ScopePolicySnapshot | None:
 
 
 async def ensure_scope_policy(db, scope, persona_key: str, *, default_mode: str = "followup", now=None) -> ScopePolicySnapshot:
-    if default_mode not in _PARTICIPATION:
+    if default_mode not in PARTICIPATION_LABELS:
         raise ValueError("Invalid default participation")
     existing = await load_scope_policy(db, scope.id)
     if existing is not None:
@@ -89,7 +93,7 @@ async def invalidate_scope_participation(scope_id: int, *, session_factory=None)
 async def _update_scope_policy(scope_id: int, *, expected_revision: int, participation: str,
                               persona_key: str, now=None, session_factory=None,
                               explicit_persona: bool = False) -> ScopePolicySnapshot:
-    if participation not in _PARTICIPATION or not persona_key:
+    if participation not in PARTICIPATION_LABELS or not persona_key:
         raise ValueError("Invalid scope policy")
     async with transaction(session_factory) as db:
         row = await db.get(ScopePolicy, scope_id)

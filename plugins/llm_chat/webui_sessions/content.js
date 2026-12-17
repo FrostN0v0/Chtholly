@@ -728,12 +728,15 @@
       const item = create(system ? "details" : "article", "invocation-message");
       item.dataset.recordKey = `message:${index}`;
       if (system) item.dataset.detailKey = `system-message-${index}`;
-      const title = [roleLabel(record.role), record.name].filter(Boolean).join(" · ");
+      const title = record.contribution === true ? [record.name, inputKindLabel("contribution")].filter(Boolean).join(" · ")
+        : [roleLabel(record.role), record.name].filter(Boolean).join(" · ");
       item.append(create(system ? "summary" : "header", "invocation-message-role", title));
       const render = () => {
         if (Object.hasOwn(record, "content") && record.content !== null) {
           const body = create("div", "invocation-body");
-          body.append(invocationBody(record.content, budget, depth + 1, record.role === "user")); item.append(body);
+          body.append(record.contribution === true && typeof record.content === "string" ? markdown(record.content)
+            : invocationBody(record.content, budget, depth + 1, record.role === "user"));
+          item.append(body);
         }
         if (record.tool_calls?.length) item.append(invocationNotice("工具调用"), invocationBody(record.tool_calls.map((call) => call.function || call), budget, depth + 1));
       };
@@ -771,6 +774,10 @@
     return typeof value === "string" ? value : typeof value?.name === "string" ? value.name : "";
   }
 
+  function inputKindLabel(kind) {
+    return kind === "supplement" ? "补充" : kind === "contribution" ? "协作发言" : "";
+  }
+
   function messageRole(record, fallback = "unknown") {
     const role = record?.speaker?.role || record?.role || record?.speaker_role;
     return typeof role === "string" && role !== "unknown" ? role : fallback;
@@ -795,7 +802,7 @@
 
   function quote(record, options, depth = 0, legacy = false, preview = create("blockquote", "message-reply-preview message-inline-quote")) {
     const speaker = speakerName(record?.speaker);
-    const heading = create("header", "message-reply-speaker", [legacy ? "引用" : "回复", speaker].filter(Boolean).join(" "));
+    const heading = create("header", "message-reply-speaker", speaker ? `${legacy ? "引用" : "回复"} ${speaker}` : legacy ? "引用消息" : "回复的消息");
     preview.replaceChildren(heading);
     if (record?.deleted) preview.append(create("p", "muted", "已删除"));
     else if (depth < MAX_DEPTH && record?.content_available !== false) {
@@ -819,11 +826,9 @@
     summary.append(create("span", "message-reply-speaker", `${legacy ? "\u5f15\u7528" : "\u56de\u590d"} ${speaker}`));
     const excerpt = record?.content || (record?.image_count || record?.images?.length ? "[\u56fe\u7247]" : record?.forwarded_messages?.length ? "[\u804a\u5929\u8bb0\u5f55]" : "\u5185\u5bb9\u672a\u8bb0\u5f55");
     summary.append(create("span", "message-reply-text", shortText(excerpt, 100)));
-    if (record?.truncated) summary.append(create("span", "content-truncated-badge", "\u5f15\u7528\u5df2\u622a\u65ad"));
     const body = create("div", "message-reply-body");
     defer(preview, () => {
-      if (depth >= MAX_DEPTH) body.append(create("span", "content-truncated-badge", "嵌套引用过深"));
-      else body.append(message({ ...record, speaker: null, truncated: false }, options, depth + 1));
+      if (depth < MAX_DEPTH) body.append(message({ ...record, speaker: null }, options, depth + 1));
     });
     preview.append(summary, body);
     return preview;
@@ -922,7 +927,6 @@
       if (header.childNodes.length) root.append(header);
       return root;
     }
-    if (!options.inlineReading && record?.truncated) header.append(create("span", "content-truncated-badge", "\u5185\u5bb9\u5df2\u622a\u65ad"));
     if (header.childNodes.length) root.append(header);
     if (isPlainObject(record?.reply_to)) root.append(replyPreview(record.reply_to, false, options, depth));
     if (!Object.hasOwn(record || {}, "reply_to") && !Object.hasOwn(record || {}, "forwarded_messages")) {
@@ -973,5 +977,5 @@
     for (const item of previous.values()) item.remove();
   }
 
-  global.SessionContent = Object.freeze({ message, quote, messageRole, messageClass, avatar, value, markdown, invocation, copyText, reconcile, modelPreview });
+  global.SessionContent = Object.freeze({ message, quote, messageRole, messageClass, avatar, inputKindLabel, value, markdown, invocation, copyText, reconcile, modelPreview });
 })(window);

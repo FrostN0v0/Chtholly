@@ -10,7 +10,7 @@ from ..core.types import JSONType
 from ..core.image_origin import image_origin
 from ..image_inputs import ImageInputError, current_image_inputs
 from ._registration import register_tool
-from ..prepared_media import prepare_media, ensure_media_capacity
+from ..prepared_media import prepare_media
 from ..core.tool_trace import record_tool_evidence
 
 
@@ -20,10 +20,8 @@ def register_prepare_image_ref(dispatcher: PluginDispatcher[JSONType]) -> Subscr
     async def prepare_image_ref(image_ref: str, *, session: Session) -> dict[str, JSONType]:
         """Prepare the exact original snapshot selected by a current-turn image_ref.
 
-        Accept direct, quoted, authorized forwarded/history images, acquired avatars,
-        own generated outputs and previously prepared web captures. Do not inspect
-        first merely to resend original bytes. Original web/persona references cannot
-        be sent by this tool. Preparation does not send: pass media_ref to send_msg.
+        Accept direct, quoted, authorized forwarded/history images, avatars, public-web images and own generated outputs.
+        Preparation does not send: pass media_ref to send_msg.
 
         Args:
             image_ref: Exact opaque image input reference from current authorized context.
@@ -31,7 +29,6 @@ def register_prepare_image_ref(dispatcher: PluginDispatcher[JSONType]) -> Subscr
         inputs = current_image_inputs()
         if inputs is None:
             raise ImageInputError("Image preparation requires an active image-input scope")
-        ensure_media_capacity(1, byte_count=0)
         snapshot = await inputs.resolve(session, image_ref, purpose="send")
         record_tool_evidence({"attachments": [inputs.audit_view(image_ref)]})
         return prepare_media(
@@ -42,7 +39,10 @@ def register_prepare_image_ref(dispatcher: PluginDispatcher[JSONType]) -> Subscr
             history_marker="[发送了图片]",
             image_ref=snapshot.image_ref,
             resource_ref=snapshot.resource_ref,
-            origin=image_origin("original"),
+            origin=(
+                image_origin("web", site=snapshot.source_site)
+                if snapshot.source in {"web", "web_page"} else image_origin("original")
+            ),
             no_save=snapshot.no_save,
         )
 

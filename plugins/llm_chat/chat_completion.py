@@ -9,6 +9,7 @@ from arclet.entari import Session
 from .steering import SteerPending, current_steering, check_steer_boundary
 from .generation import response_content, has_visible_reply
 from .reaction_feedback import ReactionFeedback
+from .operations.telemetry import current_invocation
 
 if TYPE_CHECKING:
     from .agent_turn_setup import PreparedAgentTurn
@@ -23,6 +24,8 @@ async def settle_chat_response(
     turn = prepared.lifecycle
     state = prepared.delivery_state
     resolution = prepared.resolution
+    invocation = current_invocation()
+    correlation = {"invocation_ref": invocation.ref} if invocation is not None else {}
     if resolution.outcome in {"waiting_input", "waiting_input_unknown"}:
         # A question is a persisted suspension, not a failed/finished user task.
         # Its confirmed text remains in ordinary history and the AgentEvent audit.
@@ -35,6 +38,7 @@ async def settle_chat_response(
             role="assistant",
             model_visible=False,
             payload={
+                **correlation,
                 "outcome": resolution.outcome,
                 "source": "runtime",
                 "reason": resolution.reason,
@@ -57,12 +61,11 @@ async def settle_chat_response(
 
     check_steer_boundary()
     outcome = resolution.outcome
-    final_text_discarded = False
     if outcome == "silent":
         status = "silent"
     elif outcome == "declined":
         previous = state.confirmed_deliveries
-        if not resolution.reply or not await turn.deliver_model_reply(session, resolution.reply):
+        if not resolution.reply or not await turn.deliver_model_reply(session, resolution.reply, deduplicate=False):
             raise RuntimeError("explicit refusal was not confirmed")
         if state.confirmed_deliveries <= previous:
             raise RuntimeError("explicit refusal was suppressed without new delivery")
@@ -70,13 +73,7 @@ async def settle_chat_response(
     else:
         if outcome == "delivered" and not state.confirmed_deliveries:
             raise RuntimeError("explicit delivered outcome lacked confirmed output")
-        # Once send_msg confirmed output, it is the only delivery channel; trailing prose merely narrates it.
-        final_text_discarded = (
-            outcome == "automatic" and bool(state.confirmed_deliveries) and has_visible_reply(response)
-        )
-        if final_text_discarded:
-            turn.warn("discarded final text after confirmed send_msg delivery")
-        final_text = "" if outcome == "delivered" or state.confirmed_deliveries else response_content(response)
+        final_text = response_content(response) if outcome == "automatic" and has_visible_reply(response) else ""
         if not await turn.deliver_model_reply(session, final_text):
             status = "partial" if state.confirmed_deliveries else "failed"
             if reaction is not None:
@@ -95,6 +92,7 @@ async def settle_chat_response(
         role="assistant",
         model_visible=False,
         payload={
+            **correlation,
             "outcome": outcome,
             "source": resolution.source if resolution.explicit else "runtime",
             "reason": resolution.reason[:240] if resolution.explicit else "",
@@ -103,7 +101,6 @@ async def settle_chat_response(
                 "media_messages": state.confirmed_media_deliveries,
                 "confirmed_deliveries": state.confirmed_deliveries,
             },
-            "final_text_discarded": final_text_discarded,
         },
     )
     if reaction is not None:

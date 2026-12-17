@@ -24,10 +24,10 @@ def create_tool_dispatcher(label: str) -> PluginDispatcher[JSONType]:
         metadata(name=label, role=PluginRole.UTILITY, description="Generation-local native LLM tools.")
 
     async def active_generation() -> bool:
-        from ..tool_policy import current_tool_budget
+        from ..tool_policy import current_tool_execution
 
-        budget = current_tool_budget()
-        return current_tool_trace() is not None and budget is not None and budget.active
+        execution = current_tool_execution()
+        return current_tool_trace() is not None and execution is not None and execution.active
 
     dispatcher = cast(PluginDispatcher[JSONType], owner.dispatch(LLMToolEvent))
     dispatcher.propagators.append(enter_if(active_generation))

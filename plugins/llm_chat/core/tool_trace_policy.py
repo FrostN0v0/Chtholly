@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from .types import JSONType
 from .errors import summarize_exception
 from .delivery import DeliveryRejected
+from .tool_privacy import private_tool_body
 from .artifact_records import ARTIFACT_TOOLS, project_artifact_result, project_artifact_arguments
 from .workshop_records import WORKSHOP_TOOLS, project_workshop_result, project_workshop_arguments
 from .tool_trace_safety import (
@@ -38,6 +39,7 @@ _PREPARATION_TOOLS = {
     "html2pic",
     "jinja2pic",
     "markdown2pic",
+    "render_mermaid",
     "screenshot_web_page",
     "prepare_audio",
     "prepare_artifact",
@@ -73,6 +75,11 @@ _OBSERVATION_TOOLS = {
     "read_web_page",
     "capture_web_reference",
     "web_search",
+    "search_group_knowledge",
+    "read_message_file",
+    "read_x_post",
+    "search_x_posts",
+    "workspace_status",
 }
 
 
@@ -107,6 +114,8 @@ class DeliverySnapshot:
 
 def project_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> dict[str, JSONType]:
     """Retain only parameters needed for later continuity."""
+    if private_tool_body(tool_name):
+        return {}
 
     if tool_name in ARTIFACT_TOOLS:
         return project_artifact_arguments(tool_name, arguments)
@@ -115,7 +124,7 @@ def project_tool_arguments(tool_name: str, arguments: Mapping[str, object]) -> d
     if tool_name == "web_search":
         return selected_arguments(arguments, "query")
     if tool_name == "read_web_page":
-        return {**selected_arguments(arguments, "focus"), "url": safe_url(arguments.get("url"))}
+        return {**selected_arguments(arguments, "focus", "render"), "url": safe_url(arguments.get("url"))}
     if tool_name == "capture_web_reference":
         return {
             "url": safe_url(arguments.get("url")),
@@ -377,6 +386,8 @@ def _project_tool_result(
     before: DeliverySnapshot,
     after: DeliverySnapshot,
 ) -> dict[str, JSONType]:
+    if private_tool_body(tool_name):
+        return {}
     if tool_name in _PREPARATION_TOOLS:
         return project_prepared_result(result)
     if tool_name in ARTIFACT_TOOLS:

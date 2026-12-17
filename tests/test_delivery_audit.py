@@ -80,7 +80,7 @@ def _session(account, message_id="incoming-1", channel="group-1", user="actor-1"
 
 @pytest.fixture
 async def transport(monkeypatch):
-    login = Login(sn=0, platform="qq-client", adapter="onebot", user=User("audit-bot"))
+    login = Login(sn=0, platform="onebot", adapter="onebot", user=User("audit-bot"))
     account = Account(login, ApiInfo(), [], EntariProtocol)
     state = SimpleNamespace(outcome="success", wire=[], gate=None, entered=asyncio.Event(), receipt_body=str)
 
@@ -872,6 +872,130 @@ class _OriginToolDispatcher:
 
 async def _no_origin_mention(_session, _ref):
     raise AssertionError("The message has no mention")
+
+
+async def test_page_image_can_be_inspected_edited_and_sent_from_one_download(
+    transport, tmp_path, monkeypatch, chat_db,
+):
+    from functools import partial
+
+    from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
+    from plugins.llm_chat.core.media_delivery import MediaIntent, media_intent_scope
+    from plugins.llm_chat.image_inputs import ImageInputError, ImageInputs, image_inputs_scope
+    from plugins.llm_chat.image_resources import store as resources
+    from plugins.llm_chat.config import LLMChatConfig
+    from plugins.llm_chat.tools import prepare_external_media as external
+    from plugins.llm_chat.tools.edit_image import ImageEditToolContext, register_edit_image
+    from plugins.llm_chat.tools.inspect_image import register_inspect_image
+    from plugins.llm_chat.tools.prepare_image_ref import register_prepare_image_ref
+    from plugins.llm_chat.tools._web_context import WebToolContext
+    from plugins.llm_chat.tools.read_web_page import register_read_web_page
+    from plugins.llm_chat.web import content_reader
+    from plugins.llm_chat.web.content_http import PublicResponse
+    from plugins.llm_chat.web.policy import DEFAULT_WEB_ACCESS_LIMITS, llm_chat_web_access_scope
+
+    page_url = "https://source.example.org/post"
+    downloads = []
+    edit_inputs = []
+
+    async def fetch_page(url, **_kwargs):
+        assert url == page_url
+        preceding = "".join(f'<img src="/earlier-{number}.png" alt="Image {number}">' for number in range(1, 6))
+        html = f'<main>{preceding}<img src="/photo.png" alt="Selected"><img src="/gone.png" alt="Vanished"></main>'
+        return PublicResponse(page_url, 200, "text/html", "utf-8", html.encode())
+
+    class Client:
+        def __init__(self, *, connector, **_kwargs):
+            self.connector = connector
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            await self.connector.close()
+
+        @asynccontextmanager
+        async def get(self, url, **_kwargs):
+            downloads.append(url)
+            if url.endswith("/gone.png"):
+                yield SimpleNamespace(status=404)
+                return
+
+            async def chunks(_size):
+                yield _PNG
+
+            yield SimpleNamespace(status=200, content_length=len(_PNG), content=SimpleNamespace(iter_chunked=chunks))
+
+    async def edit_provider(**request):
+        edit_inputs.append(request["image"])
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=base64.b64encode(_PNG).decode("ascii"))])
+
+    monkeypatch.setattr(content_reader, "fetch_public", fetch_page)
+    monkeypatch.setattr(external, "ClientSession", Client)
+    dispatcher = _OriginToolDispatcher()
+    config = LLMChatConfig()
+    read = register_read_web_page(dispatcher, WebToolContext(
+        config, DEFAULT_WEB_ACCESS_LIMITS, None, lambda _msg: None, public_read=True,
+    ))
+    inspect = register_inspect_image(dispatcher, config, pytest.fail)
+    prepare = register_prepare_image_ref(dispatcher)
+    edit = register_edit_image(dispatcher, ImageEditToolContext(
+        lambda _channel: SimpleNamespace(name="image", api_key="key", base_url="https://provider.example.org", extra={}),
+        edit_provider, pytest.fail, 2.0, "auto", "png", 90,
+    ))
+    send = register_send_msg(dispatcher, SendMsgToolContext(_no_origin_mention))
+    recorder = AgentTurnRecorder()
+    session = transport.session
+    scope = await session_manager.get_or_create_scope(ScopeIdentity(
+        session.account.platform, session.account.self_id, session.channel.id, session.channel.id, "Web gallery",
+    ))
+    root = tmp_path / "work-images"
+    await resources.initialize_image_resource_store(session_factory=chat_db.factory, root=root)
+    monkeypatch.setattr(resources, "save_snapshot", partial(resources.save_snapshot, session_factory=chat_db.factory, root=root))
+    state = DeliveryState()
+    inputs = ImageInputs(attachment_root=tmp_path)
+    inputs.supports_image_input = True
+
+    async with prepared_media_scope():
+        with (
+            llm_chat_web_access_scope(),
+            llm_chat_delivery_scope(state),
+            image_inputs_scope(inputs),
+            delivery_audit.delivery_audit_scope(session, pytest.fail, attachment_root=tmp_path) as audit,
+        ):
+            audit.bind(recorder)
+            result = await read(page_url, "The sixth picture", session=session)
+            assert result["url"] == page_url and not downloads
+            selected, vanished = result["images"][5:]
+            assert selected["url"] == "https://source.example.org/photo.png" and selected["alt"] == "Selected"
+            ref = selected["image_ref"]
+            with pytest.raises(ImageInputError, match="unsuccessful HTTP status"):
+                await inspect(vanished["image_ref"], session=session)
+            assert not _deliveries(recorder)
+
+            await inspect(ref, session=session)
+            (observed,) = inputs.drain_inspections()
+            assert observed.image_ref == ref and observed.data == _PNG
+            user = AgentAccessContext(scope.id, 1, 1, str(session.user.id), raw_user_text="把网页的第6张原图修改成夜景")
+            with agent_access_scope(user), media_intent_scope(MediaIntent(media_requested=True, requires_source_edit=True)):
+                edited = await edit(session, "改成夜景", source_image_ref=ref)
+            assert edited["status"] == "prepared" and edit_inputs == [[_PNG]]
+            prepared = await prepare(ref, session=session)
+            assert not _deliveries(recorder)
+            await send(session, [{"type": "media", "media_ref": prepared["media_ref"]}])
+            await audit.drain()
+    await inputs.aclose()
+
+    assert state.confirmed_media_deliveries == 1
+    (delivery,) = _deliveries(recorder)
+    assert delivery.status == "confirmed"
+    (attachment,) = delivery.payload["attachments"]
+    assert attachment["origin"] == {"kind": "web", "site": "source.example.org"}
+    async with prepared_media_scope():
+        with llm_chat_delivery_scope(DeliveryState()), image_inputs_scope(ImageInputs()):
+            with pytest.raises(ImageInputError, match="Unknown image reference"):
+                await prepare(ref, session=session)
+    assert downloads == ["https://source.example.org/gone.png", "https://source.example.org/photo.png"]
 
 
 @pytest.mark.asyncio

@@ -276,7 +276,7 @@ async def test_scheduled_prepare_captures_task_not_user_input_and_normal_prepare
     store, monkeypatch: pytest.MonkeyPatch
 ):
 
-    async def memory(*_args):
+    async def memory(*_args, **_kwargs):
         return MemoryContext(chat_profile={}, evaluator_profile_facts=[], relevant_memories=[], retrieval={})
 
     async def append(*args):

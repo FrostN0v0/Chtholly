@@ -355,7 +355,8 @@ function renderScope() {
   $("scope-picker-label").textContent = scope?.channel_name || scope?.display_name || scope?.channel_id || "选择频道";
   $("scope-search-state").textContent = state.scopes.length ? `${state.scopes.length} 个频道${state.scopeNext ? " · 还有更多" : ""}` : "没有匹配频道";
   $("scope-meta").replaceChildren();
-  $("session-title").textContent = scope?.channel_name || scope?.display_name || "\u9891\u9053\u4fe1\u606f";
+  const channel = scope?.channel_name || scope?.display_name || scope?.channel_id;
+  $("session-title").textContent = channel ? `频道设置 · ${channel}` : "频道设置";
   if (scope) {
     $("scope-meta").append(node("p", "", `${scope.platform || ""}${scope.persona ? ` · 当前 ${personaName(scope.persona)}` : ""}`));
     $("scope-meta").append(rawDetails("范围标识", { channel_id: scope.channel_id, scope_ref: scope.scope_ref }));
@@ -399,13 +400,21 @@ async function openNativeEvidence(turnRef, matchEventRef = "") {
   $("native-dialog").dataset.turnRef = turnRef; activity.pin(turnRef, true);
   const controller = new AbortController();
   evidenceController = controller;
-  $("native-title").textContent = "\u539f\u751f\u8f6e\u6b21\u8bc1\u636e";
+  $("native-title").textContent = "轮次详情";
   $("native-body").replaceChildren(node("p", "muted", "\u6b63\u5728\u8bfb\u53d6\u2026"));
   if (!$("native-dialog").open) $("native-dialog").showModal();
   try {
     const bundle = await activity.bundle(turnRef, controller.signal, true);
     if (controller.signal.aborted) return;
-    $("native-body").replaceChildren(renderNativeFlow(bundle, { includeReview: false, matchEventRef }));
+    const { turn, relationship_style: style } = bundle.inspection;
+    const flow = renderNativeFlow(bundle, { includeReview: false, matchEventRef });
+    $("native-body").replaceChildren(flow);
+    if (style?.length && turn.user_name) {
+      const context = node("dl", "turn-member-context");
+      const wording = style.map(({ label, value }) => `${label}：${value}`).join(" · ");
+      context.append(node("dt", "", `对 ${turn.user_name} 的回应风格`), node("dd", "", wording));
+      $("native-body").prepend(context);
+    }
     if (matchEventRef) {
       const match = [...$("native-body").querySelectorAll("[data-record-key]")].find((item) => item.dataset.eventRef === matchEventRef);
       for (let parent = match?.parentElement; parent && parent !== $("native-body"); parent = parent.parentElement) {
@@ -694,7 +703,8 @@ function modelCard(call, index, bundle) {
     .map((output) => output.message?.content ?? output.content).filter((content) => typeof content === "string" && content);
   const output = modelReadingOutput(call, delivered);
   const note = output.matched && output.empty ? "回复见已发送消息" : call.output_kind === "tool_calls" ? "调用工具" : "";
-  const { item, summary, content } = disclosure(call.model || `模型调用 ${index + 1}`, note, "record-card model-record");
+  const title = call.request_event_ref ? `模型请求 ${index}` : call.response_event_ref ? "模型响应" : "历史模型尝试";
+  const { item, summary, content } = disclosure(title, call.model || note, "record-card model-record");
   item.dataset.recordKey = `model:${call.request_id || call.request_event_ref || call.response_event_ref || index}`;
   item.dataset.detailKey = "record";
   item.dataset.readVersion = JSON.stringify([call, output]);
@@ -710,9 +720,8 @@ function toolCard(call, index, includeDeliveries, bundle) {
   if (call.tool_name === "finish_turn") {
     const row = node("div", "tool-record tool-action");
     row.dataset.recordKey = `tool:${call.execution_ref || call.call_event_ref || call.result_event_ref || index}`;
-    row.append(traceIcon("tool"), node("span", "tool-action-name", call.tool_name), badge(call.status || "unknown"));
+    row.append(traceIcon("tool"), node("span", "tool-action-name", "结束回合"), badge(call.status || "unknown"));
     if (call.duration_ms != null) row.append(node("span", "record-duration", duration(call.duration_ms)));
-    if (call.status === "failed" && call.error) row.append(node("span", "error", short(call.error, 120)));
     return row;
   }
   const { item, summary, content } = disclosure(call.tool_name || "未命名工具", "", "record-card tool-record");
@@ -776,8 +785,12 @@ function renderInlineCall(content, kind, call, deliveries, options) {
   }
 }
 function timelineCalls(includeDeliveries, bundle) {
+  let requestNumber = 0;
   return [
-    ...(bundle.inspection.model_calls || []).map((call, index) => ({ ref: call.request_event_ref || call.response_event_ref, card: () => modelCard(call, index, bundle) })),
+    ...(bundle.inspection.model_calls || []).map((call) => {
+      const number = call.request_event_ref ? ++requestNumber : null;
+      return { ref: call.request_event_ref || call.response_event_ref, card: () => modelCard(call, number, bundle) };
+    }),
     ...(bundle.inspection.tool_calls || []).map((call, index) => ({ ref: call.call_event_ref || call.result_event_ref, tool: call, card: () => toolCard(call, index, includeDeliveries, bundle) })),
   ].map((entry) => ({ ...entry, sequence: eventByRef(entry.ref, bundle)?.sequence }));
 }
@@ -1075,19 +1088,28 @@ function deliveryCard(output, recordKey, bundle) {
   } else menu.append(node("p", "partial-notice", "\u5386\u53f2\u9001\u8fbe\u51ed\u636e\u672a\u8bb0\u5f55"));
   return item;
 }
-function inputCard(event, index, steering, bundle, host = false) {
+const steeringReasons = new Map([
+  ["task_closed_before_application", "轮次已结束"], ["turn_failed", "轮次失败"],
+  ["input_budget_exceeded", "超过本轮输入长度"], ["request_input_budget_exceeded", "超过本轮输入长度"],
+  ["empty_input", "没有可读内容"], ["input_normalization_failed", "无法读取补充消息"],
+]);
+function inputCard(event, index, steering, host = false) {
   const key = steering ? `input:steer:${steering.sequence}` : `input:${event.event_ref || index}`;
   const role = SessionContent.messageRole(event.message, host ? "system" : "participant");
   const speaker = event.message?.speaker || (host ? "\u5bbf\u4e3b\u89e6\u53d1" : "\u53d1\u8a00\u4eba\u672a\u8bb0\u5f55");
   const { item, header, body, menu } = messageRecord(speaker, steering?.received_at || event.created_at, "input-record", key, role);
   item.dataset.readVersion = JSON.stringify([event, steering, role, speaker]);
   if (event.event_ref) item.dataset.eventRef = event.event_ref;
+  const kind = SessionContent.inputKindLabel(steering?.contribution ? "contribution" : steering && "supplement");
+  if (kind) header.insertBefore(node("span", "message-input-kind", kind), header.lastElementChild);
   if (steering) {
     if (steering.status !== "applied") header.insertBefore(badge(steering.status), header.lastElementChild);
     const timing = node("div", "event-meta");
-    timing.append(badge(steering.status), node("span", "", `\u63a5\u6536 ${date(steering.received_at)}`));
+    timing.append(badge(steering.status));
+    if (steering.received_at) timing.append(node("span", "", `接收 ${date(steering.received_at)}`));
     if (steering.applied_at) timing.append(node("span", "", `\u5e94\u7528 ${date(steering.applied_at)}`));
-    if (steering.reason) timing.append(node("span", "", steering.reason));
+    const reason = steeringReasons.get(steering.reason);
+    if (reason) timing.append(node("span", "", reason));
     menu.append(timing);
   }
   const message = event.message || { content: eventPreview(event) ?? "\u672a\u8bb0\u5f55", mentions: [], truncated: false };
@@ -1113,13 +1135,20 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
   }
   const applied = new Set(events.filter((event) => event.event_type === "user_input" && event.steering).map((event) => event.steering.sequence));
   const checkpoints = new Map(events.filter((event) => event.event_type === "steer_checkpoint" && event.steering).map((event) => [event.steering.sequence, event.steering]));
-  const inputs = events.filter((event) => event.event_type === "user_input" || (event.event_type === "steer_received" && event.steering && !applied.has(event.steering.sequence)));
-  const visibleInputs = inputs.filter((event) => event.event_ref === matchEventRef
-    || (!coverage.incoming && !coverage.incomingRefs?.includes(event.event_ref)));
-  const rows = reflection ? [] : visibleInputs.map((event, index) => ({
-    sequence: event.sequence, kind: "input", eventRef: event.event_ref,
-    card: () => inputCard(event, index, event.event_type === "user_input" ? event.steering : checkpoints.get(event.steering?.sequence) || event.steering, bundle, background || (turn.trigger_kind && turn.trigger_kind !== "message")),
-  }));
+  const inputs = events.filter((event) => event.event_type === "user_input"
+    || (event.event_type === "group_contribution" && event.steering?.contribution && event.message?.speaker)
+    || (event.event_type === "steer_received" && event.steering && !event.steering.contribution && !applied.has(event.steering.sequence)));
+  const visibleInputs = inputs.filter((event) => event.event_ref === matchEventRef || (!event.steering?.in_timeline
+    && (event.event_type === "group_contribution" || (!coverage.incoming && !coverage.incomingRefs?.includes(event.event_ref)))));
+  const preparation = background || (turn.trigger_kind && turn.trigger_kind !== "message");
+  const rows = reflection ? [] : visibleInputs.map((event, index) => {
+    const host = preparation && event.event_type !== "group_contribution";
+    const steering = event.event_type === "steer_received" ? checkpoints.get(event.steering.sequence) || event.steering : event.steering;
+    return {
+      sequence: event.steering?.received_sequence ?? event.sequence, kind: host ? "preparation" : "input",
+      eventRef: event.event_ref, card: () => inputCard(event, index, steering, host),
+    };
+  });
   const outputs = inspection.outputs || [];
   const confirmedRefs = new Set(outputs.filter((output) => output.source === "message_delivery" && output.event_ref).map((output) => output.event_ref));
   for (const entry of timelineCalls(false, bundle)) {
@@ -1142,8 +1171,8 @@ function renderNativeFlow(bundle, { background = false, includeReview = true, de
       flow.append(node("p", "flow-gap partial-notice", "\u4ee5\u4e0b\u8bb0\u5f55\u7684\u539f\u59cb\u987a\u5e8f\u672a\u77e5"));
       unknownOrder = true;
     }
-    if ((!matchEventRef || row.eventRef !== matchEventRef) && ((row.kind === "input" && (background || (turn.trigger_kind && turn.trigger_kind !== "message"))) || row.kind === "legacy")) {
-      const panel = disclosure(row.kind === "input" ? "\u5bbf\u4e3b\u89e6\u53d1\u4e0e\u51c6\u5907\u8f93\u5165" : "\u5386\u53f2\u6458\u8981\uff08\u9001\u8fbe\u672a\u77e5\uff09", "", "record-card activity-preparation");
+    if ((!matchEventRef || row.eventRef !== matchEventRef) && (row.kind === "preparation" || row.kind === "legacy")) {
+      const panel = disclosure(row.kind === "preparation" ? "宿主触发与准备输入" : "历史摘要（送达未知）", "", "record-card activity-preparation");
       panel.item.dataset.recordKey = `${turn.turn_ref}:${row.kind}:${row.sequence ?? flow.children.length}`;
       lazyBody(panel.item, () => panel.content.append(row.card()));
       flow.append(panel.item);

@@ -1,4 +1,4 @@
-"""Opaque, bounded message and pagination capabilities for one generation."""
+"""Opaque message and pagination capabilities for one generation."""
 
 from __future__ import annotations
 
@@ -9,10 +9,6 @@ from dataclasses import field, dataclass
 from collections.abc import Iterator
 
 from arclet.entari import Session
-
-MAX_MESSAGE_REFERENCES = 2048
-MAX_PAGE_REFERENCES = 256
-
 
 class ChannelMessageReferenceError(ValueError):
     """An unknown, expired, or differently scoped history capability was used."""
@@ -38,8 +34,6 @@ class ChannelMessageReferences:
         if not cursor:
             raise ChannelMessageReferenceError("A private message locator is required")
         if cursor not in self._message_refs:
-            if len(self._messages) >= MAX_MESSAGE_REFERENCES:
-                raise ChannelMessageReferenceError("Channel history reference capacity reached")
             reference = f"message_{secrets.token_hex(16)}"
             self._messages[reference] = cursor
             self._message_refs[cursor] = reference
@@ -58,8 +52,6 @@ class ChannelMessageReferences:
             return ""
         target = (cursor, participant_ref)
         if target not in self._page_refs:
-            if len(self._pages) >= MAX_PAGE_REFERENCES:
-                raise ChannelMessageReferenceError("Channel history page capacity reached")
             reference = f"page_{secrets.token_hex(16)}"
             self._pages[reference] = target
             self._page_refs[target] = reference

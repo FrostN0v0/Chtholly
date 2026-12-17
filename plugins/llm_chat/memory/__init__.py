@@ -1,1 +1,1 @@
-"""Durable fact extraction; no simulated relationship or emotional state."""
+"""Durable fact extraction and source-bound interaction evidence."""

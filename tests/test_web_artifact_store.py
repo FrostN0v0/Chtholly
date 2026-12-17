@@ -6,8 +6,6 @@ from io import BytesIO
 import base64
 from pathlib import Path
 from zipfile import ZipFile
-import threading
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -175,43 +173,6 @@ def test_paths_casefold_collisions_encoded_traversal_and_image_mismatch_are_reje
                 },
             ],
         )
-
-
-def test_turn_quota_persists_and_failed_quota_publication_leaves_no_artifact(tmp_path: Path) -> None:
-    clock = FrozenClock()
-    root = tmp_path / "artifacts"
-    limits = ArtifactLimits(max_per_turn=1)
-    store = ArtifactStore(root, limits=limits, clock=clock).initialize()
-    owner = ArtifactOwner(1, "user")
-    first = store.publish(owner, "First", _files(), turn_key="turn-1")
-    with pytest.raises(ArtifactLimitError):
-        store.publish(owner, "Second", _files(), turn_key="turn-1")
-    assert len(store.list_owned(owner)) == 1
-
-    store.close()
-    reopened = ArtifactStore(root, limits=limits, clock=clock).initialize()
-    with pytest.raises(ArtifactLimitError):
-        reopened.publish(owner, "Again", _files(), turn_key="turn-1")
-    assert reopened.get_owned(first.artifact_ref, owner).version == 1
-
-
-def test_concurrent_publications_share_persisted_turn_quota(tmp_path: Path) -> None:
-    store, _clock = _store(tmp_path, limits=ArtifactLimits(max_per_turn=1))
-    owner = ArtifactOwner(1, "user")
-    barrier = threading.Barrier(2)
-
-    def attempt(title: str) -> str:
-        barrier.wait()
-        try:
-            store.publish(owner, title, _files(), turn_key="same-turn")
-        except ArtifactLimitError:
-            return "limited"
-        return "published"
-
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        results = sorted(executor.map(attempt, ("A", "B")))
-    assert results == ["limited", "published"]
-    assert len(store.list_owned(owner)) == 1
 
 
 def test_read_only_store_does_not_create_or_mutate_catalog(tmp_path: Path) -> None:

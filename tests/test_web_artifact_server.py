@@ -30,7 +30,6 @@ def _make_store(tmp_path, clock):
             {"path": "assets/app.js", "content": "document.body.dataset.ready = 'yes';"},
         ],
         ttl_hours=1,
-        turn_key="server-test",
     )
     writer.close()
     return ArtifactStore(tmp_path, clock=clock, read_only=True), artifact

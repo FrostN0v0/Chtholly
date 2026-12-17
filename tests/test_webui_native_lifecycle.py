@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import json
 from pathlib import Path
 import subprocess
 
 import pytest
+
+from scripts.native_probe_transport import probe_environment
 
 PROBE = """from arclet.entari import BasicConfModel, Plugin, command, metadata
 
@@ -531,12 +532,7 @@ def test_native_webui_preserves_root_configuration_and_atomic_reload(
     (tmp_path / "family").mkdir()
     (tmp_path / "family" / "__init__.py").write_text(FAMILY, encoding="utf-8")
     (tmp_path / "family" / "child.py").write_text(CHILD, encoding="utf-8")
-    environment = {
-        key: value
-        for key, value in os.environ.items()
-        if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP"}
-    }
-    environment.update({key: str(tmp_path) for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA")})
+    environment = probe_environment(Path(__file__).resolve().parents[1], tmp_path)
     if chromium is not None:
         environment["NATIVE_WEBUI_CHROMIUM"] = str(chromium)
     try:

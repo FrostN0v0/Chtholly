@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>消息审核</title>
+<style nonce="__NONCE__">
+:root { font-family: system-ui, sans-serif; color-scheme: light dark; }
+body { margin: 0 auto; max-width: 56rem; padding: 1rem; }
+header, .actions { display: flex; flex-wrap: wrap; gap: .6rem; align-items: center; }
+h1 { font-size: 1.45rem; margin: 0 auto 0 0; }
+button, select, textarea { font: inherit; padding: .4rem .65rem; }
+button:disabled { cursor: wait; }
+article { border: 1px solid GrayText; border-radius: .6rem; margin: .65rem 0; padding: .8rem; }
+h2 { font-size: 1rem; margin: 0 0 .5rem; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+textarea { display: block; max-width: 40rem; width: 100%; box-sizing: border-box; margin: .65rem 0; }
+img { display: block; max-width: 100%; max-height: 32rem; object-fit: contain; margin: .5rem 0; }
+</style>
+</head>
+<body>
+<header>
+<h1>消息审核</h1>
+<label>筛选 <select id="filter"><option value="pending">等待审核</option><option value="all">全部记录</option></select></label>
+<button id="reload" type="button">刷新</button>
+</header>
+<p id="feedback" role="status"></p>
+<main id="items" aria-label="审核记录"></main>
+<button id="more" type="button" hidden>更多记录</button>
+<script nonce="__NONCE__">/* SCRIPT */</script>
+</body>
+</html>

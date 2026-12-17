@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from types import MappingProxyType
 
 
@@ -30,7 +30,6 @@ FLAT_TO_NESTED: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "event_payload_delivery_max_chars": ("context", "event_payload_delivery_max_chars"),
     "channel_context_enabled": ("context", "channel", "enabled"),
     "channel_context_messages": ("context", "channel", "messages"),
-    "channel_message_max_images": ("context", "channel", "message_max_images"),
     "merged_forward_fetch_timeout": ("context", "forward", "fetch_timeout"),
     "merged_forward_max_messages": ("context", "forward", "max_messages"),
     "merged_forward_max_chars_per_message": ("context", "forward", "max_chars_per_message"),
@@ -95,18 +94,21 @@ FLAT_TO_NESTED: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "delivery_min_interval_seconds": ("delivery", "min_interval_seconds"),
     "delivery_default_interval_seconds": ("delivery", "default_interval_seconds"),
     "delivery_max_interval_seconds": ("delivery", "max_interval_seconds"),
-    "delivery_max_text_messages_per_generation": ("delivery", "max_text_messages_per_generation"),
-    "delivery_max_text_chars_per_message": ("delivery", "max_text_chars_per_message"),
-    "delivery_max_forward_nodes": ("delivery", "max_forward_nodes"),
-    "delivery_max_forward_chars_per_node": ("delivery", "max_forward_chars_per_node"),
-    "delivery_max_total_text_chars_per_generation": ("delivery", "max_total_text_chars_per_generation"),
-    "delivery_max_media_messages_per_generation": ("delivery", "max_media_messages_per_generation"),
     "plugin_workshop_enabled": ("tools", "plugin_workshop_enabled"),
-    "allowed_commands": ("tools", "allowed_commands"),
 })
 
-NESTED_GROUPS = frozenset(path[0] for path in FLAT_TO_NESTED.values()) | {"participation"}
+NESTED_GROUPS = frozenset(path[0] for path in FLAT_TO_NESTED.values()) | {
+    "participation", "group_knowledge", "content", "guardrails", "operations", "qq", "workspaces",
+}
 RETIRED_FLAT_KEYS = frozenset({
+    "allowed_commands",
+    "channel_message_max_images",
+    "delivery_max_text_messages_per_generation",
+    "delivery_max_text_chars_per_message",
+    "delivery_max_forward_nodes",
+    "delivery_max_forward_chars_per_node",
+    "delivery_max_total_text_chars_per_generation",
+    "delivery_max_media_messages_per_generation",
     "companion_decision_api_key",
     "companion_speaking_threshold",
     "companion_decision_timeout",
@@ -120,20 +122,49 @@ RETIRED_FLAT_KEYS = frozenset({
     "companion_contact_interval_minutes",
     "companion_member_idle_days",
 })
+RETIRED_NESTED_KEYS = MappingProxyType({
+    "tools": frozenset({"allowed_commands"}),
+    "qq": frozenset({"companion_groups"}),
+    "context.channel": frozenset({"message_max_images"}),
+    "content": frozenset({"file_max_calls"}),
+    "content.x": frozenset({"max_calls"}),
+    "delivery": frozenset({
+        "max_text_messages_per_generation",
+        "max_text_chars_per_message",
+        "max_forward_nodes",
+        "max_forward_chars_per_node",
+        "max_total_text_chars_per_generation",
+        "max_media_messages_per_generation",
+    }),
+})
 RETIRED_PARTICIPATION_KEYS = frozenset({"decision_api_key", "speaking_threshold", "decision_timeout"})
 RETIRED_CONTACT_KEYS = frozenset({"daily_limit", "min_interval_minutes", "member_idle_days", "review"})
 RETIRED_REVIEW_KEYS = frozenset({"model", "request_timeout", "interval_minutes", "daily_limit", "input_chars", "output_tokens"})
 MIGRATION_COMMAND = "uv run python scripts/migrate_llm_chat_config.py PATH --apply"
 
 
+def retired_nested_settings(values: Mapping[str, object]) -> Iterator[tuple[Mapping[str, object], str, str]]:
+    """Yield the source mapping and path of each retired nested field."""
+    for path, keys in RETIRED_NESTED_KEYS.items():
+        section = values
+        for part in path.split("."):
+            child = section.get(part)
+            if not isinstance(child, Mapping):
+                break
+            section = child
+        else:
+            for key in section:
+                if key in keys:
+                    yield section, key, f"{path}.{key}"
+
+
 def legacy_llm_chat_keys(values: Mapping[str, object]) -> tuple[str, ...]:
     """Identify obsolete paths without reading their values into diagnostics."""
     keys = [key for key in values if key in FLAT_TO_NESTED or key in RETIRED_FLAT_KEYS or key == "proactive_contact"]
+    keys.extend(path for _, _, path in retired_nested_settings(values))
     participation = values.get("participation")
     if isinstance(participation, Mapping):
         keys.extend(f"participation.{key}" for key in participation if key in RETIRED_PARTICIPATION_KEYS)
-        if participation.get("default_mode") == "ambient":
-            keys.append("participation.default_mode")
     return tuple(keys)
 
 

@@ -141,7 +141,6 @@ def register_publish_web_preview(
             entry=entry,
             previous_ref=normalized_previous,
             ttl_hours=runtime.service.ttl_hours,
-            turn_key=access.turn_key,
             delete_paths=normalized_deletes,
             on_commit=_record_commit,
         )

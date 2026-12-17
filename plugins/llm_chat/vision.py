@@ -4,13 +4,9 @@ from __future__ import annotations
 
 from hashlib import sha256
 
-from entari_plugin_llm.config import get_model_config
-
-from utils.llm_model_core.completion import strict_completion
-
 from .config import LLMChatConfig
 from .core.media import normalize_image_description
-from .core.image_source import raw_to_image_data_url
+from .core.animation import model_image_data_url
 from .core.image_tag_metadata import normalize_generated_image_tags
 
 
@@ -31,9 +27,11 @@ async def vision_completion(
     timeout: float,
 ) -> str:
     """Call the configured vision model and return stripped text content."""
-    model = get_model_config(config.media.images.tagging.model)
-    return await strict_completion(
-        model,
+    from .operations.routing import routed_completion
+
+    return await routed_completion(
+        "vision", config.media.images.tagging.model,
+        settings=config.operations,
         messages=[
             {"role": "system", "content": system_prompt},
             {
@@ -54,7 +52,7 @@ async def describe_image_bytes(config: LLMChatConfig, data: bytes) -> str:
     cached = _image_desc_cache.get(digest)
     if cached is not None:
         return cached
-    data_url = raw_to_image_data_url(data)
+    data_url = await model_image_data_url(data)
     if data_url is None:
         return ""
     raw = await vision_completion(

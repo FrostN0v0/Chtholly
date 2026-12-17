@@ -66,8 +66,8 @@ def command_capabilities() -> tuple[CommandCapability, ...]:
         for subscriber_id in subscriber_ids:
             invocations_by_id.setdefault(subscriber_id, []).append(invocation)
     result = []
-    # Entari has no public command-subscriber enumerator. Keep the registry
-    # read here; execution never redispatches by name.
+    # Entari 0.19.2 has no public command-subscriber enumerator. Keep this
+    # version-specific registry read here; execution never redispatches by name.
     for subscriber in subscribers.values():
         owner = getattr(subscriber, "__entari_plugin__", None)
         if owner is None and id(subscriber) not in global_subscribers:
@@ -127,11 +127,6 @@ def normalize_command_line(command_line: str) -> tuple[str, str]:
     return line, head
 
 
-def allowed_command_capabilities(allowed: Iterable[str]) -> tuple[CommandCapability, ...]:
-    names = frozenset(allowed)
-    return tuple(binding for binding in command_capabilities() if binding.name in names and binding.executable)
-
-
 def resolve_command(command_line: str, bindings: Sequence[CommandCapability]) -> tuple[CommandCapability, str]:
     """Resolve one declared registration; a collision never selects arbitrarily."""
     line = command_line.lstrip()
@@ -148,7 +143,7 @@ def resolve_command(command_line: str, bindings: Sequence[CommandCapability]) ->
     longest = max((length for length, _binding in matches), default=-1)
     selected = {binding.subscriber.id: binding for length, binding in matches if length == longest}
     if len(selected) != 1:
-        raise ValueError("Command is unavailable, ambiguous, or not authorized for this generation")
+        raise ValueError("Command is unavailable or ambiguous")
     binding = next(iter(selected.values()))
     if not command_is_active(binding):
         raise ValueError("Command registration changed; start a new turn")
@@ -198,8 +193,7 @@ def registered_tool_is_active(registered: Any) -> bool:
 
 
 def collect_capabilities(
-    *, allowed_commands: Iterable[str] | None = None, authorized_tools: Iterable[Any] | None = None,
-    skills: Iterable[Any] | None = None,
+    *, authorized_tools: Iterable[Any] | None = None, skills: Iterable[Any] | None = None,
 ) -> tuple[Capability, ...]:
     """Project discovery labels without importing disabled plugins or granting permissions."""
     native = sys.modules.get("entari_plugin_llm.tools")
@@ -208,13 +202,9 @@ def collect_capabilities(
         authorized_tools = [entry for entry in live_tools if getattr(
             entry.subscriber, "__llm_chat_authorize_tool__", lambda _name: False,
         )(entry.function.name)]
-    authorized_tools = tuple(authorized_tools)
-    authorized = {id(tool) for tool in authorized_tools if registered_tool_is_active(tool)}
-    if allowed_commands is None:
-        allowed_commands = [name for entry in authorized_tools for name in getattr(
-            entry.subscriber, "__llm_chat_command_allowlist__", lambda: (),
-        )()]
-    allowed = frozenset(allowed_commands)
+    authorized_tools = tuple(tool for tool in authorized_tools if registered_tool_is_active(tool))
+    authorized = {id(tool) for tool in authorized_tools}
+    commands_enabled = any(tool.function.name == "call_plugin" for tool in authorized_tools)
     if skills is None:
         providers = {getattr(entry.subscriber, "__llm_chat_catalog_skills__", None) for entry in authorized_tools}
         skills = [skill for provider in providers if provider is not None for skill in provider(
@@ -222,8 +212,8 @@ def collect_capabilities(
         )]
     rows = [Capability(
         kind="command", name=binding.name, plugin_id=binding.plugin_id, description=binding.description,
-        usage=binding.usage, direct=True, model=binding.name in allowed and binding.executable,
-        permission="执行时检查原生权限；白名单不替代权限" if binding.executable else "仅原生消息入口；不可由模型执行",
+        usage=binding.usage, direct=True, model=commands_enabled and binding.executable,
+        permission="执行时检查原生权限" if binding.executable else "仅原生消息入口",
     ) for binding in command_capabilities()]
     plugins = active_plugins()
     for registered in live_tools:

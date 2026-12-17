@@ -10,14 +10,17 @@ from collections.abc import Callable, Sequence, Awaitable
 from arclet.entari import Session
 
 from .steering import SteerPending, check_steer_boundary
-from .core.media import strip_internal_media_records
+from .core.media import has_meaningful_text, strip_internal_media_records
+from .core.reply_layout import prose_bubbles
+from .core.reply_overlap import remaining_reply
 from .core.delivery import (
     DeliveryError,
     DeliveryState,
     DeliveryRejected,
     render_delivered_text,
     release_unstarted_message,
-    reserve_final_text_messages,
+    normalize_delivery_text,
+    reserve_message_for_state,
     strip_trailing_end_of_response,
 )
 from .prepared_media import ensure_media_capacity
@@ -29,7 +32,6 @@ from .tools._rendering import prepare_image_bytes
 from .core.image_source import IMAGE_FETCH_TIMEOUT, IMAGE_FETCH_MAX_BYTES
 from .core.native_images import extract_native_images
 from .core.media_delivery import strip_media_unavailable_marker
-from .core.prose_linebreaks import prose_layout_error
 from .tools.prepare_external_media import fetch_public_media
 
 HistoryAppender = Callable[[str, str, str, str, str], Awaitable[object]]
@@ -184,51 +186,58 @@ class ActiveChatTurn:
                 data.append(raw)
             else:
                 raise DeliveryError("Native image has no usable content")
-        ensure_media_capacity(len(data), byte_count=sum(map(len, data)))
+        ensure_media_capacity(sum(map(len, data)))
         for raw in data:
             await prepare_image_bytes(
                 session, raw, warn=self.warn, tool_name="native_image", origin=image_origin("native_generated"),
             )
         return True
 
-    async def deliver_model_reply(self, session: Session, raw_reply: str) -> bool:
+    async def deliver_model_reply(self, session: Session, raw_reply: str, *, deduplicate: bool = True) -> bool:
         """Sanitize and deliver final model text after any tool-delivered prefix."""
 
         check_steer_boundary()
-        stripped_raw_reply = raw_reply.strip()
-        reply_without_media = strip_internal_media_records(raw_reply).strip()
-        if reply_without_media != stripped_raw_reply:
+        reply_without_media = strip_internal_media_records(raw_reply)
+        if reply_without_media != raw_reply:
             self.warn("stripped reserved media history marker from model reply")
-        reply_without_control = strip_media_unavailable_marker(reply_without_media).strip()
+        reply_without_control = strip_media_unavailable_marker(reply_without_media)
         if reply_without_control != reply_without_media:
             self.warn("stripped media-unavailable control marker from model reply")
         reply = strip_trailing_end_of_response(reply_without_control)
         if reply != reply_without_control:
             self.warn("stripped trailing end-of-response marker from model reply")
-        if error := prose_layout_error(reply):
-            raise DeliveryRejected(error)
-        if not reply and self.delivery_state.confirmed_deliveries == 0:
+        state = self.delivery_state
+        if not reply.strip():
+            if state.confirmed_deliveries:
+                return True
             await self.rollback_if_unstarted()
-            self.warn("model reply produced no confirmed delivery")
+            self.warn("model reply produced no confirmed answer")
+            return False
+        try:
+            reply = normalize_delivery_text(reply, field="text")
+        except DeliveryRejected:
+            if state.confirmed_deliveries:
+                return True
+            await self.rollback_if_unstarted()
+            self.warn("final response contained no deliverable text")
             return False
 
-        if reply:
+        if deduplicate and state.confirmed_deliveries:
+            reply = remaining_reply(reply, state.delivered_texts, media_delivered=bool(state.confirmed_media_deliveries))
+            if not has_meaningful_text(reply):
+                return True
+
+        for bubble in prose_bubbles(reply):
+            attempts_before = state.delivery_attempts
+            reserve_message_for_state(state, bubble)
             try:
-                final_replies = reserve_final_text_messages(self.delivery_state, reply)
-            except DeliveryError:
-                self.warn("suppressed final supplement outside delivery budget")
-                final_replies = ()
-            if not final_replies and self.delivery_state.confirmed_deliveries == 0:
-                await self.rollback_if_unstarted()
-                self.warn("final reply was suppressed without confirmed delivery")
-                return False
-            for final_reply in final_replies:
-                try:
-                    await send_with_delivery(session, final_reply, self.delivery_state, texts=[final_reply])
-                except SteerPending:
-                    release_unstarted_message(self.delivery_state, final_reply)
-                    raise
-                except BaseException:
-                    await self.preserve_and_rollback()
-                    raise
+                await send_with_delivery(session, bubble, state, texts=(bubble,))
+            except SteerPending:
+                release_unstarted_message(state, bubble)
+                raise
+            except BaseException:
+                if state.delivery_attempts == attempts_before:
+                    release_unstarted_message(state, bubble)
+                await self.preserve_and_rollback()
+                raise
         return True

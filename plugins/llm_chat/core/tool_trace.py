@@ -14,6 +14,7 @@ from collections.abc import Mapping, Iterator
 from .types import JSONType
 from .errors import summarize_exception
 from .model_audit import sanitize_audit_value
+from .tool_privacy import private_tool_body, withheld_tool_body
 from .workshop_records import WORKSHOP_TOOLS
 from .tool_trace_policy import (
     ToolEffect,
@@ -89,7 +90,7 @@ class ToolTraceRecorder:
             started_at=datetime.now(timezone.utc),
             started_monotonic=time.monotonic(),
             tool_call_id=tool_call_id,
-            audit_arguments=sanitize_audit_value(arguments),
+            audit_arguments=withheld_tool_body() if private_tool_body(tool_name) else sanitize_audit_value(arguments),
         )
 
     def record_evidence(self, execution_ref: str, payload: Mapping[str, object]) -> None:
@@ -117,13 +118,18 @@ class ToolTraceRecorder:
         audit_snapshot: dict[str, object] | None = None,
     ) -> None:
         status, effect, outcome = project_tool_success(call.tool_name, result, before=before, after=after)
+        audit_result = audit_snapshot
+        if private_tool_body(call.tool_name):
+            audit_result = withheld_tool_body()
+        elif audit_result is None:
+            audit_result = sanitize_audit_value(result)
         self._append(
             call,
             status=status,
             effect=effect,
             outcome=outcome,
             recorded_result=record_tool_result(call.tool_name, result, projected_result=outcome),
-            audit_result=sanitize_audit_value(result) if audit_snapshot is None else audit_snapshot,
+            audit_result=audit_result,
         )
 
     def finish_error(
@@ -135,7 +141,9 @@ class ToolTraceRecorder:
         after: DeliverySnapshot,
     ) -> None:
         status, error_code = classify_tool_error(exc, delivery_attempted=after.attempts > before.attempts)
-        error: dict[str, JSONType] = {"error_code": error_code, "error": summarize_exception(exc)}
+        error: dict[str, JSONType] = {"error_code": error_code}
+        if not private_tool_body(call.tool_name):
+            error["error"] = summarize_exception(exc)
         self._append(
             call,
             status=status,

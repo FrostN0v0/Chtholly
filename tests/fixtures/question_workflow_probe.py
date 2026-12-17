@@ -327,9 +327,10 @@ async def main(phase: str) -> None:
                 return await execute("llmchat participation " + mode, session)
 
             await must_stay_silent("exchange", "peer", "before-address")
-            assert "权限不足" in await participation("peer", "directed")
+            assert "权限不足" in await participation("peer", "ambient")
+            assert "自然参与" in await participation("alice", "ambient")
             assert "连续对话" in await participation("alice", "followup")
-            assert "用法" in await participation("alice", "ambient")
+            assert "用法" in await participation("alice", "outreach")
             operation = "addressed_exchange"
             await publish(event("exchange", "alice", "hello", "Can you help?", directed=True))
             assert "REPLIED_addressed_exchange" in receipts[-1]["content"]

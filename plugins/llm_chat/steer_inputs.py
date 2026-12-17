@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 from typing import TYPE_CHECKING, cast
 from datetime import UTC, datetime
@@ -18,7 +17,6 @@ from .identity import resolve_chat_identity, resolve_mentioned_participants
 from .steering import SteerInput, SteeringState
 from .temporal import input_time_context
 from .core.types import ChatMessage
-from .web.policy import update_llm_chat_web_reference_access
 from .chat_context import (
     build_image_notes,
     render_user_storage,
@@ -29,19 +27,13 @@ from .chat_context import (
     register_message_image_inputs,
 )
 from .image_inputs import image_inputs_scope
-from .reply_record import bind_reply_record
+from .reply_record import bind_reply_record, register_reply_input
 from .reply_context import collect_reply_context
-from .context_builder import (
-    estimate_tokens,
-    requests_context_pin,
-    requests_tool_payload,
-    requests_archived_context,
-)
-from .core.user_turns import update_user_payload, attribute_user_payload
+from .context_builder import estimate_tokens
+from .core.user_turns import derive_speaker_id, update_user_payload, attribute_user_payload
 from .forward_context import resolve_merged_forward_messages
 from .agent_attachments import capture_user_input_images
 from .core.media_delivery import (
-    MediaIntent,
     build_media_intent,
     current_media_requirements,
 )
@@ -52,18 +44,6 @@ from .conversation_journal.runtime import stamp_user_input_sources
 if TYPE_CHECKING:
     from .agent_turn_setup import PreparedAgentTurn
 
-_CANCEL = re.compile(
-    r"^(?:\u7b97\u4e86|\u53d6\u6d88(?:\u5427|\u4e86)?|\u4e0d\u5fc5\u4e86|\u4e0d\u7528\u4e86|"
-    r"\u5148\u522b(?:\u505a|\u5f04)?\u4e86?|\u522b\u505a\u4e86|\u505c\u6b62(?:\u5427)?)$"
-    r"|^(?:never mind|nevermind|cancel(?: that)?|stop|do not do (?:it|that))$",
-    re.IGNORECASE,
-)
-_NEGATIVE = re.compile(
-    r"\u522b(?!\u53ea)|\u4e0d\u8981(?!\u53ea)|\u4e0d\u7528|\u65e0\u9700|\u7981\u6b62|"
-    r"\u4e0d\u9700\u8981|\u4e0d\u8bb8|\u4e0d\u51c6|"
-    r"\b(?:never|do not|don't|dont|no need to|stop)\b",
-    re.IGNORECASE,
-)
 _MAX_RECEIPT_TEXT = 50_000
 
 
@@ -73,16 +53,6 @@ class SteerInputRejected(RuntimeError):
     def __init__(self, reason: str) -> None:
         self.reason = reason
         super().__init__(f"Participant supplement refused: {reason}")
-
-
-def _ordered_flag(clauses: list[str], request: Callable[[str], bool]) -> bool:
-    allowed = False
-    for clause in clauses:
-        if _CANCEL.fullmatch(clause):
-            allowed = False
-        elif request(clause):
-            allowed = not bool(_NEGATIVE.search(clause))
-    return allowed
 
 
 def bind_steer_inputs(
@@ -114,23 +84,18 @@ def bind_steer_inputs(
     own_clauses = request_clauses(original_access.raw_user_text)
     own_authorized_inputs = [original_access.authorized_work or original_access.raw_user_text]
 
-    def refresh_policy(new_text: str = "") -> None:
+    def refresh_policy() -> None:
         trusted_text = "\n;\n".join(own_clauses)
         access = replace(
             original_access,
             raw_user_text=trusted_text,
             authorized_work="\n\n".join(own_authorized_inputs),
-            allow_archived_sessions=_ordered_flag(own_clauses, requests_archived_context),
-            allow_payload_delivery=_ordered_flag(own_clauses, requests_tool_payload),
-            allow_context_pin=_ordered_flag(own_clauses, requests_context_pin),
         )
         prepared.agent_access = access
         state.access = access
-        has_images = bool(inputs.input_views())
+        has_images = bool(inputs.input_views()) or getattr(prepared, "has_task_images", False)
         intent = build_media_intent(trusted_text, has_image_inputs=has_images)
         artifact_requested = is_artifact_request(trusted_text)
-        if artifact_requested:
-            intent = MediaIntent(media_requested=intent.media_requested)
         prepared.media_intent = intent
         prepared.media_requested = (
             intent.media_requested or artifact_requested or is_artifact_request(trusted_text, "send")
@@ -139,10 +104,6 @@ def bind_steer_inputs(
         requirements = current_media_requirements()
         if requirements is not None:
             requirements.intent = intent
-            if intent.media_requested and build_media_intent(new_text, has_image_inputs=has_images).media_requested:
-                requirements.confirmed = False
-                state.media_confirmation_baseline = prepared.lifecycle.delivery_state.confirmed_media_deliveries
-        update_llm_chat_web_reference_access(intent.requires_web_reference)
 
     def on_receive(item: SteerInput) -> None:
         if item.sequence < 2 or item.sequence in received:
@@ -155,6 +116,7 @@ def bind_steer_inputs(
             "steer_received",
             payload={
                 "steer_sequence": item.sequence,
+                "group_contribution": item.collaborator,
                 "received_at": item.received_at.isoformat(),
                 "content": safe_text,
                 "text_chars": len(text),
@@ -195,15 +157,41 @@ def bind_steer_inputs(
         existing = applied_messages.get(item.sequence)
         if existing is not None:
             return existing
-        if item.sequence < 2 or not state.owns(item.session):
+        if item.sequence < 2 or not (item.collaborator or state.owns(item.session)):
             raise SteerInputRejected("input_not_admitted")
         if item.sequence in terminal:
             raise SteerInputRejected("input_already_refused")
         on_receive(item)
         session = item.session
-        raw_text = session.elements.extract_plain_text().strip()
+        from .questions.runtime import own_input
+
+        raw_text = own_input(session)[0] if item.collaborator else session.elements.extract_plain_text().strip()
         try:
             check_budget({"role": "user", "content": serialize_user_turn("", raw_text)})
+            if item.collaborator:
+                # No attachment, command, history or profile authority is inherited
+                # from the initiator. Keep this member out of the initiator's memory.
+                identity = await resolve_chat_identity(session)
+                speaker = derive_speaker_id(prepared.scope_ref, identity.user_id)
+                source_time = input_time_context(session, observed_at=item.received_at)
+                reference = register_reply_input(session)
+                contribution = update_user_payload(
+                    {"role": "user", "content": serialize_user_turn(identity.display_name, raw_text)},
+                    lambda data: {
+                        **data, "speaker_id": speaker, "source_time": source_time, "group_contribution": True,
+                        **({"reply_to_ref": reference} if reference else {}),
+                    },
+                )
+                check_budget(contribution)
+                recorder.append(
+                    "group_contribution", role="user", status="applied", model_visible=False,
+                    payload={"steer_sequence": item.sequence, "speaker": identity.display_name,
+                             "speaker_id": speaker, "source_time": source_time, "content": raw_text},
+                )
+                if not await recorder.flush():
+                    raise SteerInputRejected("input_audit_persistence_failed")
+                applied_messages[item.sequence] = contribution
+                return contribution
             inputs.admit_input(session, state=state)
             with image_inputs_scope(inputs):
                 reply_to = await bind_reply_record(session, collect_reply_context(session), warn=warn)
@@ -242,7 +230,10 @@ def bind_steer_inputs(
                     )
                 message: ChatMessage = {"role": "user", "content": current_content}
                 source_time = input_time_context(session, observed_at=item.received_at)
-                message = update_user_payload(message, lambda payload: {**payload, "source_time": source_time})
+                reference = register_reply_input(session)
+                message = update_user_payload(message, lambda payload: {
+                    **payload, "source_time": source_time, **({"reply_to_ref": reference} if reference else {}),
+                })
                 message = update_user_payload(
                     message,
                     lambda payload: attribute_user_payload(
@@ -293,7 +284,7 @@ def bind_steer_inputs(
             clauses = request_clauses(raw_text)
             own_clauses.extend(clauses)
             own_authorized_inputs.append(raw_text)
-            refresh_policy("\n;\n".join(clauses))
+            refresh_policy()
             return message
         except SteerInputRejected as exc:
             await reject(item, exc.reason)

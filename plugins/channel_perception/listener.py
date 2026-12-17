@@ -16,7 +16,8 @@ from arclet.entari.event.base import (
     GuildMemberUpdatedEvent,
 )
 
-from .core import clean_text, display_name, normalize_message, is_prefixed_command
+from utils.channel_text import clean_text, display_name, is_prefixed_command
+from .core import normalize_message
 from .schemas import (
     MessageMutation,
     PerceptionScope,

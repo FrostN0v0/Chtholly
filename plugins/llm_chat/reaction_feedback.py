@@ -5,27 +5,16 @@ from __future__ import annotations
 from typing import Literal, Protocol
 import asyncio
 from weakref import WeakValueDictionary
-from contextlib import suppress, contextmanager
-from contextvars import ContextVar
+from contextlib import suppress
 from dataclasses import field, dataclass
-from collections.abc import Mapping, Callable, Iterator, Awaitable
+from collections.abc import Mapping, Callable, Awaitable
 
 from arclet.entari import Session
 
 from utils.satori_accounts import is_onebot
 
-ReactionStage = Literal[
-    "processing",
-    "thinking",
-    "researching",
-    "creating_media",
-    "recoverable_error",
-    "success",
-    "partial",
-    "failed",
-    "declined",
-]
 TerminalReactionStage = Literal["success", "partial", "failed", "declined"]
+_ReactionStage = Literal["processing"] | TerminalReactionStage
 WarningSink = Callable[[str], object]
 
 
@@ -35,11 +24,7 @@ class ReactionFeedback(Protocol):
     @property
     def terminal(self) -> bool: ...
 
-    async def set_stage(self, stage: ReactionStage) -> None: ...
-
-    async def tool_started(self, tool_name: str) -> None: ...
-
-    async def tool_failed(self) -> None: ...
+    async def start(self) -> None: ...
 
     async def finish(self, stage: TerminalReactionStage) -> None: ...
 
@@ -51,57 +36,13 @@ class ReactionFeedback(Protocol):
 
 
 _REACTION_TIMEOUT_SECONDS = 2.0
-_REACTION_EMOJIS: dict[ReactionStage, str] = {
+_REACTION_EMOJIS: dict[_ReactionStage, str] = {
     "processing": "125",
-    "thinking": "314",
-    "researching": "269",
-    "creating_media": "294",
-    "recoverable_error": "174",
     "success": "124",
     "partial": "27",
     "failed": "123",
     "declined": "284",
 }
-_RESEARCH_TOOLS = frozenset(
-    {
-        "capture_web_reference",
-        "inspect_image",
-        "get_channel_avatar",
-        "find_channel_participants",
-        "list_sessions",
-        "list_tool_executions",
-        "list_web_artifacts",
-        "list_workshop_plugins",
-        "read_workshop_plugin",
-        "read_agent_event",
-        "read_channel_messages",
-        "read_session_handoff",
-        "read_tool_execution",
-        "read_web_page",
-        "read_web_artifact",
-        "screenshot_web_page",
-        "web_search",
-    }
-)
-_MEDIA_TOOLS = frozenset(
-    {
-        "edit_image",
-        "generate_image",
-        "html2pic",
-        "jinja2pic",
-        "list_image_resources",
-        "list_tts_voices",
-        "markdown2pic",
-        "publish_web_preview",
-        "prepare_artifact",
-        "prepare_audio",
-        "prepare_image_ref",
-        "prepare_external_media",
-        "prepare_image",
-        "synthesize_speech",
-        "tag_image",
-    }
-)
 _LLONEBOT_REACTION_BACKENDS: dict[tuple[str, str], bool] = {}
 
 
@@ -135,17 +76,9 @@ class _ReactionOwnership:
 _REACTION_OWNERS: WeakValueDictionary[ReactionTarget, _ReactionOwnership] = WeakValueDictionary()
 
 
-def _tool_stage(tool_name: str) -> ReactionStage:
-    if tool_name in _RESEARCH_TOOLS:
-        return "researching"
-    if tool_name in _MEDIA_TOOLS:
-        return "creating_media"
-    return "thinking"
-
-
 @dataclass(slots=True)
 class MessageReactionFeedback:
-    """Coalesce transient reactions and apply terminal state synchronously."""
+    """Keep one processing reaction until the turn reaches its outcome."""
 
     session: Session
     warn: WarningSink
@@ -156,20 +89,16 @@ class MessageReactionFeedback:
     _terminal: bool = field(default=False, init=False)
     _terminal_applied: bool = field(default=False, init=False)
     _closed: bool = field(default=False, init=False)
-    _pending_stage: ReactionStage | None = field(default=None, init=False)
-    _worker: asyncio.Task[None] | None = field(default=None, init=False)
+    _processing_task: asyncio.Task[None] | None = field(default=None, init=False)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False)
 
-    async def set_stage(self, stage: ReactionStage) -> None:
+    async def start(self) -> None:
         async with self._lock:
-            if self._terminal or self._closed or self._disabled:
+            if self._processing_task is not None or self._terminal or self._closed:
                 return
             self._claim_target_locked()
-            if not self._owns_target():
-                return
-            self._pending_stage = stage
-            self._ensure_worker_locked()
-        # Let the worker start, but never wait for its network/protocol call.
+            self._processing_task = asyncio.create_task(self._apply_stage("processing", terminal=False))
+        # Start the reaction without waiting for the platform.
         await asyncio.sleep(0)
 
     @property
@@ -192,21 +121,14 @@ class MessageReactionFeedback:
     def _owns_target(self) -> bool:
         return self._ownership is not None and self._ownership.owner is self._owner
 
-    async def tool_started(self, tool_name: str) -> None:
-        await self.set_stage(_tool_stage(tool_name))
-
-    async def tool_failed(self) -> None:
-        await self.set_stage("recoverable_error")
-
     async def finish(self, stage: TerminalReactionStage) -> None:
         async with self._lock:
             if self._terminal or self._closed:
                 return
             self._claim_target_locked()
             self._terminal = True
-            self._pending_stage = None
-            worker = self._worker
-        await self._wait_for_worker(worker)
+            task = self._processing_task
+        await self._wait_for_worker(task)
         await self._apply_stage(stage, terminal=True)
         self._terminal_applied = True
 
@@ -216,9 +138,8 @@ class MessageReactionFeedback:
             if self._terminal or self._closed:
                 return
             self._terminal = True
-            self._pending_stage = None
-            worker = self._worker
-        await self._wait_for_worker(worker)
+            task = self._processing_task
+        await self._wait_for_worker(task)
         await self._clear_current(stage="silent")
         self._terminal_applied = True
 
@@ -227,47 +148,13 @@ class MessageReactionFeedback:
             if self._terminal_applied:
                 return
             self._closed = True
-            self._pending_stage = None
-            worker = self._worker
-        await self._cancel_worker(worker)
+            task = self._processing_task
+        await self._cancel_worker(task)
         await self._clear_current(stage="cancelled")
 
     async def aclose(self) -> None:
-        """Cancel the feedback worker and clear an unfinished transient reaction."""
+        """Cancel in-flight processing feedback and clear an unfinished reaction."""
         await self.clear_transient()
-
-    def _ensure_worker_locked(self) -> None:
-        if self._worker is None:
-            self._worker = asyncio.create_task(self._run_worker())
-
-    async def _run_worker(self) -> None:
-        current = asyncio.current_task()
-        try:
-            while True:
-                async with self._lock:
-                    if self._terminal or self._closed or self._pending_stage is None:
-                        return
-                    stage = self._pending_stage
-                    self._pending_stage = None
-                await self._apply_stage(stage, terminal=False)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            async with self._lock:
-                self._disabled = True
-                self._pending_stage = None
-            self.warn(f"message reaction worker failed: {type(exc).__name__}")
-        finally:
-            async with self._lock:
-                if self._worker is current:
-                    self._worker = None
-                    if (
-                        not self._terminal
-                        and not self._closed
-                        and not self._disabled
-                        and self._pending_stage is not None
-                    ):
-                        self._ensure_worker_locked()
 
     async def _wait_for_worker(self, worker: asyncio.Task[None] | None) -> None:
         if worker is None or worker is asyncio.current_task():
@@ -290,7 +177,7 @@ class MessageReactionFeedback:
             worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
 
-    async def _apply_stage(self, stage: ReactionStage, *, terminal: bool) -> None:
+    async def _apply_stage(self, stage: _ReactionStage, *, terminal: bool) -> None:
         ownership = self._ownership
         if ownership is None:
             return
@@ -314,10 +201,6 @@ class MessageReactionFeedback:
                     ownership.emoji = None
                     if not self._owns_target() or self._disabled or self._closed or (not terminal and self._terminal):
                         return
-                    if not terminal and self._pending_stage is not None:
-                        stage = self._pending_stage
-                        self._pending_stage = None
-                        emoji_id = _REACTION_EMOJIS[stage]
 
             if not await self._call(
                 self._create_reaction(emoji_id),
@@ -412,25 +295,6 @@ class MessageReactionFeedback:
             self.warn(f"message reaction {action} failed at {stage}: {type(exc).__name__}")
             return False
         return True
-
-
-_ACTIVE_REACTION_FEEDBACK: ContextVar[ReactionFeedback | None] = ContextVar(
-    "llm_chat_reaction_feedback",
-    default=None,
-)
-
-
-@contextmanager
-def llm_chat_reaction_scope(feedback: ReactionFeedback) -> Iterator[None]:
-    token = _ACTIVE_REACTION_FEEDBACK.set(feedback)
-    try:
-        yield
-    finally:
-        _ACTIVE_REACTION_FEEDBACK.reset(token)
-
-
-def current_reaction_feedback() -> ReactionFeedback | None:
-    return _ACTIVE_REACTION_FEEDBACK.get()
 
 
 async def settle_reaction_update(operation: Awaitable[None]) -> None:

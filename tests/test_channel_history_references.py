@@ -31,6 +31,7 @@ from plugins.llm_chat.channel_message_refs import (
     ChannelMessageReferenceError,
     channel_message_scope,
 )
+from plugins.llm_chat.image_inputs import ImageInputs, image_inputs_scope
 
 
 def _session(*, account="bot-1", channel="group-1") -> Session:
@@ -237,3 +238,54 @@ def test_truncated_history_recomputes_reply_closure_and_hides_locators(local_mod
     assert references.resolve_page(session, page["next_cursor"]) == references.resolve(
         session, page["messages"][0]["message_ref"]
     )
+
+
+@pytest.mark.asyncio
+async def test_channel_tool_reads_native_quote_and_rechecks_withdrawal(perception_store, local_modules, monkeypatch):
+    scope = _scope()
+    body = "早先引用的消息"
+    await _record(scope, "native-quote", [Text(body)])
+    service = service_module.ChannelPerceptionService(ChannelPerceptionConfig())
+    session = _session()
+    cast(SimpleNamespace, session).event = SimpleNamespace(guild=SimpleNamespace(id=scope.guild_id))
+    cast(SimpleNamespace, session).quote = SimpleNamespace(id="native-quote")
+    module = local_modules.history_tools
+    monkeypatch.setattr(module, "register_tool", lambda _dispatcher, function: function)
+    read = module.register_read_channel_messages(None, lambda: service)
+    with channel_message_scope(ChannelMessageReferences()):
+        result = json.loads(await read(quoted=True, session=session))
+        assert result["messages"][0]["content"] == body
+        assert result["next_cursor"] == ""
+        ref = result["messages"][0]["message_ref"]
+        with pytest.raises(ChannelMessageReferenceError):
+            await read(message_ref="native-quote", session=session)
+        await message_store_module.store_observation(
+            MessageMutation("message_delete", scope, "native-quote", None, datetime.utcnow()),
+            ChannelPerceptionConfig(),
+        )
+        for selector in ({"quoted": True}, {"message_ref": ref}):
+            result = json.loads(await read(session=session, **selector))
+            assert result["messages"] == []
+            assert result["unavailable"] == "message_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_history_page_can_expose_more_than_twelve_images(local_modules, monkeypatch):
+    session = _session()
+
+    async def recent_messages(_session, **_paging):
+        return [{"cursor": "18", "content": "Gallery", "image_count": 15}], ""
+
+    module = local_modules.history_tools
+    monkeypatch.setattr(module, "register_tool", lambda _dispatcher, function: function)
+    read = module.register_read_channel_messages(None, lambda: SimpleNamespace(recent_messages=recent_messages))
+    inputs = ImageInputs()
+    try:
+        with channel_message_scope(ChannelMessageReferences()), image_inputs_scope(inputs):
+            result = json.loads(await read(session=session))
+            assert len({image["image_ref"] for image in result["messages"][0]["images"]}) == 15
+            text = json.loads(await read(include_images=False, session=session))
+            assert text["messages"][0]["image_count"] == 15
+            assert "images" not in text["messages"][0]
+    finally:
+        await inputs.aclose()

@@ -34,25 +34,19 @@ def register_prepare_merged_forward(
             messages (list[str]): Ordered visible plain-text nodes without internal control markers.
         """
 
-        state = require_llm_chat_delivery()
+        require_llm_chat_delivery()
         if not is_onebot(session.account):
             raise DeliveryError("merged forwards are unavailable on this platform")
         if type(messages) is not list or not messages:
             raise DeliveryError("messages must be a non-empty list of strings")
-        if len(messages) > state.limits.max_forward_nodes:
-            raise DeliveryError("merged forward exceeds the node limit")
 
         normalized_messages: list[str] = []
         for message in messages:
             text = clean_delivery_fragment(message, field="messages")
             if not has_meaningful_text(text):
                 raise DeliveryError("merged forward nodes must contain meaningful text")
-            if len(text) > state.limits.max_forward_chars_per_node:
-                raise DeliveryError("merged forward exceeds the per-node character limit")
             normalized_messages.append(text)
         history_marker = "\n\n".join(normalized_messages)
-        if len(history_marker) > state.limits.max_total_text_chars:
-            raise DeliveryError("merged forward exceeds the total character limit")
 
         # Unattributed native nodes use the transport's authenticated bot author.
         forward = Message(

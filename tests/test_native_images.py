@@ -197,10 +197,7 @@ async def test_native_output_requires_tool_enabled_confirmation(
     await turn.persist_delivered_text()
 
     assert len(requests) == 2
-    assert requests[1]["parallel_tool_calls"] is False
-    assert all(item["timeout"] == (12.5 if user_text == "hello" else 45.0) for item in requests)
-    if user_text != "hello":
-        assert all(item["max_retries"] == 0 for item in requests)
+    assert [item["timeout"] for item in requests] == [12.5 if user_text == "hello" else 45.0, 45.0]
     assert generation.response_content(response) == "[END_OF_RESPONSE]"
     assert len(session.sent) == 1
     assert state.confirmed_media_deliveries == 1

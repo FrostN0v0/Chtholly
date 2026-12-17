@@ -16,17 +16,16 @@ from arclet.entari.event.api import SendResponse
 
 from utils.group_delivery_core import DeliveryQueue
 
-from .steering import check_steer_boundary
+from .guardrails import guardrail_turn, review_group_delivery
 from .core.delivery import (
     DEFAULT_DELIVERY_LIMITS,
-    DeliveryError,
     DeliveryState,
-    mark_delivery_attempt,
-    mark_delivery_success,
     normalize_delivery_delay,
     delivery_interval_seconds,
 )
+from .reply_record import group_reply_is_shared
 from .reply_payload import quote_request, supports_reply
+from .transport import send_prepared_transport
 
 _ChannelKey = tuple[str, str, str]
 _IDLE_CHANNEL_SECONDS = 8.0
@@ -151,13 +150,13 @@ async def send_group_delivery(
     texts: Sequence[str] = (),
     media: bool | int = False,
     text_message: bool | None = None,
-    before_start: Callable[[], None] | None = None,
+    before_start: Callable[[], Awaitable[None] | None] | None = None,
+    reply_to_id: str | None = None,
 ) -> bool:
     """Schedule prepared content only; preserve the caller's audit and authorization context."""
     turn = _turn_for(session)
     if turn is None:
         return False
-    content = MessageChain(payload) if isinstance(payload, str) else payload
     limits = state.limits if state is not None else DEFAULT_DELIVERY_LIMITS
     interval = delivery_interval_seconds(limits, normalize_delivery_delay(delay_seconds))
     now = turn.runtime.clock()
@@ -171,49 +170,28 @@ async def send_group_delivery(
     turn.sends.add(task)
     turn.channel.sends.add(task)
     try:
-        async with turn.channel.queue.slot(turn.token, not_before=not_before, interval=interval) as permit:
+        async with (
+            review_group_delivery(session, payload, texts, state, text_message=text_message) as review,
+            turn.channel.queue.slot(turn.token, not_before=not_before, interval=interval) as permit,
+        ):
             if turn.closed or turn.runtime.closed:
                 raise asyncio.CancelledError
+            content = review.content if review is not None else MessageChain(payload) if isinstance(payload, str) else payload
             quotable = supports_reply(content, session.account)
-            automatic = not turn.scheduled_reminder
-            quoted = automatic and quotable and bool(turn.message_id) and (permit.reply or turn.pending_attribution)
-            outgoing = quote_request(content, turn.message_id) if quoted else content
-            started = False
-            confirmed = False
-
-            def acknowledge() -> None:
-                nonlocal confirmed
-                confirmed = True
-                if state is not None:
-                    mark_delivery_success(state, texts, media=media, text_message=text_message)
-
-            async def native_send():
-                nonlocal started
-                check_steer_boundary()
-                if before_start is not None:
-                    before_start()
-                started = True
-                return await session.send(outgoing)
-
-            async def transmit():
-                token = _SENDING.set(turn)
-                try:
-                    from .transport import send_turn_transport
-
-                    return await send_turn_transport(native_send, on_confirmed=acknowledge)
-                finally:
-                    _SENDING.reset(token)
-
+            automatic = not turn.scheduled_reminder and not group_reply_is_shared(session)
+            if reply_to_id is None and automatic and quotable and (permit.reply or turn.pending_attribution):
+                reply_to_id = turn.message_id
+            outgoing = quote_request(content, reply_to_id) if reply_to_id else content
+            token = _SENDING.set(turn)
             try:
-                receipts = await asyncio.wait_for(transmit(), timeout=turn.runtime.transport_timeout)
-                if not receipts:
-                    raise DeliveryError("Transport returned no confirmed delivery receipt")
-            except BaseException:
-                if started and not confirmed and state is not None:
-                    mark_delivery_attempt(state)
-                raise
+                await send_prepared_transport(
+                    session, outgoing, state, texts=texts, media=media, text_message=text_message,
+                    before_start=before_start, timeout=turn.runtime.transport_timeout, review=review,
+                )
+            finally:
+                _SENDING.reset(token)
             turn.last_send = turn.runtime.clock()
-            if quoted:
+            if reply_to_id:
                 turn.pending_attribution = False
             elif automatic and not quotable and permit.reply:
                 turn.pending_attribution = True
@@ -222,6 +200,24 @@ async def send_group_delivery(
         turn.sends.discard(task)
         turn.channel.sends.discard(task)
         turn.runtime.release(turn.key, turn.channel)
+
+
+async def send_guarded_group_output(
+    session: Session, payload: str | MessageChain, *,
+    before_start: Callable[[], Awaitable[None]] | None = None,
+) -> bool:
+    """Send an authorized background message in its real group without quoting an inbound trigger."""
+    channel = session.event.channel
+    if channel is None or channel.type == ChannelType.DIRECT:
+        return False
+    async with guardrail_turn(session) as admitted:
+        if not admitted:
+            return False
+        with group_delivery_scope(session, scheduled_reminder=True):
+            from .tools._delivery import send_with_delivery
+
+            await send_with_delivery(session, payload, None, before_start=before_start)
+        return True
 
 
 def install_group_delivery(

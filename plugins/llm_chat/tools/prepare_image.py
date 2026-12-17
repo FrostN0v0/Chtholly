@@ -142,7 +142,7 @@ def register_prepare_image(
                 raise DeliveryError("Registered image file is unreadable, invalid, or too large") from None
             prepared.append((row, image, len(data)))
 
-        ensure_media_capacity(len(prepared), byte_count=sum(size for _, _, size in prepared))
+        ensure_media_capacity(sum(size for _, _, size in prepared))
         entries: list[JSONType] = []
         for row, image, byte_count in prepared:
 

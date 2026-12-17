@@ -19,13 +19,16 @@ from arclet.entari import Session
 from .core.image_origin import ImageOrigin
 from .core.types import JSONType
 from .core.delivery import DeliveryRejected, require_llm_chat_delivery
+from .image_inputs import ImageInputError, current_image_inputs
 from .core.tool_trace import record_tool_evidence, current_tool_execution_ref
-from .core.media_delivery import ImageProvenance, current_media_requirements
+from .core.media_delivery import MediaKind, ImageProvenance, MediaDeliveryRequirements, current_media_requirements
 
 _Callback = Callable[[], Awaitable[None]]
 _MAX_ITEM_BYTES = 10 * 1024 * 1024
 _MAX_PREPARED_BYTES = 60 * 1024 * 1024
-_KINDS = {"img": "image", "image": "image", "audio": "audio", "video": "video", "file": "file", "message": "message"}
+_KINDS: dict[str, MediaKind] = {
+    "img": "image", "image": "image", "audio": "audio", "video": "video", "file": "file", "message": "message",
+}
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -42,6 +45,7 @@ class PreparedMedia:
     on_confirm: _Callback | None = None
     consumed: bool = False
     confirmed: bool = False
+    receipt_recorded: bool = False
     image_ref: str = ""
     resource_ref: str = ""
     content_digest: str = ""
@@ -50,7 +54,7 @@ class PreparedMedia:
     image_source: str = ""
 
     @property
-    def kind(self) -> str:
+    def kind(self) -> MediaKind:
         return _KINDS[self.element.tag]
 
     def describe(self) -> dict[str, JSONType]:
@@ -167,7 +171,7 @@ def prepare_media(
         raise DeliveryRejected("Prepared media exceeds the size limit")
     if element.tag != "message" and byte_count == 0:
         raise DeliveryRejected("Prepared media is empty")
-    ensure_media_capacity(1, byte_count=byte_count)
+    ensure_media_capacity(byte_count)
     ref = f"media_{token_hex(16)}"
     if isinstance(element, Image):
         from .agent_context import current_agent_access, current_agent_access_is_live
@@ -199,13 +203,8 @@ def prepare_media(
     return item.describe()
 
 
-def ensure_media_capacity(count: int, *, byte_count: int) -> None:
+def ensure_media_capacity(byte_count: int) -> None:
     state = _state()
-    delivery = require_llm_chat_delivery()
-    if type(count) is not int or count < 1 or type(byte_count) is not int or byte_count < 0:
-        raise DeliveryRejected("Invalid prepared media batch")
-    if len(state.entries) + delivery.media_messages + count > delivery.limits.max_media_messages:
-        raise DeliveryRejected("Prepared media exceeds the remaining media budget")
     if state.byte_count + byte_count > _MAX_PREPARED_BYTES:
         raise DeliveryRejected("Prepared media exceeds the generation memory limit")
 
@@ -225,6 +224,26 @@ def resolve_media(session: Session, refs: Sequence[str]) -> tuple[PreparedMedia,
     return tuple(resolved)
 
 
+async def validate_media_delivery(session: Session, items: Sequence[PreparedMedia]) -> None:
+    requirements = current_media_requirements()
+    if requirements is None or not any(item.kind == "image" for item in items):
+        return
+    inputs = current_image_inputs()
+    if inputs is not None and requirements.intent.requires_provenance:
+        try:
+            await inputs.bind_media_requirements(session)
+            if "image" in requirements.missing_kinds and requirements.intent.requires_source_edit:
+                for item in items:
+                    if item.kind == "image" and item.provenance is not None and item.provenance.source_image_ref:
+                        await inputs.bind_media_requirements(session, edit_ref=item.provenance.source_image_ref)
+        except ImageInputError as exc:
+            raise DeliveryRejected(str(exc)) from None
+    if "image" in requirements.missing_kinds and any(
+        item.kind == "image" and not requirements.accepts(item.provenance) for item in items
+    ):
+        raise DeliveryRejected("The requested image must use the actual source and visual references; do not send a substitute")
+
+
 def consume_media(items: Sequence[PreparedMedia]) -> None:
     state = _state()
     unique = {item.ref: item for item in items}
@@ -236,6 +255,17 @@ def consume_media(items: Sequence[PreparedMedia]) -> None:
         state.byte_count -= item.byte_count
 
 
+def record_media_receipt(items: Sequence[PreparedMedia]) -> None:
+    """Retain confirmation before any post-send bookkeeping can raise."""
+    requirements = current_media_requirements()
+    if requirements is None:
+        return
+    for item in items:
+        if not item.receipt_recorded:
+            item.receipt_recorded = True
+            requirements.receipts.append((item.kind, item.provenance))
+
+
 async def confirm_media(items: Sequence[PreparedMedia]) -> None:
     for item in {item.ref: item for item in items}.values():
         if item.confirmed:
@@ -243,9 +273,6 @@ async def confirm_media(items: Sequence[PreparedMedia]) -> None:
         if not item.consumed:
             raise DeliveryRejected("Cannot confirm media before its send attempt")
         item.confirmed = True
-        requirements = current_media_requirements()
-        if requirements is not None and requirements.accepts(item.provenance):
-            requirements.confirmed = True
         record_tool_evidence(
             {
                 "prepared_media": [
@@ -271,6 +298,14 @@ async def confirm_media(items: Sequence[PreparedMedia]) -> None:
 
 def list_prepared_media() -> list[dict[str, JSONType]]:
     return [item.describe() for item in _state().entries.values()]
+
+
+def pending_requested_media(requirements: MediaDeliveryRequirements) -> list[dict[str, JSONType]]:
+    missing = requirements.missing_kinds
+    return [
+        item.describe() for item in _state().entries.values()
+        if item.kind in missing and (item.kind != "image" or requirements.accepts(item.provenance))
+    ]
 
 
 def _content_identity(element: Element, byte_count: int) -> str:

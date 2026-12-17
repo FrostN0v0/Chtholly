@@ -96,3 +96,10 @@ class MessageView(TypedDict):
     reply_to_cursor: str
     reply_to_status: str
     mentions: list[dict[str, object]] | None
+
+
+class MessageImageState(TypedDict):
+    native_message_id: str
+    revision: int
+    content: str
+    image_count: int

@@ -13,6 +13,9 @@ from entari_plugin_database import get_session
 
 from .models import AgentTurn, ChatScope, AgentEvent, ContextAnchor, ContextSession
 from .activity_changes import record_turn_change
+from .core.user_turns import SpeakerRelation, derive_speaker_id, describe_speaker_relation
+from .conversation_journal.models import JournalMessage, JournalReceiptBinding, JournalMessageVersion, JournalTurnSource
+from .conversation_journal.store import journal_ready
 from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 
 _DISPLAY_NAME_CACHE: dict[tuple[str, str, str], str] = {}
@@ -254,6 +257,182 @@ async def get_session_by_ref(session_ref: str, *, purpose: str = "chat") -> Cont
         ).scalar_one_or_none()
 
 
+@dataclass(frozen=True, slots=True)
+class QuotedContextMessage:
+    turn_ref: str
+    role: str
+    speaker: str
+    text: str
+    addressed_to: SpeakerRelation | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class QuotedContext:
+    session_ref: str
+    addressed_to: SpeakerRelation
+    messages: list[QuotedContextMessage]
+
+
+async def known_bot_reply(db, scope: ChatScope, native_id: str) -> bool:
+    if not journal_ready():
+        return False
+    return bool(await db.scalar(select(JournalReceiptBinding.id).where(
+        JournalReceiptBinding.scope_id == scope.id,
+        JournalReceiptBinding.native_message_id == native_id,
+    ).limit(1)))
+
+
+async def native_input_current(db, scope_id: int, native_id: str) -> bool:
+    """Reject a native input revoked before this process could start watching it."""
+    if not native_id or not journal_ready():
+        return True
+    revoked = await db.scalar(select(JournalMessageVersion.id).join(
+        JournalMessage, and_(JournalMessage.id == JournalMessageVersion.message_id,
+                             JournalMessage.version == JournalMessageVersion.version),
+    ).where(
+        JournalMessage.scope_id == scope_id,
+        JournalMessage.native_message_id == native_id,
+        or_(JournalMessageVersion.deleted.is_(True), JournalMessageVersion.edited.is_(True)),
+    ))
+    return revoked is None
+
+
+def _quoted_speech(scope_id: int, persona_hash: str, *columns):
+    return (
+        select(*columns)
+        .select_from(JournalTurnSource)
+        .join(AgentEvent, and_(AgentEvent.id == JournalTurnSource.event_id, AgentEvent.turn_id == JournalTurnSource.turn_id))
+        .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+        .join(ContextSession, and_(ContextSession.id == AgentTurn.session_id,
+                                  ContextSession.id == JournalTurnSource.session_id))
+        .join(JournalMessage, JournalMessage.id == JournalTurnSource.message_id)
+        .join(JournalMessageVersion, and_(JournalMessageVersion.message_id == JournalMessage.id,
+                                        JournalMessageVersion.id == JournalTurnSource.version_id,
+                                        JournalMessageVersion.version == JournalMessage.version))
+        .where(
+            ContextSession.scope_id == scope_id,
+            ContextSession.purpose == "chat",
+            ContextSession.persona_hash == persona_hash,
+            or_(ContextSession.status == "active", and_(ContextSession.status == "closed",
+                ContextSession.close_reason.in_(("idle", "turn_limit", "runtime_change", "context_budget")))),
+            AgentTurn.trigger_kind == "message",
+            AgentTurn.status.in_(("completed", "partial")),
+            JournalMessage.scope_id == scope_id,
+            JournalMessageVersion.deleted.is_(False),
+            JournalMessageVersion.edited.is_(False),
+            JournalMessageVersion.no_save.is_(False),
+        )
+    )
+
+
+def _confirmed_quoted_replies(speech, account_id: str):
+    return speech.join(JournalReceiptBinding, and_(
+        JournalReceiptBinding.scope_id == JournalMessage.scope_id,
+        JournalReceiptBinding.session_id == ContextSession.id,
+        JournalReceiptBinding.turn_id == AgentTurn.id,
+        JournalReceiptBinding.event_id == AgentEvent.id,
+        JournalReceiptBinding.native_message_id == JournalMessage.native_message_id,
+        JournalReceiptBinding.fingerprint == JournalMessageVersion.fingerprint,
+    )).where(
+        JournalTurnSource.relation == "delivery",
+        JournalMessage.direction == "outgoing",
+        JournalMessage.speaker_id == account_id,
+        AgentEvent.event_type == "message_delivery",
+        AgentEvent.status == "confirmed",
+        AgentEvent.effect == "confirmed",
+        AgentEvent.model_visible.is_(False),
+    )
+
+
+async def readable_quoted_version(session: Session, scope_id: int, native_id: str, *, persona_hash: str) -> int | None:
+    """Authorize a live quote read, including receipts that lack the message body."""
+    if not journal_ready():
+        return None
+    outgoing = _confirmed_quoted_replies(
+        _quoted_speech(scope_id, persona_hash, JournalMessageVersion.id), session.account.self_id,
+    )
+    async with get_session() as db:
+        versions = (await db.scalars(outgoing.join(ChatScope, ChatScope.id == JournalMessage.scope_id).where(
+            ChatScope.platform == session.account.platform,
+            ChatScope.account_id == session.account.self_id,
+            ChatScope.channel_id == session.channel.id,
+            JournalMessage.native_message_id == native_id,
+        ).limit(2))).all()
+    return versions[0] if len(versions) == 1 else None
+
+
+async def load_quoted_context(
+    scope: ChatScope, native_id: str, *, user_id: str, platform_user_id: str, persona_hash: str, max_chars: int,
+) -> QuotedContext | None:
+    """Project only currently readable native speech through the exact receipt, not the latest turn."""
+    if not journal_ready():
+        return None
+    speech = _quoted_speech(
+        scope.id, persona_hash, AgentEvent.sequence.label("event_sequence"), AgentTurn.sequence.label("turn_sequence"),
+        AgentTurn.turn_ref, ContextSession.id.label("session_id"), ContextSession.session_ref,
+        AgentTurn.user_id.label("turn_user_id"), AgentTurn.user_name.label("turn_user_name"),
+        JournalMessage.id.label("message_id"), JournalMessage.speaker_name, JournalMessageVersion.content_available,
+        func.substr(JournalMessageVersion.content, 1, max_chars).label("text"),
+    )
+    outgoing = _confirmed_quoted_replies(speech, scope.account_id)
+    async with get_session() as db:
+        matches = (await db.execute(outgoing.where(JournalMessage.native_message_id == native_id).limit(2))).all()
+        if len(matches) != 1:
+            return None
+        target = matches[0]
+        fresh_from = select(func.max(AgentTurn.sequence)).where(
+            AgentTurn.session_id == target.session_id,
+            AgentTurn.sequence <= target.turn_sequence,
+            AgentTurn.fresh_context.is_(True),
+        ).correlate(None).scalar_subquery()
+        before_target = (
+            ContextSession.id == target.session_id,
+            AgentTurn.sequence >= func.coalesce(fresh_from, 0),
+            tuple_(AgentTurn.sequence, AgentEvent.sequence) < (target.turn_sequence, target.event_sequence),
+            JournalMessageVersion.content_available.is_(True),
+        )
+        # A public receipt can be quoted by another member. The original request can only be
+        # carried back to its own author; a visible bot answer does not transfer private work.
+        own_inputs = speech.where(
+            *before_target,
+            AgentTurn.user_id == user_id,
+            JournalTurnSource.relation == "input",
+            JournalMessage.direction == "incoming",
+            JournalMessage.speaker_id == platform_user_id,
+            AgentEvent.event_type == "user_input",
+            AgentEvent.model_visible.is_(True),
+        )
+        earlier_replies = outgoing.where(*before_target)
+        order = (AgentTurn.sequence.desc(), AgentEvent.sequence.desc(), JournalMessage.id.desc())
+        rows = [
+            *((row, "user") for row in (await db.execute(own_inputs.order_by(*order).limit(32))).all()),
+            *((row, "assistant") for row in (await db.execute(earlier_replies.order_by(*order).limit(32))).all()),
+            (target, "assistant"),
+        ]
+    rows.sort(key=lambda item: (item[0].turn_sequence, item[0].event_sequence, item[0].message_id))
+    current_speaker_id = derive_speaker_id(scope.scope_ref, user_id)
+
+    def addressee(row) -> SpeakerRelation:
+        return describe_speaker_relation(
+            row.turn_user_name,
+            current_speaker_id if row.turn_user_id == user_id else derive_speaker_id(scope.scope_ref, row.turn_user_id),
+            current_speaker_id,
+        )
+
+    addressed_to = addressee(target)
+    messages = [
+        QuotedContextMessage(
+            row.turn_ref,
+            role,
+            row.speaker_name if role == "user" else "bot",
+            row.text,
+            (addressed_to if row is target else addressee(row)) if role == "assistant" else None,
+        )
+        for row, role in rows if row.content_available and row.text
+    ]
+    return QuotedContext(target.session_ref, addressed_to, messages)
+
+
 async def _next_session_sequence(db, scope_id: int) -> int:
     current = await db.scalar(select(func.max(ContextSession.sequence)).where(ContextSession.scope_id == scope_id))
     return int(current or 0) + 1
@@ -428,7 +607,7 @@ async def list_scopes(*, limit: int = 100) -> list[ChatScope]:
 
 
 async def load_scope_anchors(
-    scope_id: int, *, model_visible_only: bool = False
+    scope_id: int, *, model_visible_only: bool = False, user_id: str | None = None,
 ) -> list[tuple[ContextAnchor, AgentEvent]]:
     statement = (
         select(ContextAnchor, AgentEvent)
@@ -442,11 +621,15 @@ async def load_scope_anchors(
             .join(ContextSession, ContextSession.id == AgentTurn.session_id)
             .where(ContextSession.scope_id == scope_id, ContextSession.status != "sealed", model_history_filter())
         )
+        if user_id is not None:
+            statement = statement.where(or_(AgentTurn.user_id == user_id, ContextAnchor.created_by_user_id == "webui"))
     async with get_session() as db:
         return [(anchor, event) for anchor, event in (await db.execute(statement)).all()]
 
 
-async def load_model_handoff(context_session: ContextSession, *, session_factory=None) -> dict[str, object]:
+async def load_model_handoff(
+    context_session: ContextSession, *, session_factory=None, user_id: str | None = None,
+) -> dict[str, object]:
     """Do not expose old summaries that cite retired or private archive events."""
     if context_session.purpose not in _TURN_TRIGGERS or context_session.status == "sealed":
         return {}
@@ -489,14 +672,26 @@ async def load_model_handoff(context_session: ContextSession, *, session_factory
                 ),
             ).exists()
         )
+        if user_id is not None:
+            # A freeform summary may incorporate any model-visible work from its predecessor.
+            blocked.append(
+                select(AgentEvent.id)
+                .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
+                .join(ContextSession, ContextSession.id == AgentTurn.session_id)
+                .where(ContextSession.id == previous_id, AgentTurn.user_id != user_id, model_history_filter())
+                .exists()
+            )
     if refs:
+        forbidden = [ContextSession.status == "sealed", ~model_history_filter()]
+        if user_id is not None:
+            forbidden.extend((ContextSession.scope_id != context_session.scope_id, AgentTurn.user_id != user_id))
         blocked.append(
             select(AgentEvent.id)
             .join(AgentTurn, AgentTurn.id == AgentEvent.turn_id)
             .join(ContextSession, ContextSession.id == AgentTurn.session_id)
             .where(
                 AgentEvent.event_ref.in_(refs),
-                or_(ContextSession.status == "sealed", ~model_history_filter()),
+                or_(*forbidden),
             ).exists()
         )
     if blocked:

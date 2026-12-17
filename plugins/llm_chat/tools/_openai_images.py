@@ -15,6 +15,7 @@ import httpx
 from openai import AsyncOpenAI
 
 from ..core.image_options import validate_image_options
+from ..guardrails import guarded_model_call
 
 _ALLOWED_OPTIONS: Final[frozenset[str]] = frozenset(
     {
@@ -245,9 +246,10 @@ async def _invoke(operation: str, options: Mapping[str, object]) -> object:
         )
         # New image options can precede SDK type declarations; validation stays
         # strict above and dynamic typing is limited to the SDK invocation.
-        if operation == "generate":
-            return await client.images.generate(**cast(dict[str, Any], call))
-        return await client.images.edit(**cast(dict[str, Any], call))
+        request = client.images.generate if operation == "generate" else client.images.edit
+        return await guarded_model_call(
+            lambda: request(**cast(dict[str, Any], call)), usage=lambda response: getattr(response, "usage", None),
+        )
     finally:
         if owned_http_client:
             await http_client.aclose()

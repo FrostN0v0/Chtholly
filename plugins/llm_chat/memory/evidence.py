@@ -14,6 +14,7 @@ from ..canonical_identity import resolve_canonical_owner
 from ..participant_evidence import eligible_member_inputs, member_input_events, member_input_text
 from ..core.media import sanitize_assistant_history
 from ..core.types import JSONType
+from ..group_knowledge.privacy import bind_personal_inputs, managed_turns
 from ..models import AgentTurn, ChatScope, ContextSession, RelationshipEvidence
 from .audit import create_extraction_event, utc_text
 from .models import MemoryEvidence
@@ -103,6 +104,11 @@ async def enqueue_memory_evidence(
             for event in events if event.event_type == "user_input"
         )
         captured_inputs = await capture_member_inputs(db, turn, events, subject, owner)
+        managed = (await managed_turns(db, [turn_id])).get(turn_id)
+        if managed is not None:
+            captured_inputs = await bind_personal_inputs(db, managed, subject, captured_inputs)
+            if not captured_inputs:
+                return False
         inputs = [str(item["text"]) for item in captured_inputs]
         if not inputs:
             if turn.trigger_kind == "message" and subject_user_id is None and not host_attributed:
@@ -123,15 +129,21 @@ async def enqueue_memory_evidence(
         expected = {"silent": {"silent"}, "declined": {"declined"}, "completed": {"automatic", "delivered"}}
         if decision.get("outcome") not in expected[turn.status] or (turn.status == "silent") != (confirmed == 0):
             raise ValueError("Response decision does not match the finalized delivery outcome")
+        if confirmed:
+            for item in captured_inputs:
+                timing = item["time_evidence"]
+                if isinstance(timing, Mapping) and timing.get("source_fingerprint"):
+                    item["relationship_eligible"] = True
         episode: dict[str, JSONType] = {
             "turn_id": turn_id,
             "subject_user_id": subject,
-            "user": "\n\n".join(inputs),
-            "assistant": sanitize_assistant_history(turn.final_text) if turn.final_text else "",
+            # Pilot evidence hydrates from its checked source at claim time.
+            "user": "\n\n".join(inputs) if managed is None else "",
+            "assistant": sanitize_assistant_history(turn.final_text) if turn.final_text and managed is None else "",
             "outcome": turn.status,
             "delivered_media": media,
             "turn_created_at": utc_text(turn.created_at),
-            "inputs": captured_inputs,
+            "inputs": captured_inputs if managed is None else [{**item, "text": ""} for item in captured_inputs],
         }
         now = datetime.utcnow()
         try:

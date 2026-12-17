@@ -9,7 +9,10 @@ from collections.abc import Sequence
 
 from arclet.entari.logger import log
 from entari_plugin_database import select, get_session
+from sqlalchemy import text
 
+from ..group_knowledge.privacy import hidden_personal_keys
+from ..group_knowledge.store import GroupScope
 from ..models import UserMemory, UserProfileFact
 from .embedding import embed_text
 from .config_types import LLMChatConfigLike
@@ -115,6 +118,8 @@ async def load_evaluator_profile_facts(
                 )
             ).scalars()
         )
+        hidden = await hidden_personal_keys(session, channel_id, [("profile", row.id) for row in rows])
+        rows = [row for row in rows if ("profile", row.id) not in hidden]
         provenance = await read_provenance(session, [("profile", row.id) for row in rows])
     grouped = group_profile_facts(_profile_candidates(rows, provenance), min_similarity=config.memory.profile_alias_similarity)
     return _evaluator_facts(config, grouped)
@@ -125,6 +130,7 @@ async def load_memory_context(
     user_id: str,
     channel_id: str,
     query: str,
+    *, group_scope: GroupScope | None = None,
 ) -> MemoryContext:
     """Load separate chat and evaluator views without mutating stored rows."""
     if not config.memory.enabled:
@@ -134,37 +140,29 @@ async def load_memory_context(
             relevant_memories=[],
             retrieval={"enabled": False},
         )
+    pilot = getattr(config, "group_knowledge", None)
+    if pilot is not None and not pilot.enabled:
+        group_scope = None
 
+    profiles = select(UserProfileFact).where(UserProfileFact.user_id == user_id, UserProfileFact.channel_id == channel_id)
+    memories = select(UserMemory).where(UserMemory.user_id == user_id, UserMemory.channel_id == channel_id)
     async with get_session() as session:
-        profile_rows = (
-            (
-                await session.execute(
-                    select(UserProfileFact).where(
-                        UserProfileFact.user_id == user_id,
-                        UserProfileFact.channel_id == channel_id,
-                    )
-                )
-            )
-            .scalars()
-            .all()
+        present = (await session.execute(select(profiles.exists(), memories.exists()))).one()
+    query_embedding = await _load_query_embedding(config, query) if any(present) else None
+    async with get_session() as session:
+        if session.get_bind().dialect.name == "sqlite":
+            await session.execute(text("BEGIN"))
+        profile_rows = (await session.scalars(profiles)).all()
+        memory_rows = (await session.scalars(memories)).all()
+        hidden = await hidden_personal_keys(
+            session, channel_id, [("profile", row.id) for row in profile_rows] + [("memory", row.id) for row in memory_rows],
+            scope=group_scope,
         )
-        memory_rows = (
-            (
-                await session.execute(
-                    select(UserMemory).where(
-                        UserMemory.user_id == user_id,
-                        UserMemory.channel_id == channel_id,
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
+        profile_rows = [row for row in profile_rows if ("profile", row.id) not in hidden]
+        memory_rows = [row for row in memory_rows if ("memory", row.id) not in hidden]
         provenance = await read_provenance(
             session, [("profile", row.id) for row in profile_rows] + [("memory", row.id) for row in memory_rows],
         )
-
-    query_embedding = await _load_query_embedding(config, query) if profile_rows or memory_rows else None
 
     profile_candidates = _profile_candidates(profile_rows, provenance)
     grouped_facts = group_profile_facts(

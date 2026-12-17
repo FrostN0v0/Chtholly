@@ -26,13 +26,13 @@ async def migrate_product_state(db: AsyncSession, *, now: datetime, default_pers
     """The caller owns the transaction and serializes startup against live writers."""
 
     marker = await db.get(MigrationState, MIGRATION_KEY)
-    if marker is not None:
-        if marker.status != "completed":
-            raise RuntimeError("Product state migration has an incomplete marker")
-        return False
+    if marker is not None and marker.status != "completed":
+        raise RuntimeError("Product state migration has an incomplete marker")
     moment = now.replace(tzinfo=UTC) if now.tzinfo is None else now.astimezone(UTC)
     stored_at = moment.replace(tzinfo=None)
     scopes = await migrate_scope_policies(db, now=stored_at, default_persona=default_persona)
+    if marker is not None:
+        return bool(scopes)
     evidence = await migrate_memory_evidence(db, stored_at)
     db.add(
         MigrationState(

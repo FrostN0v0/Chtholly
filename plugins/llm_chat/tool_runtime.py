@@ -27,7 +27,10 @@ from utils.path import AUDIO_DIR, IMAGE_DIR
 from .config import LLMChatConfig
 from .vision import VISION_DESCRIBE_TIMEOUT, vision_completion
 from .tools.ask import register_ask_tool
-from .tools.web import register_web_access_tools
+from .content import register_content_tools
+from .group_knowledge import register_group_knowledge_tools
+from .qq_ops import register_qq_tools
+from .workspaces import register_workspace_tools
 from .core.types import JSONType
 from .image_tags import pick_image
 from .meme_store import import_meme_snapshot
@@ -36,7 +39,6 @@ from .tools._tts import TTSServiceLike
 from .core.delivery import (
     DeliveryError as DeliveryError,
     DeliveryState as DeliveryState,
-    reserve_media_message as reserve_media_message,
 )
 from .tools.support import audio_mime_type
 from .prepared_media import list_prepared_media as _list_prepared_media
@@ -50,11 +52,12 @@ from .tools.tag_image import TagImageToolContext, register_tag_image, cancel_pen
 from .tools._rendering import RenderToolContext
 from .tools.edit_image import ImageEditToolContext, register_edit_image
 from .core.image_source import raw_to_image_data_url
-from .tools.call_plugin import CommandToolContext, register_call_plugin
+from .tools.call_plugin import register_call_plugin
 from .tools.list_capabilities import register_list_capabilities
 from .tools.finish_turn import register_finish_turn
 from .tools.pin_context import register_pin_context
 from .tools.markdown2pic import register_markdown2pic
+from .tools.render_mermaid import register_render_mermaid
 from .tools._registration import register_tool, create_tool_dispatcher
 from .tools.inspect_image import register_inspect_image
 from .tools.list_sessions import register_list_sessions
@@ -185,10 +188,14 @@ def _get_browser_service() -> PlaywrightService:
     return cast(PlaywrightService, Launart.current().get_component("web.render/playwright"))
 
 
+if config.tools.mermaid_enabled:
+    render_mermaid = register_render_mermaid(tools, _get_browser_service, _LOGGER.warning)
+
+
 async def _describe_web_reference(data: bytes, purpose: str) -> ReferenceInspection:
     data_url = raw_to_image_data_url(data)
     if data_url is None:
-        return ReferenceInspection(False, "")
+        return ReferenceInspection(None, "")
     raw = await vision_completion(
         config,
         data_url,
@@ -204,16 +211,17 @@ async def _describe_web_reference(data: bytes, purpose: str) -> ReferenceInspect
     )
     start = raw.find("{")
     if start < 0:
-        return ReferenceInspection(False, "")
+        return ReferenceInspection(None, "")
     try:
         parsed, _end = json.JSONDecoder().raw_decode(raw[start:])
     except json.JSONDecodeError:
-        return ReferenceInspection(False, "")
+        return ReferenceInspection(None, "")
     if not isinstance(parsed, dict):
-        return ReferenceInspection(False, "")
+        return ReferenceInspection(None, "")
     description = parsed.get("description")
+    matched = parsed.get("matched")
     return ReferenceInspection(
-        parsed.get("matched") is True,
+        matched if isinstance(matched, bool) else None,
         description if isinstance(description, str) else "",
     )
 
@@ -230,11 +238,7 @@ if config.web.page_max_calls_per_generation > 0 and config.web.total_max_calls_p
 local_time_context = LocalTimeToolContext(now=datetime.now)
 get_local_time = register_get_local_time(tools, local_time_context)
 
-if (
-    config.media.images.generation.model
-    and config.web.page_max_calls_per_generation > 0
-    and config.web.total_max_calls_per_generation > 0
-):
+if config.web.page_max_calls_per_generation > 0 and config.web.total_max_calls_per_generation > 0:
     web_reference_context = WebReferenceToolContext(
         get_browser=_get_browser_service,
         describe=_describe_web_reference,
@@ -245,7 +249,6 @@ find_channel_participants = register_find_channel_participants(tools, get_channe
 read_channel_messages = register_read_channel_messages(
     tools,
     get_channel_perception,
-    config,
 )
 inspect_image = register_inspect_image(tools, config, get_channel_perception)
 prepare_image_ref = register_prepare_image_ref(tools)
@@ -276,11 +279,7 @@ if registered := register_synthesize_speech(tools, speak_context):
     synthesize_speech = registered
 
 
-command_context = CommandToolContext(
-    allowed_commands=lambda: config.tools.allowed_commands,
-    log_info=lambda message: _LOGGER.info(message),
-)
-call_plugin = register_call_plugin(tools, command_context)
+call_plugin = register_call_plugin(tools, log_info=_LOGGER.info)
 capability_listing = register_list_capabilities(tools)
 
 list_sessions = register_list_sessions(tools, maximum=config.context.archived_session_read_limit)
@@ -292,7 +291,10 @@ read_tool_execution = register_read_tool_execution(
     maximum_chars=config.context.event_payload_delivery_max_chars,
 )
 pin_context = register_pin_context(tools)
-register_web_access_tools(tools, config)
+register_content_tools(tools, config, _get_browser_service)
+register_group_knowledge_tools(tools, config)
+register_qq_tools(tools, config.qq)
+register_workspace_tools(tools, config)
 register_artifact_tools(tools, config)
 register_workshop_tools(tools, enabled=config.tools.plugin_workshop_enabled)
 

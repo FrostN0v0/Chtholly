@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import cast
+from typing import cast, TypedDict
 from hashlib import sha256
 from collections.abc import Mapping, Callable
 
@@ -53,12 +53,14 @@ def derive_speaker_id(scope_ref: str, user_id: str) -> str:
     return f"m_{digest[:10]}"
 
 
-def describe_previous_turn(speaker: str, previous_speaker_id: str, current_speaker_id: str) -> dict[str, object]:
-    return {
-        "speaker": speaker,
-        "speaker_id": previous_speaker_id,
-        "same_speaker": previous_speaker_id == current_speaker_id,
-    }
+class SpeakerRelation(TypedDict):
+    speaker: str
+    speaker_id: str
+    same_speaker: bool
+
+
+def describe_speaker_relation(speaker: str, speaker_id: str, current_speaker_id: str) -> SpeakerRelation:
+    return {"speaker": speaker, "speaker_id": speaker_id, "same_speaker": speaker_id == current_speaker_id}
 
 
 def update_user_payload(

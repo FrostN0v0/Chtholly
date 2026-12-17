@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from typing import Literal
-from dataclasses import replace
 
 from arclet.letoderea import Subscriber
 from arclet.entari.plugin.model import PluginDispatcher
@@ -14,14 +13,14 @@ from ..steering import check_steer_boundary, current_steering, SteerPending
 from ..core.types import JSONType
 from ..member_continuation import current_dialogue_control
 from ._registration import register_tool
+from ..image_inputs import current_image_inputs
 from ..core.delivery import (
     DeliveryRejected,
     normalize_delivery_text,
     current_llm_chat_delivery,
-    reserve_final_text_messages,
 )
-from ..core.tool_trace import current_tool_trace
 from ..core.media_delivery import current_media_requirements
+from ..core.tool_trace import current_tool_trace
 from ..core.tool_trace_policy import (
     _DELIVERY_TOOLS,
     _OBSERVATION_TOOLS,
@@ -30,16 +29,12 @@ from ..core.tool_trace_policy import (
 )
 
 _MAX_REASON = 240
-_MAX_REPLY = 600
 
 
-def _text(value: object, limit: int) -> str:
+def _text(value: object) -> str:
     if not isinstance(value, str):
         raise DeliveryRejected("finish_turn fields must be strings")
-    value = value.strip()
-    if len(value) > limit:
-        raise DeliveryRejected("finish_turn field is too long")
-    return value
+    return value.strip()
 
 
 def _check_effects(outcome: str) -> None:
@@ -93,10 +88,20 @@ async def finish_turn(
     if outcome not in {"silent", "declined", "delivered"}:
         raise DeliveryRejected("outcome must be silent, declined, or delivered")
     _check_effects(outcome)
-    reason = _text(reason, _MAX_REASON)
-    reply = _text(reply, _MAX_REPLY)
+    reason = _text(reason)[:_MAX_REASON]
+    reply = _text(reply)
     if state.delivery_attempts > state.confirmed_deliveries:
         raise DeliveryRejected("Cannot finish while a send result is unconfirmed")
+    media_requirements = current_media_requirements()
+    if media_requirements is not None and media_requirements.intent.requires_source_edit:
+        inputs = current_image_inputs()
+        if inputs is not None and (session := inputs.native_session) is not None:
+            inputs.refresh_edit_target(session)
+    media_missing = bool(media_requirements is not None and media_requirements.missing_kinds)
+    if media_missing and outcome in {"delivered", "silent"}:
+        if media_requirements is not None and media_requirements.intent.requires_provenance:
+            raise DeliveryRejected("A confirmed image with matching source provenance is required")
+        raise DeliveryRejected("The requested media has not been confirmed; deliver it or explain why it is unavailable")
     if outcome == "silent":
         if state.delivery_attempts or state.confirmed_deliveries:
             raise DeliveryRejected("Cannot silently finish after delivery has started")
@@ -104,17 +109,13 @@ async def finish_turn(
             raise DeliveryRejected("Silent finish cannot include reply text")
     elif outcome == "declined":
         reply = normalize_delivery_text(reply, field="reply")
-        if state.confirmed_media_deliveries:
+        if state.confirmed_media_deliveries and not media_missing:
             raise DeliveryRejected("Cannot decline after media delivery")
-        reserve_final_text_messages(replace(state), reply)
     else:
         if reply:
             raise DeliveryRejected("Delivered finish does not accept replacement text")
-        if state.confirmed_deliveries <= 0:
+        if not state.confirmed_deliveries:
             raise DeliveryRejected("Delivered finish requires confirmed output")
-        requirements = current_media_requirements()
-        if requirements is not None and requirements.intent.requires_provenance and not requirements.confirmed:
-            raise DeliveryRejected("Delivered finish requires a confirmed image satisfying the requested provenance")
     control = current_dialogue_control()
     if outcome != "delivered" and continuation == "listen":
         raise DeliveryRejected("Only confirmed delivered output can grant continuation")

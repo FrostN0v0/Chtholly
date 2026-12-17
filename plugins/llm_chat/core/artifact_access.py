@@ -1,4 +1,4 @@
-"""Optional artifact routing hints and explicit destructive-revocation intent."""
+"""Optional routing hints for artifact requests."""
 
 from __future__ import annotations
 
@@ -6,10 +6,6 @@ import re
 from typing import Literal
 
 from utils.request_text import request_clauses
-
-
-class ArtifactAccessError(ValueError):
-    """The current user has not requested destructive artifact revocation."""
 
 
 _WEB = re.compile(
@@ -34,7 +30,6 @@ _OPERATIONS: dict[str, str] = {
         r"发送|发(?!布)|传|给我|提供|交付|下载|导出|打包|"
         r"\b(?:send|give|share|provide|deliver|download|export|attach|upload)\b"
     ),
-    "revoke": r"撤销|作废|废止|下线|删除|取消|回收|\b(?:revoke|invalidate|disable|delete|unpublish)\b",
 }
 _PATTERNS = {name: re.compile(pattern, re.IGNORECASE) for name, pattern in _OPERATIONS.items()}
 _POLITE = re.compile(
@@ -94,12 +89,3 @@ def is_artifact_request(raw_user_text: object, action: Literal["publish", "send"
         return False
     return any(_requests(clause, "create", web_only=True) or _requests(clause, action) for clause in clauses)
 
-
-def require_artifact_revocation(raw_user_text: object) -> None:
-    """Require an affirmative current-user request before invalidating a link."""
-
-    clauses = request_clauses(raw_user_text)
-    if not clauses or any(_negates(clause, "revoke") for clause in clauses):
-        raise ArtifactAccessError("current user must explicitly request artifact revocation")
-    if not any(_requests(clause, "revoke") for clause in clauses):
-        raise ArtifactAccessError("current user must explicitly request artifact revocation")

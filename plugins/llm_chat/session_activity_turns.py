@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncIterator
 from collections import Counter, defaultdict
 from datetime import datetime
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 from urllib.parse import quote
 
 from sqlalchemy import LargeBinary, and_, case, cast, func, or_, select
@@ -22,6 +22,7 @@ from .session_activity_context import (
 )
 from .session_call_outline import CallStep, reading_call_outlines
 from .session_inspection import _nested_user_content_expr
+from .session_steering_reading import input_source_timestamp, is_group_contribution, paired_receipt, steer_receipts
 
 _TEXT_LIMIT = 2400
 _EVENT_LIMIT = 16
@@ -49,6 +50,7 @@ class ReadingMessage(TypedDict):
     reply_to: ReadingContextMessage | None
     forwarded_messages: list[ReadingContextMessage]
     delivery: Literal["confirmed", "legacy_unverified"] | None
+    input_kind: NotRequired[Literal["supplement", "contribution"]]
 
 
 class ReadingTurn(TypedDict):
@@ -112,9 +114,9 @@ async def _event_keys(db: Any, turn_ids: list[int]) -> tuple[list[Any], set[int]
         func.row_number().over(partition_by=AgentEvent.turn_id, order_by=AgentEvent.sequence).label("position"),
     ).join(AgentTurn, AgentTurn.id == AgentEvent.turn_id).where(
         AgentEvent.turn_id.in_(turn_ids),
-        AgentEvent.event_type.in_(("user_input", "message_delivery", "assistant_output", "tool_result")),
         or_(
             AgentEvent.event_type == "user_input",
+            is_group_contribution(),
             and_(AgentEvent.event_type == "message_delivery", AgentEvent.status == "confirmed",
                  AgentEvent.effect == "confirmed", AgentEvent.model_visible.is_(False)),
             and_(AgentEvent.event_type.in_(("assistant_output", "tool_result")),
@@ -146,8 +148,9 @@ async def _event_fields(db: Any, ids: list[int]) -> AsyncIterator[Any]:
     malformed_delivery = delivery & delivery_shape.notin_(("null", "object"))
     owner = case((input_snapshot, captured), (delivery_snapshot, func.json_extract(safe, "$.message")))
     text = case(
-        (input_snapshot, _text(captured, "$.content")),
+        (input_snapshot, func.coalesce(_text(safe, "$.raw_user_text"), _text(captured, "$.content"))),
         (input_event, case((_text(safe, "$.content").is_not(None), _nested_user_content_expr(safe, preview_chars=None)))),
+        (AgentEvent.event_type == "group_contribution", raw_input),
         (delivery_snapshot, _text(safe, "$.message.content")),
         (AgentEvent.event_type.in_(("message_delivery", "assistant_output")), _text(safe, "$.content")),
     )
@@ -156,12 +159,20 @@ async def _event_fields(db: Any, ids: list[int]) -> AsyncIterator[Any]:
             case((func.json_extract(safe, "$.host_author.version") == 1, _text(safe, "$.host_author.display_name"))),
             _text(captured, "$.speaker"), _text(safe, "$.speaker"),
         )),
+        (AgentEvent.event_type == "group_contribution", _text(safe, "$.speaker")),
         (delivery, _text(safe, "$.message.speaker")),
     )
     query = select(
         AgentEvent.id,
         func.substr(text, 1, _TEXT_LIMIT + 1).label("text"),
         func.substr(label, 1, 160).label("speaker"),
+        case((func.json_type(safe, "$.steer_sequence") == "integer", func.json_extract(safe, "$.steer_sequence"))).label(
+            "steer_sequence"
+        ),
+        func.substr(_text(safe, "$.speaker_id"), 1, 160).label("speaker_id"),
+        func.substr(_text(safe, "$.source_time.event_at"), 1, 64).label("source_at"),
+        func.substr(_text(safe, "$.source_time.observed_at"), 1, 64).label("observed_at"),
+        func.substr(_text(safe, "$.received_at"), 1, 64).label("received_at"),
         or_(
             _text(safe, "$.capture_status").in_(("partial", "overflow")),
             func.json_extract(safe, "$.message.truncated") == 1,
@@ -297,6 +308,9 @@ async def reading_turns(
             ).where(AgentEvent.id.in_(candidates)))).all()
             covered.update(event_id for event_id, count in counts if count == archived_receipts[event_id])
     visible = {event.id: event for event in events if event.id not in covered}
+    receipts = await steer_receipts(db, sorted({
+        event.turn_id for event in visible.values() if event.event_type in {"user_input", "group_contribution"}
+    }))
     visible_inputs: dict[int, set[int]] = defaultdict(set)
     for event in visible.values():
         if event.event_type == "user_input":
@@ -305,6 +319,21 @@ async def reading_turns(
     async for fields in _event_fields(db, list(visible)):
         event = visible[fields.id]
         text = fields.text or ""
+        contribution = event.event_type == "group_contribution"
+        receipt = paired_receipt(receipts, event.turn_id, fields.steer_sequence, event.sequence, group=contribution)
+        if receipt is not None and (receipt.in_timeline or receipt.restricted):
+            continue
+        if contribution:
+            if receipt is None or not (text.strip() and (fields.speaker or "").strip() and (fields.speaker_id or "").strip()):
+                continue
+            message = _message(
+                event.event_ref, "incoming", fields.speaker, text, [], sequence=receipt.sequence,
+                partial=bool(fields.partial),
+            )
+            message["created_at"] = input_source_timestamp(fields.source_at, fields.observed_at, receipt.at)
+            message["input_kind"] = "contribution"
+            messages[event.turn_id].append(message)
+            continue
         attachments, complete_attachments = _attachments(event, fields)
         reply, reply_omitted = decode_prefix(fields.reply, _QUOTE_BYTES)
         forwards, forwards_omitted = decode_prefix(fields.forwards, _FORWARD_BYTES)
@@ -318,19 +347,26 @@ async def reading_turns(
             attachments=attachments, complete_attachments=complete_attachments and not input_images_omitted,
         )
         incoming = event.event_type == "user_input"
-        receipt = event.event_type == "message_delivery"
-        if not (text or direct or reply_to or forwarded or receipt):
+        confirmed = event.event_type == "message_delivery"
+        if not (text or direct or reply_to or forwarded or confirmed):
             if partial or fields.partial:
                 truncated.add(event.turn_id)
             continue
-        messages[event.turn_id].append(_message(
+        message = _message(
             event.event_ref, "incoming" if incoming else "outgoing",
             fields.speaker or (turn_map[event.turn_id].user_name if incoming else ""),
             text, direct, partial=partial or bool(fields.partial), reply_to=reply_to, forwarded_messages=forwarded,
-            sequence=event.sequence,
+            sequence=receipt.sequence if incoming and receipt is not None else event.sequence,
             at=event.created_at,
-            delivery=None if incoming else "confirmed" if receipt else "legacy_unverified",
-        ))
+            delivery=None if incoming else "confirmed" if confirmed else "legacy_unverified",
+        )
+        if incoming:
+            message["created_at"] = input_source_timestamp(
+                fields.source_at, fields.observed_at, receipt.at if receipt else fields.received_at or event.created_at,
+            ) or message["created_at"]
+            if type(fields.steer_sequence) is int and fields.steer_sequence >= 2:
+                message["input_kind"] = "supplement"
+        messages[event.turn_id].append(message)
     fallback_ids = [
         turn.id for turn, _, audited, has_output in rows
         if turn.finished_at is not None and turn.status == "completed" and turn.id not in links and not audited and not has_output

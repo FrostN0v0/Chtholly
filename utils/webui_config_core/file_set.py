@@ -875,6 +875,8 @@ def _recover_locked(
     root: Path, state_dir: Path, policy: SourcePolicy | None, *, env_vars: Mapping[str, str] | None = None,
     accept_completed: bool = True,
 ) -> bool:
+    from .config_audit import finish_config_audit
+
     if not _pending(root, state_dir):
         return False
     try:
@@ -891,6 +893,8 @@ def _recover_locked(
             current = _capture(root, policy, state_dir, env_vars=env_vars)
             if current.digest != after.digest:
                 raise ConfigSetRecoveryError()
+            if intent.get("audit") is True:
+                finish_config_audit(state_dir, transaction.name, "committed")
             _finish_intent(state_dir, transaction)
             return True
         # Persist each restored identity, so recovery itself is restartable.
@@ -921,6 +925,8 @@ def _recover_locked(
         restored = _capture(root, policy, state_dir, env_vars=env_vars)
         if restored.digest != before.digest:
             raise ConfigSetRecoveryError()
+        if intent.get("audit") is True:
+            finish_config_audit(state_dir, transaction.name, "rolled_back")
         _finish_intent(state_dir, transaction)
         return True
     except ConfigSetRecoveryError:
@@ -943,6 +949,8 @@ def recover_config_set(
 
 def _commit_locked(before: ConfigSetSnapshot, target: ConfigSetSnapshot, *, allow_create: bool,
                    allow_remove: bool = False, strict_metadata: bool = True) -> ConfigSetSnapshot:
+    from .config_audit import begin_config_audit, finish_config_audit
+
     root, state_dir = before.root, _snapshot_state(before)
     if root != target.root or _snapshot_state(target) != state_dir:
         raise ConfigSetError("Configuration candidate belongs to a different file set", code="source_changed")
@@ -976,6 +984,7 @@ def _commit_locked(before: ConfigSetSnapshot, target: ConfigSetSnapshot, *, allo
     try:
         save_config_set(current, transaction / "before")
         save_config_set(target, transaction / "after")
+        begin_config_audit(state_dir, transaction.name, current, target)
     except Exception:
         import shutil
 
@@ -983,7 +992,7 @@ def _commit_locked(before: ConfigSetSnapshot, target: ConfigSetSnapshot, *, allo
         raise
     intent: dict[str, Any] = {
         "version": 1, "root": str(root), "state_dir": str(state_dir), "transaction": transaction.name,
-        "phase": "writing", "active": None, "completed": {},
+        "phase": "writing", "active": None, "completed": {}, "audit": True,
     }
     try:
         _write_json(state_dir / "intent.json", intent)
@@ -993,6 +1002,7 @@ def _commit_locked(before: ConfigSetSnapshot, target: ConfigSetSnapshot, *, allo
         import shutil
 
         shutil.rmtree(transaction)
+        finish_config_audit(state_dir, transaction.name, "rejected")
         raise
     try:
         # Externals first, root last, deletions after the root has stopped
@@ -1021,6 +1031,7 @@ def _commit_locked(before: ConfigSetSnapshot, target: ConfigSetSnapshot, *, allo
             expected = FileMetadata(**recorded) if recorded is not None else current.files[path].metadata
             if source.metadata != expected:
                 raise ConfigSetConflict()
+        finish_config_audit(state_dir, transaction.name, "committed")
         _finish_intent(state_dir, transaction)
         return committed
     except Exception:

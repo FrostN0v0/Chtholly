@@ -63,63 +63,48 @@ async def _scope(db, scope_id: int, session: Session) -> ChatScope:
     return scope
 
 
-def history_visibility_config():
-    """Use the live native service's actual retention/visibility configuration."""
-    from ..perception import get_channel_perception
-
-    try:
-        return getattr(get_channel_perception(), "config", None)
-    except (LookupError, RuntimeError, ValueError):
-        return None
-
-
 async def source_state(scope_id: int, native_message_id: str, source_cursor: str = "", *, session_factory=None):
     from ..conversation_journal.store import native_message_state
 
-    state = await native_message_state(scope_id, native_message_id, session_factory=_factory(session_factory))
-    if state is not None or not source_cursor:
-        return state
-    # Legacy bounded perception is an explicit source authority, not a fabricated
-    # full-journal row. Its retention/deletion/update boundary still applies.
-    from plugins.channel_perception.models import AmbientMessage
-    from plugins.channel_perception.queries import _readable_filters
-    from plugins.channel_perception.schemas import PerceptionScope
+    if not source_cursor:
+        return await native_message_state(scope_id, native_message_id, session_factory=_factory(session_factory))
 
     from .restrictions import forbids_saving
+    from ..perception import get_channel_perception
 
-    config = history_visibility_config()
-    if config is None:
-        return None
     try:
-        cursor = int(source_cursor)
-    except ValueError:
+        perception = get_channel_perception()
+    except (LookupError, RuntimeError, ValueError):
         return None
     async with _factory(session_factory)() as db:
         scope = await db.get(ChatScope, scope_id)
         if scope is None:
             return None
-        native_scope = PerceptionScope(scope.platform, scope.account_id, scope.guild_id, scope.channel_id)
-        row = await db.scalar(
-            select(AmbientMessage).where(
-                *_readable_filters(native_scope, config),
-                AmbientMessage.id == cursor,
-                AmbientMessage.message_id == native_message_id,
-            )
-        )
-        if row is None:
-            return None
-        return {
-            "scope_id": scope_id,
-            "platform": row.platform,
-            "account_id": row.account_id,
-            "channel_id": row.channel_id,
-            "native_message_id": row.message_id,
-            "message_ref": f"ambient:{row.id}",
-            "revision": int(row.updated_at.timestamp() * 1_000_000),
-            "deleted": row.deleted_at is not None,
-            "no_save": forbids_saving(row.content),
-            "image_count": row.image_count,
-        }
+    source = await perception.message_image_state(scope.platform, scope.account_id, scope.channel_id, source_cursor)
+    if source is None or (native_message_id and native_message_id != source["native_message_id"]):
+        return None
+    native_message_id = source["native_message_id"]
+    no_save = forbids_saving(source["content"])
+    state = await native_message_state(scope_id, native_message_id, session_factory=_factory(session_factory))
+    if state is not None:
+        no_save = no_save or state["no_save"]
+        if state["deleted"] or state["content_available"]:
+            state["no_save"] = no_save
+            state["image_count"] = min(state["image_count"], source["image_count"])
+            return state
+    # A bodyless receipt has no count. Bind these bytes to the readable channel revision, not the receipt.
+    return {
+        "scope_id": scope_id,
+        "platform": scope.platform,
+        "account_id": scope.account_id,
+        "channel_id": scope.channel_id,
+        "native_message_id": native_message_id,
+        "message_ref": f"ambient:{source_cursor}",
+        "revision": source["revision"],
+        "deleted": False,
+        "no_save": no_save,
+        "image_count": source["image_count"],
+    }
 
 
 async def _source_valid(row: ImageResource, *, session_factory=None) -> bool:
@@ -139,28 +124,6 @@ async def _source_valid(row: ImageResource, *, session_factory=None) -> bool:
         row.source_message_ref,
     ):
         return False
-    if row.source == "channel":
-        from plugins.channel_perception.models import AmbientMessage
-        from plugins.channel_perception.queries import _readable_filters
-        from plugins.channel_perception.schemas import PerceptionScope
-
-        config = history_visibility_config()
-        if config is None:
-            return False
-        try:
-            cursor = int(row.source_cursor)
-        except ValueError:
-            return False
-        scope = PerceptionScope(row.platform, row.account_id, "", row.channel_id)
-        async with _factory(session_factory)() as db:
-            native = await db.scalar(
-                select(AmbientMessage.message_id).where(
-                    *_readable_filters(scope, config),
-                    AmbientMessage.id == cursor,
-                )
-            )
-        if native != row.source_message_id:
-            return False
     return row.source_index > 0 and row.source_index <= int(state.get("image_count", 0))
 
 
@@ -517,53 +480,6 @@ async def mark_required_resource(resource_ref: str, role: str, *, session_factor
             .values(required_role=role)
         )
         await db.commit()
-
-
-async def restore_required_resources(session, descriptors, *, session_factory=None, root: Path | None = None) -> None:
-    """Freshly reauthorize required source identities; never downgrade missing pixels."""
-    from ..image_inputs import ImageInputError, current_image_inputs
-    from ..core.media_delivery import current_media_requirements
-
-    inputs = current_image_inputs()
-    requirements = current_media_requirements()
-    if inputs is None or requirements is None or not requirements.intent.media_requested:
-        return
-    session = session or inputs.native_session
-    if session is None:
-        raise ImageResourceError("Required image sources need a real current input session")
-    required = [
-        item
-        for item in descriptors[:32]
-        if isinstance(item, Mapping) and item.get("required_role") in {"source", "reference"}
-    ]
-    new_inputs = inputs.input_views(session=session)
-    references = []
-    for item in required:
-        role = item["required_role"]
-        resource_ref = str(item.get("resource_ref", ""))
-        binding = ("unavailable:" + resource_ref, "")
-        try:
-            # A genuine new answer image supersedes an older requested image; task
-            # metadata must never force uploading stale pixels instead of that answer.
-            if len(new_inputs) == 1:
-                image_ref = str(new_inputs[0]["image_ref"])
-            elif new_inputs:
-                raise ImageResourceError("Multiple new answer images require an explicit source selection")
-            else:
-                acquired = await acquire_resource(session, resource_ref, session_factory=session_factory, root=root)
-                image_ref = str(acquired["image_ref"])
-            snapshot = await inputs.resolve(session, image_ref, purpose="edit" if role == "source" else "reference")
-            binding = (snapshot.image_ref, snapshot.digest)
-            if snapshot.resource_ref:
-                await mark_required_resource(snapshot.resource_ref, str(role), session_factory=session_factory)
-        except (ImageResourceError, ImageInputError):
-            pass
-        if role == "source":
-            requirements.bind_source(*binding)
-        else:
-            references.append(binding)
-    if references:
-        requirements.bind_references(references)
 
 
 async def load_message_image(

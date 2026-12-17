@@ -98,7 +98,9 @@ async def prepare_image_bytes(
             no_save=no_save,
             produced=True,
             collection_allowed=(
-                tool_name in {"generate_image", "edit_image", "native_image", "html2pic", "markdown2pic", "jinja2pic"}
+                tool_name in {
+                    "generate_image", "edit_image", "native_image", "html2pic", "markdown2pic", "jinja2pic", "render_mermaid"
+                }
             )
             if collection_allowed is None
             else collection_allowed,

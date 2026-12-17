@@ -46,8 +46,7 @@ def test_migration_moves_existing_nodes_preserving_values_comments_order_and_tem
     plan = prepare_migration(root, env={"EMBEDDING_KEY": "fixture"})
     assert root.read_bytes() == original  # default planning never writes
     plugin = plan.candidate.effective["plugins"]["llm_chat"]
-    assert list(plugin) == ["$filter", "$future_native_metadata", "tools", "media", "memory", "context"]
-    assert plugin["tools"] == {"allowed_commands": []}
+    assert list(plugin) == ["$filter", "$future_native_metadata", "media", "memory", "context"]
     assert plugin["media"]["images"]["generation"] == {"svg_model": None}
     assert plugin["media"]["images"]["understanding"]["describe_prompt"] == "first line\nsecond line\n"
     assert plugin["context"] == {"forward": {"max_images": 0}}
@@ -87,13 +86,33 @@ def test_node_migration_detects_forward_alias_conflict_without_partial_mutation(
 
 
 def test_nested_configuration_is_byte_identical_and_does_not_create_backup(tmp_path):
-    root = root_config(tmp_path, "    chat: {model: null}\n    tools: {allowed_commands: []}\n")
+    root = root_config(tmp_path, "    chat: {model: null}\n    tools: {mermaid_enabled: false}\n")
     original = root.read_bytes()
     plan = prepare_migration(root, env={})
     assert not plan.changed
     assert apply_migration(plan, tmp_path / "unused-backup") is None
     assert root.read_bytes() == original
     assert not (tmp_path / "unused-backup").exists()
+
+
+def test_migration_removes_old_tool_limits_and_preserves_search_and_pacing(tmp_path):
+    root = root_config(tmp_path, (
+        "    tools: {allowed_commands: [echo], mermaid_enabled: true}\n"
+        "    qq: {enabled: true, companion_groups: [12345], allow_recall: true}\n"
+        "    context: {channel: {message_max_images: 12, enabled: true}}\n"
+        "    content: {file_max_calls: 4, files_enabled: true, x: {max_calls: 4}}\n"
+        "    delivery: {max_text_messages_per_generation: 5, default_interval_seconds: 1.2}\n"
+        "    web: {search_max_calls_per_generation: 3}\n"
+    ))
+    plan = prepare_migration(root, env={})
+    assert plan.candidate.effective["plugins"]["llm_chat"] == {
+        "tools": {"mermaid_enabled": True},
+        "qq": {"enabled": True, "allow_recall": True},
+        "context": {"channel": {"enabled": True}},
+        "content": {"files_enabled": True, "x": {}},
+        "delivery": {"default_interval_seconds": 1.2},
+        "web": {"search_max_calls_per_generation": 3},
+    }
 
 
 def test_external_only_migration_keeps_root_and_unrelated_plugin_raw_bytes(tmp_path):
@@ -111,7 +130,7 @@ def test_external_only_migration_keeps_root_and_unrelated_plugin_raw_bytes(tmp_p
     apply_migration(plan, backup)
     assert root.read_bytes() == root_bytes and llm.read_bytes() == llm_bytes
     migrated = chat.read_bytes()
-    assert b"default_mode: directed" in migrated and b"\r\n" in migrated
+    assert b"default_mode: ambient" in migrated and b"\r\n" in migrated
     assert b"proactive_contact" not in migrated
     assert not prepare_migration(root, env={}).changed
     assert restore_migration(root, backup)  # restore also defaults to dry-run
@@ -301,7 +320,7 @@ def test_grouped_cli_reads_native_dotenv_and_migrates_without_decisions_credenti
     assert b"# operator mode" in migrated and b"'${{ env.MIGRATION_KEEP_KEY }}'" in migrated
     native = EntariConfig.load(root, detach=True)
     chat = config_model_validate(LLMChatConfig, native.plugin["llm_chat"])
-    assert chat.participation.default_mode == "directed"
+    assert chat.participation.default_mode == "ambient"
     assert chat.chat.model == "main" and chat.chat.questions.expiry_hours == 720
     assert chat.memory.embedding.api_key == "synthetic-active-key"
     assert main([str(root)]) == 0
@@ -326,16 +345,12 @@ def test_migration_refuses_retained_literal_credentials_without_exposing_them(tm
     assert root.read_bytes() == original
 
 
-@pytest.mark.parametrize("mode, expected", [
-    ("directed", "${{ env.OLD_MODE }}"),
-    ("followup", "${{ env.OLD_MODE }}"),
-    ("ambient", "directed"),
-])
-def test_mode_template_is_retained_unless_it_enables_retired_participation(tmp_path, mode, expected):
+@pytest.mark.parametrize("mode", ["directed", "followup", "ambient"])
+def test_participation_mode_template_is_preserved(tmp_path, mode):
     root = root_config(tmp_path, "    participation: {default_mode: '${{ env.OLD_MODE }}'}\n")
     plan = prepare_migration(root, env={"OLD_MODE": mode})
-    assert plan.candidate.effective["plugins"]["llm_chat"]["participation"]["default_mode"] == expected
-    assert plan.changed is (mode == "ambient")
+    assert plan.candidate.effective["plugins"]["llm_chat"]["participation"]["default_mode"] == "${{ env.OLD_MODE }}"
+    assert not plan.changed
 
 
 def test_json_wrapped_root_retains_native_metadata_and_explicit_values(tmp_path):
@@ -350,7 +365,7 @@ def test_json_wrapped_root_retains_native_metadata_and_explicit_values(tmp_path)
     candidate = json.loads(plan.candidate.files[root.resolve()].content)
     assert candidate == {
         "entari": {"plugins": {"plugins.llm_chat": {
-            "$optional": True, "chat": {"model": None}, "tools": {"allowed_commands": []},
+            "$optional": True, "chat": {"model": None},
         }}},
     }
     assert not plan.candidate.files[root.resolve()].content.endswith(b"\n")

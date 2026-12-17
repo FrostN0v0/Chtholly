@@ -25,8 +25,8 @@ def register_read_tool_execution(
     ) -> str:
         """Read one prior tool execution by its internal execution reference.
 
-        Use path to retrieve a stored field only when the current user explicitly refers to that prior source or
-        result. Prefer compact metadata first, then request a narrow path. Never expose internal references to users.
+        Read the current participant's own executions or use an exact context reference provided by the host.
+        Use path for a stored field and offset for another bounded text segment. Keep references internal.
 
         Args:
             execution_ref (str): Opaque reference returned by list_tool_executions.

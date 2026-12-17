@@ -7,15 +7,20 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from sqlalchemy import case, func, select, literal
+from sqlalchemy.sql.elements import ColumnElement
 
 from .models import AgentEvent
 from .agent_events import load_event_payload
-from .agent_event_view import _message_projection, _unwrap_user_turn
+from .agent_event_view import _message_projection, _unwrap_user_turn, contribution_message
 from .session_inspection import _preview, project_tool_calls, project_model_calls
+from .session_steering_reading import (
+    input_source_timestamp, is_group_contribution, paired_receipt, project_applied_contribution, steer_receipts,
+)
 
 _READING_TYPES = (
     "user_input", "assistant_output", "model_request", "model_response", "model_attempt",
     "assistant_tool_call", "tool_result", "turn_timing", "message_delivery",
+    "persona_state",
 )
 _TOOL_TYPES = ("assistant_tool_call", "tool_result")
 
@@ -25,6 +30,19 @@ def _field_path(payload: Any, name: str) -> Any:
         (func.json_type(payload, f"$.audit_{name}.data").is_not(None), literal(f"audit_{name}.data")),
         (func.json_type(payload, f"$.{name}").is_not(None), literal(name)),
         else_=literal(""),
+    )
+
+
+def contribution_payload(payload: ColumnElement[str]) -> ColumnElement[str]:
+    return func.json_object(
+        "steer_sequence", func.json_extract(payload, "$.steer_sequence"),
+        "speaker", func.substr(func.json_extract(payload, "$.speaker"), 1, 160),
+        "speaker_id", func.substr(func.json_extract(payload, "$.speaker_id"), 1, 160),
+        "content", func.substr(func.json_extract(payload, "$.content"), 1, 2401),
+        "source_time", func.json_object(
+            "event_at", func.substr(func.json_extract(payload, "$.source_time.event_at"), 1, 64),
+            "observed_at", func.substr(func.json_extract(payload, "$.source_time.observed_at"), 1, 64),
+        ),
     )
 
 
@@ -63,6 +81,12 @@ async def reading_turn_events(
         (AgentEvent.event_type == "model_request", request),
         (legacy_delivery, payload),
         (AgentEvent.event_type.in_(_TOOL_TYPES), tool),
+        (AgentEvent.event_type == "group_contribution", contribution_payload(payload)),
+        (AgentEvent.event_type == "persona_state", func.json_object("relationship_style", func.json_object(
+            "familiarity", func.substr(func.json_extract(payload, "$.relationship_style.familiarity"), 1, 64),
+            "affection", func.substr(func.json_extract(payload, "$.relationship_style.affection"), 1, 64),
+            "trust", func.substr(func.json_extract(payload, "$.relationship_style.trust"), 1, 64),
+        ))),
         else_=payload,
     )
     columns = [column for column in AgentEvent.__table__.columns if column.key != "payload_json"]
@@ -74,14 +98,41 @@ async def reading_turn_events(
             _field_path(payload, "result").label("reading_result_path"),
         ).where(
             AgentEvent.turn_id == turn_id,
-            AgentEvent.event_type.in_(_READING_TYPES),
+            AgentEvent.event_type.in_(_READING_TYPES) | is_group_contribution(),
         ).order_by(AgentEvent.sequence))).mappings().all()
+        receipts = await steer_receipts(db, [turn_id]) if any(
+            row["event_type"] == "group_contribution" or (row["event_type"] == "user_input" and row["status"] == "applied")
+            for row in rows
+        ) else {}
     events: list[AgentEvent] = []
     paths: dict[str, tuple[str, str]] = {}
     for row in rows:
         values = dict(row)
         arguments = values.pop("reading_arguments_path")
         result = values.pop("reading_result_path")
+        kind = values["event_type"]
+        if kind == "group_contribution" or (kind == "user_input" and receipts):
+            payload = json.loads(values["payload_json"])
+            if not isinstance(payload, dict):
+                continue
+            group = kind == "group_contribution"
+            receipt = paired_receipt(receipts, turn_id, payload.get("steer_sequence"), values["sequence"], group=group)
+            if receipt is not None and receipt.restricted:
+                continue
+            if group:
+                if receipt is None or not contribution_message(payload):
+                    continue
+                payload = project_applied_contribution(payload, receipt, values["created_at"])
+            elif receipt is not None:
+                source = payload.get("source_time")
+                source = source if isinstance(source, dict) else {}
+                payload["received_at"] = input_source_timestamp(source.get("event_at"), source.get("observed_at"), receipt.at)
+                payload["reading_received_sequence"] = receipt.sequence
+                payload["reading_in_timeline"] = receipt.in_timeline
+            else:
+                payload = None
+            if payload is not None:
+                values["payload_json"] = json.dumps(payload, ensure_ascii=False)
         paths[values["event_ref"]] = (arguments, result)
         events.append(AgentEvent(**values))
     return events, paths
@@ -122,6 +173,13 @@ def reading_input_display(payloads: Iterable[Mapping[str, object]]) -> tuple[dic
     previews: list[str] = []
     truncated = False
     for payload in payloads:
+        if payload.get("contribution") is True:
+            message = contribution_message(payload)
+            if message is not None:
+                items.append({"role": "user", "name": message["speaker"], "content": message["content"], "contribution": True})
+                previews.append(f"{message['speaker']}：{message['content']}")
+                truncated |= message["truncated"] is True
+            continue
         content = payload.get("content")
         structured = payload.get("input_format") == "structured_user_turn"
         message = _message_projection(content, structured=structured)
@@ -164,7 +222,9 @@ def reading_model_calls(events: list[AgentEvent], *, turn_status: str) -> list[d
     for call in calls:
         boundary = by_ref[call["request_event_ref"] or call["response_event_ref"]]
         call["input_display"], call["input_preview"] = reading_input_display(
-            load_event_payload(event) for event in events if event.event_type == "user_input"
+            {**load_event_payload(event), "contribution": True}
+            if event.event_type == "group_contribution" else load_event_payload(event)
+            for event in events if event.event_type in {"user_input", "group_contribution"}
             and event.turn_id == boundary.turn_id and event.sequence <= boundary.sequence
         )
         call["input_deferred"] = False

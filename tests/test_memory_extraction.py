@@ -380,7 +380,7 @@ async def test_strict_native_extraction_commits_real_serialized_transport_result
         },
     }]
     model = ScopedModel(name="memory-wire-model", provider="openai-compatible", api_key="synthetic-key", base_url="https://provider.invalid/v1", extra={"tools": [{"type": "web_search"}]})
-    monkeypatch.setattr(extraction, "get_model_config", lambda *_args: model)
+    monkeypatch.setattr("utils.llm_model_core.snapshot.get_model_config", lambda *_args: model)
     payload = {"processed_turn_ids": list(batch.turn_ids), "profile_patches": [], "memory_items": []}
     async with openai_wire_transport(lambda **_body: _wire_response(json.dumps(payload))) as wire:
         result = await extraction.run_memory_extraction(
@@ -412,7 +412,7 @@ async def test_strict_native_extraction_commits_real_serialized_transport_result
 async def test_worker_cancel_through_real_transport_restores_pending_claim(memory_store, monkeypatch):
     turn = await _turn(memory_store.factory)
     model = ScopedModel(name="memory-wire-model", provider="openai-compatible", api_key="synthetic-key", base_url="https://provider.invalid/v1")
-    monkeypatch.setattr(extraction, "get_model_config", lambda *_args: model)
+    monkeypatch.setattr("utils.llm_model_core.snapshot.get_model_config", lambda *_args: model)
     entered = asyncio.Event()
     warnings = []
 
@@ -436,7 +436,7 @@ async def test_worker_cancel_through_real_transport_restores_pending_claim(memor
 def _contention_worker(monkeypatch):
     model = ScopedModel(name="memory-wire-model", provider="openai-compatible", api_key="synthetic-key",
                         base_url="https://provider.invalid/v1")
-    monkeypatch.setattr(extraction, "get_model_config", lambda *_args: model)
+    monkeypatch.setattr("utils.llm_model_core.snapshot.get_model_config", lambda *_args: model)
     return LLMChatConfig(memory={"extraction": {"debounce_seconds": 0, "batch_size": 1}})
 
 

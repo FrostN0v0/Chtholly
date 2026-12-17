@@ -258,6 +258,21 @@ def test_native_state_read_error_does_not_attempt_replacement(tmp_path, monkeypa
     assert path.read_bytes() == original
 
 
+@pytest.mark.parametrize("name", ["gpt-6.3-astra", "openai/gpt-6.3-astra", "gpt-6.2-sol"])
+@pytest.mark.parametrize("product", [True, False])
+async def test_fast_tier_follows_actual_model_and_preserves_reasoning(name, product):
+    model = _model(name=name, provider="openai", extra={"reasoning_effort": "max"})
+    async with openai_wire_transport(lambda **_body: response("ok")) as wire:
+        await strict_generate(
+            model, messages=[{"role": "user", "content": "hello"}], timeout=10,
+            configure_model=configure_product_model if product else None,
+        )
+    body, = wire.requests
+    assert body.get("service_tier") == ("priority" if name.endswith("-astra") else None)
+    assert body["reasoning_effort"] == "max"
+    assert model.extra == {"reasoning_effort": "max"}
+
+
 async def test_per_call_controls_override_nested_request_parameters_on_wire():
     model = _model(extra={
         "temperature": 0.5, "max_tokens": 100,
@@ -414,14 +429,19 @@ async def test_handler_rejection_can_be_corrected_in_same_native_run(native_tran
     ]
 
 
-async def test_four_research_results_return_host_notice_through_native_continuation(native_transport, monkeypatch):
+async def test_research_can_continue_with_model_authored_news(native_transport, monkeypatch):
     from native_chat_helpers import install_provider
     from plugins.llm_chat.agent_context import AgentAccessContext
     from plugins.llm_chat.core.delivery import DeliveryState
+    from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
     from plugins.llm_chat.generation import generate_chat_response
     from plugins.llm_chat.web.policy import WebAccessLimits
 
     queried = []
+    update = "东门今天关闭，我再查一下从哪边绕。"
+
+    async def no_mention(_session, _reference):
+        raise AssertionError("The update has no mention")
 
     async def web_search(query: str):
         queried.append(query)
@@ -431,16 +451,18 @@ async def test_four_research_results_return_host_notice_through_native_continuat
         results = [json.loads(message["content"]) for message in body["messages"] if message["role"] == "tool"]
         assert len(results) == 4
         assert all(result["ok"] is True for result in results)
-        assert any(result.get("host_notice") for result in results)
+        assert all("host_notice" not in result for result in results)
         assert native_transport.network.wire == []
-        return response("Here is the answer from the available evidence.")
+        return response(calls=[tool_call("send_msg", {"segments": [{"type": "text", "text": update}]}, "news")])
 
     requests = install_provider(monkeypatch, [
         response(calls=[tool_call("web_search", {"query": str(index)}, f"research-{index}") for index in range(4)]),
         after_research,
+        response("走西门就能进去。"),
     ])
     session, state, trace = native_transport.session(), DeliveryState(), ToolTraceRecorder()
     async with native_tools() as dispatcher:
+        register_send_msg(dispatcher, SendMsgToolContext(no_mention))
         web_search.__module__ = dispatcher.plugin.module.__name__
         dispatcher(web_search)
         result = await generate_chat_response(
@@ -449,11 +471,12 @@ async def test_four_research_results_return_host_notice_through_native_continuat
             web_limits=WebAccessLimits(4, 0, 4), delivery_state=state, tool_trace=trace,
             agent_access=AgentAccessContext(1, 1, 1, "alice", raw_user_text="Research the four facts."),
         )
-    assert result.content == "Here is the answer from the available evidence."
+    assert result.content == "走西门就能进去。"
     assert sorted(queried) == ["0", "1", "2", "3"]
-    assert len(requests) == 2
-    assert state.delivery_attempts == 0
-    assert len(trace.events) == 4
+    assert len(requests) == 3
+    assert state.delivered_texts == [update]
+    assert state.delivery_attempts == state.confirmed_deliveries == 1
+    assert [event.tool_name for event in trace.events] == ["web_search"] * 4 + ["send_msg"]
 
 
 async def test_actual_moderation_empty_choices_retries_only_isolated_current_input(native_transport, monkeypatch):

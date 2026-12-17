@@ -10,10 +10,12 @@ from datetime import UTC, datetime
 from dataclasses import replace, dataclass
 from collections.abc import Iterable
 
-from ..core.image_origin import MAX_RECEIPT_IMAGES
-
 from satori.parser import Element as RawElement, parse
 from satori.element import Text, Quote
+
+from utils.message_images import message_image_source
+
+from ..core.image_origin import MAX_RECEIPT_IMAGES
 
 if TYPE_CHECKING:
     from satori import MessageObject
@@ -82,10 +84,9 @@ def project(
             elif tag == "quote":
                 native_reply = str(_attribute(element, "id") or native_reply)
                 parts.append("[Reply]")
-            elif tag in {"img", "image"}:
+            elif (source := message_image_source(element)) is not None:
                 image_count += 1
                 parts.append("[Image]")
-                source = _attribute(element, "src")
                 if image_sources is not None and not isinstance(element, RawElement):
                     source = getattr(element, "_attrs", {}).get("src", source)
                 if image_sources is not None and len(image_sources) < MAX_RECEIPT_IMAGES:

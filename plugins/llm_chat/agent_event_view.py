@@ -42,6 +42,7 @@ EVENT_TITLES = {
     "message_delivery": "确认送达消息",
     "turn_timing": "用户输入接收时间",
     "steer_received": "\u8865\u5145\u8f93\u5165\u5df2\u63a5\u6536",
+    "group_contribution": "协作发言",
     "steer_applied": "\u8865\u5145\u8f93\u5165\u5df2\u5e94\u7528",
     "steer_checkpoint": "\u8865\u5145\u8f93\u5165\u68c0\u67e5\u70b9",
     "context_selection": "上下文选择",
@@ -148,7 +149,12 @@ _FIELD_LABELS = {
 }
 _PREVIEW_KEYS = ("content", "text", "summary", "query", "prompt", "excerpt", "command", "context", "markdown")
 _SKIPPED_DETAIL_KEYS = frozenset(
-    {"content", "context_arguments", "context_result", "metrics", "evidence", "attachments"}
+    {
+        "content", "context_arguments", "context_result", "metrics", "evidence", "attachments",
+        "source_time", "speaker_id", "source_message_id", "steer_sequence", "group_contribution", "relationship_style",
+        "raw_user_text",
+        "reading_received_sequence", "reading_in_timeline",
+    }
 )
 
 
@@ -348,8 +354,8 @@ def _message_projection(
     state = [False]
     mapping = _decode_message_mapping(value)
     if mapping is None or "content" not in mapping:
-        content = _human_message_value(value, state)
-        if not content and isinstance(value, str):
+        content = "" if structured else _human_message_value(value, state)
+        if not structured and not content and isinstance(value, str):
             content = value
         if not content and not images:
             return None
@@ -436,11 +442,24 @@ def _message_projection(
     }
 
 
+def contribution_message(payload: Mapping[str, object]) -> dict[str, object] | None:
+    """Read the collaborator's own text, not a structured user turn or a quoted message."""
+    content, speaker = payload.get("content"), _display_text(payload.get("speaker"))
+    if not isinstance(content, str) or not content.strip() or not speaker or not _display_text(payload.get("speaker_id")):
+        return None
+    state = [False]
+    return {
+        "speaker": _clip_message_text(speaker, 160, state), "role": "participant",
+        "content": _clip_message_text(content, _MESSAGE_CONTENT_CHARS, state),
+        "reply_to": None, "forwarded_messages": [], "images": [], "truncated": state[0],
+    }
+
+
 def _unwrap_user_turn(value: str, *, structured: bool = False) -> str:
     """Return readable text and attributed quoted context from one user turn."""
     projection = _message_projection(value, structured=structured)
     if projection is None:
-        return value
+        return "" if structured else value
     content = cast(str, projection["content"])
     speaker = projection.get("speaker")
     text = f"{speaker}\uff1a{content}" if isinstance(speaker, str) and speaker else content
@@ -505,6 +524,8 @@ def event_preview(event: AgentEvent, payload: Mapping[str, JSONType]) -> str:
                 else candidate
             )
             return _compact(text, _PREVIEW_CHARS)
+    if event.event_type in {"user_input", "group_contribution", "steer_received"}:
+        return ""
     result = payload.get("result")
     if isinstance(result, str) and result.strip():
         return _compact(result, _PREVIEW_CHARS)
@@ -612,6 +633,33 @@ def _scored_items(value: object, *, text_key: str) -> list[dict[str, str]]:
         label = _scalar_text(entry.get("category")) or _scalar_text(entry.get("key"))
         items.append({"label": label, "text": text, "scores": "，".join(scores)})
     return items
+
+
+_RELATIONSHIP_STYLE_TEXT = {
+    "familiar": "熟悉",
+    "recognizes the speaker": "认得对方",
+    "warmer": "更亲切",
+    "slightly warmer": "略显亲切",
+    "more reserved": "更克制",
+    "slightly more reserved": "略显克制",
+    "more at ease": "更自在",
+    "slightly more at ease": "略感自在",
+    "more cautious": "更谨慎",
+    "slightly more cautious": "略显谨慎",
+}
+
+
+def turn_relationship_style(events: Sequence[AgentEvent]) -> list[dict[str, str]]:
+    """Show only this turn's captured response style, independent of the historical archive."""
+    event = next((item for item in reversed(events) if item.event_type == "persona_state"), None)
+    value = load_event_payload(event).get("relationship_style") if event is not None else None
+    if not isinstance(value, Mapping):
+        return []
+    return [
+        {"label": field_label(axis), "value": wording}
+        for axis in ("familiarity", "affection", "trust")
+        if isinstance(style := value.get(axis), str) and (wording := _RELATIONSHIP_STYLE_TEXT.get(style))
+    ]
 
 
 def event_persona(event: AgentEvent, payload: Mapping[str, JSONType]) -> dict[str, JSONType] | None:
@@ -976,19 +1024,32 @@ def serialize_event_view(event: AgentEvent, payload: Mapping[str, JSONType]) -> 
         sequence = payload.get("steer_sequence")
         if isinstance(sequence, int) and not isinstance(sequence, bool) and sequence >= 2:
             view["title"] = "\u8865\u5145\u8f93\u5165"
-    if event.event_type in {"user_input", "steer_received", "steer_applied", "steer_checkpoint"}:
+            if isinstance(message, dict) and isinstance(raw := payload.get("raw_user_text"), str):
+                state = [bool(message.get("truncated"))]
+                message["content"] = _clip_message_text(raw, _MESSAGE_CONTENT_CHARS, state)
+                message["truncated"] = state[0]
+    if event.event_type == "group_contribution":
+        view["message"] = contribution_message(payload)
+    if event.event_type in {"user_input", "group_contribution", "steer_received", "steer_applied", "steer_checkpoint"}:
         sequence = payload.get("steer_sequence")
         if isinstance(sequence, int) and not isinstance(sequence, bool) and sequence >= 2:
-            view["steering"] = {
+            steering = {
                 "sequence": sequence,
                 "status": "applied"
-                if event.event_type in {"user_input", "steer_applied"}
+                if event.event_type in {"user_input", "group_contribution", "steer_applied"}
                 else event.status or "received",
                 "received_at": payload.get("received_at") if isinstance(payload.get("received_at"), str) else None,
                 "applied_at": payload.get("applied_at") if isinstance(payload.get("applied_at"), str) else None,
                 "reason": payload.get("reason") if isinstance(payload.get("reason"), str) else None,
             }
-            if event.event_type == "steer_received":
+            if event.event_type == "group_contribution" or payload.get("group_contribution") is True:
+                steering["contribution"] = True
+            if type(position := payload.get("reading_received_sequence")) is int:
+                steering["received_sequence"] = position
+            if payload.get("reading_in_timeline") is True:
+                steering["in_timeline"] = True
+            view["steering"] = steering
+            if event.event_type == "steer_received" and payload.get("group_contribution") is not True:
                 view["message"] = _message_projection(payload.get("content"))
                 message = view["message"]
                 if isinstance(message, dict) and payload.get("text_truncated") is True:

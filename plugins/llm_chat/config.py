@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, model_validator
 
 from utils.llm_chat_config_migration import legacy_config_diagnostic
 
@@ -20,8 +20,15 @@ from .core.personality import validate_personas, validate_persona_definition
 from .core.image_options import ImageEditOutputFormat
 
 
-class ConfigSection(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+from .config_base import ConfigSection
+from .content import ContentSettings
+from .group_knowledge import GroupKnowledgeSettings
+from .group_stickers.config import StickerSettings
+from .guardrails import GuardrailSettings
+from .operations import OperationSettings
+from .qq_ops import QQSettings
+from .triggering.config import TriggerSettings
+from .workspaces import WorkspaceSettings
 
 
 class PersonaConfig(ConfigSection):
@@ -75,7 +82,6 @@ class HandoffSettings(ConfigSection):
 
 
 class ChannelContextSettings(ConfigSection):
-    message_max_images: int = Field(default=12, title='频道历史图片上限', description='每页频道历史中最多作为本轮引用暴露的图片数。')
     enabled: bool = Field(default=False, title='启用自动频道上下文', description='默认关闭；仅在普通已寻址公开群聊轮次中附带触发消息之前的近期频道消息，不改变提及或回复触发规则，不自动识别图片，并受总输入 Token 预算限制。')
     messages: int = Field(default=10, title='自动频道上下文消息上限', description='普通已寻址公开群聊轮次中最多附带的近期先前消息数，默认 10；实际内容还受总输入 Token 预算限制，不自动识别图片。')
 
@@ -134,11 +140,12 @@ class MemorySettings(ConfigSection):
 
 
 class ParticipationSettings(ConfigSection):
-    default_mode: Literal["directed", "followup"] = Field(
+    default_mode: Literal["directed", "followup", "ambient"] = Field(
         default="followup", title="新群聊参与方式",
-        description="仅用于首次创建的群聊范围。仅点名回应模式处理点名或回复；连续对话模式还允许同一成员在当前会话中继续发言。",
-        json_schema_extra={"x-enum-titles": ["仅点名回应", "连续对话"]},
+        description="仅用于首次创建的群聊范围。仅点名回应处理点名或回复；连续对话还允许同一成员接着聊；自然参与还能选择性接群里的话。",
+        json_schema_extra={"x-enum-titles": ["仅点名回应", "连续对话", "自然参与"]},
     )
+    triggers: TriggerSettings = Field(default_factory=TriggerSettings, title="附加触发规则")
 
 
 class ImageGenerationSettings(ConfigSection):
@@ -184,6 +191,7 @@ class SpeechSettings(ConfigSection):
 class MediaSettings(ConfigSection):
     images: ImageSettings = Field(default_factory=ImageSettings, title='图片')
     speech: SpeechSettings = Field(default_factory=SpeechSettings, title='语音')
+    stickers: StickerSettings = Field(default_factory=StickerSettings, title="群表情")
 
 
 class ExaSettings(ConfigSection):
@@ -219,17 +227,13 @@ class DeliverySettings(ConfigSection):
     min_interval_seconds: float = Field(default=DEFAULT_DELIVERY_LIMITS.min_interval_seconds, title='发送最小间隔', description='两次消息交付尝试之间允许的最小节拍间隔（秒）。')
     default_interval_seconds: float = Field(default=DEFAULT_DELIVERY_LIMITS.default_interval_seconds, title='发送默认间隔', description='模型未指定节拍时使用的默认消息间隔（秒）。')
     max_interval_seconds: float = Field(default=DEFAULT_DELIVERY_LIMITS.max_interval_seconds, title='发送最大间隔', description='模型可请求的最大消息节拍间隔（秒）。')
-    max_text_messages_per_generation: int = Field(default=DEFAULT_DELIVERY_LIMITS.max_text_messages, title='单轮文本消息上限', description='单次生成最多允许发送的普通文本消息数。')
-    max_text_chars_per_message: int = Field(default=DEFAULT_DELIVERY_LIMITS.max_text_chars_per_message, title='单条文本字符上限', description='每条普通文本消息规范化后的最大字符数。')
-    max_forward_nodes: int = Field(default=DEFAULT_DELIVERY_LIMITS.max_forward_nodes, title='合并转发节点发送上限', description='单次合并转发最多包含的规范化节点数。')
-    max_forward_chars_per_node: int = Field(default=DEFAULT_DELIVERY_LIMITS.max_forward_chars_per_node, title='转发节点字符上限', description='每个合并转发节点规范化后的最大字符数。')
-    max_total_text_chars_per_generation: int = Field(default=DEFAULT_DELIVERY_LIMITS.max_total_text_chars, title='单轮文本总字符上限', description='单次生成通过工具交付的文本总字符上限。')
-    max_media_messages_per_generation: int = Field(default=DEFAULT_DELIVERY_LIMITS.max_media_messages, title='单轮媒体消息上限', description='单次生成在文字交付前最多允许发送的媒体消息数。')
 
 
 class ToolSettings(ConfigSection):
     plugin_workshop_enabled: bool = Field(default=False, title='启用插件工坊工具', description='需先加载工坊；仅当前超级用户可使用。模型分步验收和激活，无需人工审批。')
-    allowed_commands: list[str] = Field(default_factory=list, title='工具命令白名单', description='call_plugin 工具允许调用的插件命令列表。')
+    mermaid_enabled: bool = Field(
+        default=False, title="启用 Mermaid 图示渲染", description="需要安装仓库锁定的 Mermaid 资产及 Chromium。",
+    )
 
 
 class LLMChatConfig(ConfigSection):
@@ -240,11 +244,17 @@ class LLMChatConfig(ConfigSection):
     chat: ChatSettings = Field(default_factory=ChatSettings, title='聊天')
     context: ContextSettings = Field(default_factory=ContextSettings, title='上下文', json_schema_extra={"x-ui-collapsed": True})
     memory: MemorySettings = Field(default_factory=MemorySettings, title='事实记忆')
+    group_knowledge: GroupKnowledgeSettings = Field(default_factory=GroupKnowledgeSettings, title="群知识")
     participation: ParticipationSettings = Field(default_factory=ParticipationSettings, title='群聊参与')
     media: MediaSettings = Field(default_factory=MediaSettings, title='媒体')
     web: WebSettings = Field(default_factory=WebSettings, title='网页')
+    content: ContentSettings = Field(default_factory=ContentSettings, title="消息和内容阅读")
     delivery: DeliverySettings = Field(default_factory=DeliverySettings, title='消息交付', json_schema_extra={"x-ui-collapsed": True})
     tools: ToolSettings = Field(default_factory=ToolSettings, title='工具', json_schema_extra={"x-ui-collapsed": True})
+    guardrails: GuardrailSettings = Field(default_factory=GuardrailSettings, title="群额度与审核")
+    operations: OperationSettings = Field(default_factory=OperationSettings, title="模型路由与运维")
+    qq: QQSettings = Field(default_factory=QQSettings, title="QQ 群工具")
+    workspaces: WorkspaceSettings = Field(default_factory=WorkspaceSettings, title="隔离工作区")
 
     @model_validator(mode="before")
     @classmethod

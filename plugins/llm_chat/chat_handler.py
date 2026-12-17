@@ -6,7 +6,7 @@ import re
 from typing import Any
 import asyncio
 from functools import partial
-from contextlib import suppress
+from contextlib import suppress, nullcontext
 
 from arclet.entari import At, Session, MessageCreatedEvent, plugin, plugin_config
 from arclet.letoderea import STOP, BLOCK
@@ -36,14 +36,13 @@ from .chat_context import (
     build_image_notes,
     render_user_storage,
     serialize_user_turn,
-    collect_message_images,
     reply_with_image_views,
     model_supports_image_input,
     build_multimodal_user_content,
     register_message_image_inputs,
 )
 from .image_inputs import ImageInputs, image_inputs_scope, current_image_inputs
-from .reply_record import bind_reply_record
+from .reply_record import bind_bot_reply, bind_reply_record, group_reply_targets_scope
 from .steer_inputs import bind_steer_inputs
 from .tool_runtime import get_registered_tool_schemas
 from .channel_turns import steer_participant_turn, cancel_active_participant_turns
@@ -51,25 +50,27 @@ from .memory.worker import cancel_pending_extractions, schedule_memory_extractio
 from .reply_context import collect_reply_context
 from .delivery_audit import delivery_audit_scope, current_delivery_audit
 from .group_delivery import group_delivery_scope
+from .turn_lifecycle import settle_owned
 from .chat_completion import settle_chat_response
+from .context_builder import build_baseline_fingerprint
 from .forward_context import resolve_merged_forward_messages
 from .tools._delivery import send_with_delivery
 from .agent_turn_setup import PreparedAgentTurn, prepare_agent_turn
+from .core.personality import resolve_persona
 from .agent_attachments import capture_user_input_images
 from .questions.runtime import close_question_runtime
 from .reaction_feedback import (
     ReactionFeedback,
     MessageReactionFeedback,
     settle_reaction_update,
-    llm_chat_reaction_scope,
 )
-from .native_image_delivery import native_image_delivery_scope
+from .operations.routing import chat_accepts_image
 from .member_continuation import dialogue_control_scope, current_dialogue_control
-from .turn_lifecycle import settle_owned
+from .native_image_delivery import native_image_delivery_scope
 
 _LOGGER = log.wrapper("[llm_chat]")
 _CHAT_FAILURE_REPLY = "这次回复没有成功，请稍后重试。"
-_MEDIA_FAILURE_REPLY = "这次图片处理没有成功，请重新发送原图后再试。"
+_MEDIA_FAILURE_REPLY = "这次没有完成图片处理。"
 
 
 async def _addressed_to_me(session: Session, is_reply_me: bool = False, is_notice_me: bool = False) -> bool:
@@ -114,7 +115,7 @@ async def _run_member_chat(session: Session, ctx: Contexts):
     try:
         return await handle_chat_turn(session, ctx)
     finally:
-        if state is None or not state.exchange_settled:
+        if state is None or not (state.exchange_settled or state.closed):
             admission = ctx.get("$llm_chat_member_admission")
             if admission is not None:
                 from .participant_exchanges import close_scope_exchanges
@@ -137,16 +138,17 @@ async def handle_chat_turn(
         raise asyncio.CancelledError("Member owner is no longer current")
     reaction = MessageReactionFeedback(session, _LOGGER.warning)
     inputs = ImageInputs(warn=_LOGGER.warning)
+    admission = ctx.get("$llm_chat_member_admission")
     with (
         group_delivery_scope(session),
+        group_reply_targets_scope(session, admission.policy.scope_id) if admission is not None else nullcontext(),
         delivery_audit_scope(session, _LOGGER.warning),
-        llm_chat_reaction_scope(reaction),
         main_model_scope(),
         image_inputs_scope(inputs),
         dialogue_control_scope(),
     ):
         try:
-            await reaction.set_stage("processing")
+            await reaction.start()
             result = await _run_chat(session, ctx, reaction, steering)
             if not reaction.terminal:
                 await reaction.finish("failed")
@@ -175,21 +177,35 @@ async def _run_chat(
     active_config = config
     model_text = session.elements.extract_plain_text().strip()
     raw_user_text = model_text
-    message_images = collect_message_images(session)
+    admission = ctx.get("$llm_chat_member_admission")
+    quoted_body = None
     channel_id = session.channel.id
     inputs = current_image_inputs()
     if inputs is None:
         raise RuntimeError("Chat image inputs were not bound")
-    reply_to = await bind_reply_record(session, collect_reply_context(session), warn=_LOGGER.warning)
-    register_message_image_inputs(session, inputs, reply_to=reply_to)
+    if admission is not None and admission.quoted_message_id:
+        persona = resolve_persona(active_config.persona, admission.policy.persona_key)
+        persona_hash = build_baseline_fingerprint(
+            model_name="", persona=persona.baseline_text, tool_schemas=(),
+        ).persona_hash
+        reply_to, quoted_body = await bind_bot_reply(
+            session, admission.policy.scope_id, admission.quoted_message_id,
+            persona_hash=persona_hash, warn=_LOGGER.warning,
+        )
+    else:
+        reply_to = await bind_reply_record(session, collect_reply_context(session), warn=_LOGGER.warning)
+    register_message_image_inputs(session, inputs, reply_to=reply_to, quoted_body=quoted_body)
+    has_images = bool(inputs.input_views(session=session))
 
     try:
-        forwarded_messages = await resolve_merged_forward_messages(active_config, session, _LOGGER.warning)
+        forwarded_messages = await resolve_merged_forward_messages(
+            active_config, session, _LOGGER.warning, quoted_body=quoted_body,
+        )
     except Exception as exc:
         _LOGGER.warning(f"merged forward normalization failed: {type(exc).__name__}")
         forwarded_messages = []
 
-    if not model_text and not message_images and not forwarded_messages and reply_to is None:
+    if not model_text and not has_images and not forwarded_messages and reply_to is None:
         await reaction.finish("failed")
         return BLOCK
 
@@ -198,7 +214,10 @@ async def _run_chat(
     except ModelNotFoundError as exc:
         _LOGGER.warning(f"channel model resolve failed, using global default: {summarize_exception(exc)}")
         model_name = None
-    supports_image_input = model_supports_image_input(model_name)
+    supports_image_input = chat_accepts_image(
+        active_config.operations, model_name, channel_id, has_image_inputs=has_images,
+        legacy_supports_images=model_supports_image_input(model_name),
+    )
     inputs.supports_image_input = supports_image_input
 
     try:
@@ -264,6 +283,7 @@ async def _run_chat(
         input_attachments=input_attachments,
         image_inputs=inputs,
         is_operator=await _is_operator(session),
+        member_admission=admission,
     )
     inputs.commit_input_audit()
     from .questions.runtime import current_question_resume
@@ -339,8 +359,6 @@ async def run_prepared_agent_turn(
 
     try:
         try:
-            if reaction is not None:
-                await reaction.set_stage("thinking")
             with native_image_delivery_scope(partial(turn.prepare_model_images, session)):
                 response = await generate_chat_response(
                     chat_messages,
@@ -360,6 +378,7 @@ async def run_prepared_agent_turn(
                     resolution=resolution,
                     complete=complete,
                     native_session=session,
+                    operations=active_config.operations,
                 )
         except asyncio.CancelledError:
             turn.capture_tool_events()
@@ -422,6 +441,10 @@ async def run_prepared_agent_turn(
                 steering = current_steering()
                 if steering is not None:
                     steering.exchange_settled = True
+                    steering.continuation.confirmed = (
+                        turn_status == "completed" and continuation == "listen"
+                        and delivery_state.delivery_attempts == delivery_state.confirmed_deliveries > 0
+                    )
             if (
                 agent_access.trigger_kind == "message"
                 and turn_status in {"completed", "silent", "declined"}

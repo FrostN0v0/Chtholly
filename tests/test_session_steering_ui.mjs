@@ -397,7 +397,7 @@ test("unapplied receipt uses its recorded checkpoint without claiming applicatio
   }]);
   const supplement = ui.cards()[1];
   assert.match(supplement.textContent, /\u672a\u5e94\u7528/);
-  assert.match(supplement.textContent, /turn_failed/);
+  assert.match(supplement.textContent, /轮次失败/);
   assert.ok(!supplement.textContent.includes(ui.panel.formatDate(appliedAt)));
 });
 
@@ -1147,7 +1147,7 @@ test("outgoing image origins travel with their own image, not the previous searc
   assert.equal(cards[0].querySelector(".image-origin-prompt").textContent, "提示词：Watercolour of a quiet lake");
   assert.equal(cards[1].querySelector(".image-origin-prompt"), null);
   const actions = feed.target.querySelectorAll(".tool-action");
-  assert.deepEqual(actions.map((row) => row.querySelector(".tool-action-name").textContent), ["send_msg", "finish_turn"]);
+  assert.deepEqual(actions.map((row) => row.querySelector(".tool-action-name").textContent), ["send_msg", "结束回合"]);
   assert.ok(actions.every((row) => !row.querySelector("summary")));
   assert.equal(feed.target.querySelector(".call-panel"), null);
   assert.doesNotMatch(feed.target.textContent, /wrong field|guidance|segments|outcome:|参数/);
@@ -1845,28 +1845,31 @@ test("scope settings preserve inheritance, require CAS, and keep conflicts visib
   const target = new ui.Element("section"); ui.document.body.append(target);
   const owner = { scope_ref: "scope" }, calls = [];
   const original = { persona_key: "alpha", persona_inherited: true, personas: [{ key: "alpha", name: "Alpha" }], participation: "followup", etag: '"revision:1"', channel_kind: "text" };
+  Object.assign(original, { model: "openai/gpt-6.3-astra", fast_requested: true });
   let conflict = false, saved = 0;
   const editor = ui.settings.create({ ...ui.panel.hooks, async request(path, options = {}) {
     calls.push({ path, options });
     if (!options.method) return { item: original };
     if (conflict) throw new Error("频道设置已被其他操作修改");
-    return { item: { ...original, participation: "directed", etag: '"revision:2"' } };
+    return { item: { ...original, participation: "ambient", etag: '"revision:2"' } };
   }, saved() { ++saved; } });
   await editor.open(target, owner);
-  assert.deepEqual(target.querySelectorAll("select")[1].querySelectorAll("option").map((option) => option.value), ["directed", "followup"]);
+  assert.match(target.textContent, /gpt-6\.3-astra · Fast/);
+  assert.deepEqual(target.querySelectorAll("select")[1].querySelectorAll("option").map((option) => option.value), ["directed", "followup", "ambient"]);
   assert.equal(target.querySelector("input"), null);
-  target.querySelectorAll("select")[1].value = "directed";
+  target.querySelectorAll("select")[1].value = "ambient";
   await click(target.querySelectorAll("button").find((item) => item.textContent === "保存频道设置"));
   assert.equal(calls[1].options.method, "PUT");
   assert.equal(calls[1].options.headers["If-Match"], original.etag);
-  assert.deepEqual(JSON.parse(calls[1].options.body), { participation: "directed" });
+  assert.deepEqual(JSON.parse(calls[1].options.body), { participation: "ambient" });
   assert.equal(saved, 1);
   assert.match(target.textContent, /频道设置已保存/);
+  assert.equal(target.querySelectorAll("select")[1].value, "ambient");
   conflict = true;
   await click(target.querySelectorAll("button").find((item) => item.textContent === "保存频道设置"));
   assert.equal(calls[2].options.headers["If-Match"], '"revision:2"');
   assert.equal(saved, 1);
-  assert.match(target.querySelector(".error").textContent, /未显示为保存成功/);
+  assert.match(target.querySelector(".error").textContent, /频道设置已被其他操作修改/);
   assert.equal(target.querySelectorAll("button").find((item) => item.textContent === "保存频道设置").disabled, true);
 });
 
@@ -1901,10 +1904,11 @@ test("confirmed response text appears once while failed control calls remain aud
   const flow = ui.panel.native(bundle);
   assert.equal(flow.textContent.match(/confirmed deduplicated/g).length, 1);
   assert.match(flow.querySelector(".model-record").textContent, /model-deduplicated/);
-  const controls = flow.querySelectorAll(".tool-record").filter((item) => item.textContent.includes("finish_turn"));
+  const controls = flow.querySelectorAll(".tool-record").filter((item) => item.textContent.includes("结束回合"));
   assert.equal(controls.length, 1);
-  assert.match(controls[0].textContent, /Delivery was not confirmed/);
-  assert.equal(ui.panel.calls(bundle).filter((item) => item.textContent.includes("finish_turn")).length, 2);
+  assert.match(controls[0].textContent, /失败/);
+  assert.doesNotMatch(controls[0].textContent, /Delivery was not confirmed|参数|结果/);
+  assert.equal(ui.panel.calls(bundle).filter((item) => item.textContent.includes("结束回合")).length, 2);
 });
 
 test("model details show current input and long captured output without fetching system prompts", async () => {
@@ -2133,7 +2137,7 @@ test("expired contact proposals retain delivered prefixes and unknown in-flight 
   assert.doesNotMatch(contacts[2].textContent, /确认送达 0/);
 });
 
-test("the timeline shows the searched phrase and model prose; source titles wait for explicit opening", async () => {
+test("model prose is visible while search keywords and sources wait for explicit opening", async () => {
   const ui = page(), evidence = [];
   const turn = activityTurn("hybrid", "2026-10-28T00:00:02Z"); turn.turn.sequence = 17;
   turn.reading = [
@@ -2180,7 +2184,8 @@ test("the timeline shows the searched phrase and model prose; source titles wait
   const steps = [first, tool, second, orphan, aggregate].map((row) => row.querySelector(".activity-call-detail"));
   assert.ok(steps.every((fold) => fold.tagName === "DETAILS" && fold.firstElementChild.tagName === "SUMMARY" && !fold.open));
   assert.match(first.textContent, /模型请求 1.*model-a.*成功.*820 ms/);
-  assert.match(tool.textContent, /web_search.*「park」.*0 ms/);
+  assert.match(tool.textContent, /web_search.*0 ms/);
+  assert.doesNotMatch(tool.textContent, /park/);
   assert.match(second.textContent, /模型请求 2.*失败.*1.40 s/);
   assert.match(orphan.textContent, /模型响应.*已记录/);
   assert.match(aggregate.textContent, /历史模型尝试/);
@@ -2202,6 +2207,7 @@ test("the timeline shows the searched phrase and model prose; source titles wait
   assert.deepEqual(feed.calls.slice(1), ["/turns/hybrid/bundle?view=call&event_ref=first", "/turns/hybrid/bundle?view=call&event_ref=second", "/turns/hybrid/bundle?view=call&event_ref=orphan", "/turns/hybrid/bundle?view=call&event_ref=aggregate"]);
   const callReads = feed.calls.length;
   steps[1].open = true; await flush();
+  assert.match(steps[1].textContent, /搜索词：park/);
   assert.match(steps[1].textContent, /Route through the park/);
   assert.doesNotMatch(steps[1].textContent, /SECRET|PRIVATE REQUEST|guidance/);
   assert.deepEqual(feed.calls.slice(callReads), ["/turns/hybrid/bundle?view=call&event_ref=lookup"]);

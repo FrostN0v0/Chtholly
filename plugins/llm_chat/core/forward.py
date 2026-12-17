@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from collections.abc import Mapping, Sequence
 from typing_extensions import NotRequired
 
+from ..content.cards import render_card, forward_card_id
+
 ForwardSource = Literal["direct", "quoted"]
 ForwardedSpeakerRole = Literal["assistant", "participant", "unknown"]
 MAX_FORWARD_IMAGES = 32
@@ -43,6 +45,7 @@ class ForwardPart:
     kind: ForwardPartKind
     text: str = ""
     source: str | None = None
+    embedded: object = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,17 +119,25 @@ def _parse_segment(raw: object) -> ForwardPart | None:
     if segment_type == "video":
         return ForwardPart("video", source=_media_source(data))
     if segment_type == "file":
-        return ForwardPart("file", text=_first_text(data, "name", "file_name", "file"))
+        name = _first_text(data, "name", "file_name").replace("\\", "/").rpartition("/")[2]
+        return ForwardPart("file", text=_compact(name)[:128])
     if segment_type in {"face", "emoji"}:
         return ForwardPart("emoji", text=_first_text(data, "name", "id"))
     if segment_type in {"json", "xml", "share", "music"}:
-        return ForwardPart("card")
+        identifier = forward_card_id(segment_type, data)
+        return ForwardPart("forward", source=identifier) if identifier else ForwardPart(
+            "card", text=render_card(segment_type, data),
+        )
     if segment_type == "reply":
         return ForwardPart("reply")
     if segment_type in {"forward", "node"}:
+        embedded = _as_sequence(data.get("messages", data.get("content")))
+        if segment_type == "node" and embedded is not None:
+            embedded = (segment,)
         return ForwardPart(
             "forward",
             source=_first_text(data, "id", "message_id", "resId", "resid", "m_resid") or None,
+            embedded=embedded,
         )
 
     fallback = _compact(_first_text(data, "text", "summary", "name"))
@@ -151,7 +162,12 @@ def _node_data(raw: object) -> tuple[Mapping[str, object] | None, object, str]:
 def parse_forward_payload(payload: object) -> list[ForwardNode]:
     """Parse common OneBot get_forward_msg response variants."""
     root = _as_mapping(payload)
-    raw_messages = _as_sequence(root.get("messages")) if root is not None else None
+    if root is not None:
+        root = _as_mapping(root.get("data")) or root
+    raw_messages = (
+        _as_sequence(root.get("messages", root.get("message", root.get("content"))))
+        if root is not None else _as_sequence(payload)
+    )
     if raw_messages is None:
         return []
 
@@ -215,7 +231,7 @@ def _render_part(part: ForwardPart, image_descriptions: Mapping[str, str]) -> st
     if part.kind == "emoji":
         return f"[Emoji: {part.text}]" if part.text else "[Emoji]"
     if part.kind == "card":
-        return "[Card message]"
+        return f"[Card: {part.text}]" if part.text else "[Card message]"
     if part.kind == "reply":
         return "[Reply reference]"
     if part.kind == "forward":

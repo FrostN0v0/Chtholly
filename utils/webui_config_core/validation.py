@@ -85,9 +85,9 @@ def normalize_model_defaults(config: Mapping[str, object]) -> dict[str, object]:
     return result
 
 
-def _validate_models(plugin: Mapping[str, object], path: str, env: Mapping[str, str]) -> None:
+def _validate_models(plugin: Mapping[str, object], path: str, env: Mapping[str, str]) -> set[str]:
     if "models" not in plugin:
-        return
+        return set()
     models = plugin["models"]
     if not isinstance(models, list) or not models:
         raise ConfigValidationError("Models must be a nonempty array", path=f"{path}.models")
@@ -118,6 +118,7 @@ def _validate_models(plugin: Mapping[str, object], path: str, env: Mapping[str, 
                 raise ConfigValidationError("Model field must be a string or null", path=f"{location}.{field}")
         if "extra" in model and not isinstance(model["extra"], Mapping):
             raise ConfigValidationError("Model extra must be an object", path=f"{location}.extra")
+    return set(identifiers)
 
 
 def _reject_legacy_chat_config(plugin: Mapping[str, object], path: str) -> None:
@@ -269,6 +270,8 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
             _reject_legacy_chat_config(plugin, _path("config.plugins", key))
     _validate_server_adapters(body, plugins, env)
     _validate_values(config, env, "config", set())
+    model_names: set[str] = set()
+    chat_configs: list[tuple[Mapping[str, object], str]] = []
     for key, plugin in plugins.items():
         location = _path("config.plugins", key)
         if isinstance(key, str) and key.startswith("$"):
@@ -276,9 +279,22 @@ def validate_config(config: Mapping[str, object], env: Mapping[str, str]) -> Map
         if not isinstance(plugin, Mapping):
             raise ConfigValidationError("Plugin configuration must be an object", path=location)
         if _is_llm(key):
-            _validate_models(plugin, location, env)
+            model_names.update(_validate_models(plugin, location, env))
         elif _is_llm_chat(key):
             validate_llm_chat_config(plugin, location, env=env)
+            chat_configs.append((plugin, location))
+    for plugin, location in chat_configs:
+        operations = plugin.get("operations")
+        if not isinstance(operations, Mapping) or not isinstance(routes := operations.get("routes"), Mapping):
+            continue
+        from plugins.llm_chat.operations import CURRENT_MODEL
+
+        for task, names in interpolate_config_values(routes, env).items():
+            if any(name != CURRENT_MODEL and name not in model_names for name in names):
+                raise ConfigValidationError(
+                    "Routed model must be registered in the LLM plugin", code="unknown_model",
+                    path=f"{location}.operations.routes.{task}",
+                )
     return config
 
 

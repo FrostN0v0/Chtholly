@@ -13,7 +13,7 @@ from arclet.letoderea import Contexts
 from native_chat_helpers import install_provider, native_tools, response, tool_call
 
 from scripts.probe_send_msg import run_probe
-from plugins.llm_chat.core.delivery import DeliveryState
+from plugins.llm_chat.core.delivery import DeliveryState, DeliveryLimits
 from plugins.llm_chat.core.tool_trace import ToolTraceRecorder
 from plugins.llm_chat.generation import generate_chat_response
 from plugins.llm_chat.group_delivery import group_delivery_scope
@@ -89,16 +89,36 @@ async def test_native_validation_errors_expose_only_bounded_schema_paths(native_
     assert state.text_messages == state.media_messages == state.text_chars == state.delivery_attempts == 0
 
 
-async def test_native_explicit_tags_do_not_bypass_packed_prose_validation(native_transport, monkeypatch):
-    result, state, _trace = await _rejected_call(native_transport, monkeypatch, [
-        {"type": "text", "text": "A separate opening reaction."},
-        {"type": "break"},
-        {"type": "text", "text": "An unrelated follow-up paragraph."},
+async def test_native_send_delivers_multiline_prose_in_separate_messages(native_transport, monkeypatch):
+    session = native_transport.session()
+    state = DeliveryState(limits=DeliveryLimits(0, 0, 0))
+
+    async def no_resolution(_session, _reference):
+        raise AssertionError("A text-only message must not resolve a mention")
+
+    install_provider(monkeypatch, [
+        response(calls=[tool_call("send_msg", {"segments": [
+            {"type": "text", "text": "A first paragraph."},
+            {"type": "break"},
+            {"type": "text", "text": "A second paragraph."},
+        ]}, "multiline-native-send")]),
+        response("[END_OF_RESPONSE]"),
     ])
-    assert result["ok"] is False
-    assert "multiple ordinary prose paragraphs or lines" in result["error"]
-    assert native_transport.network.wire == []
-    assert state.delivery_attempts == state.text_messages == state.media_messages == 0
+
+    async with native_tools() as dispatcher:
+        register_send_msg(dispatcher, SendMsgToolContext(no_resolution))
+        await generate_chat_response(
+            [{"role": "user", "content": "Send these two conversational beats."}],
+            system="Use the supplied wording.", model="test-model", channel_id=session.channel.id,
+            ctx=Contexts({ITEM_SESSION: session}), web_limits=WebAccessLimits(0, 0, 0), delivery_state=state,
+        )
+
+    wire = native_transport.network.wire
+    assert len(wire) == len(native_transport.network.receipts) == 2
+    assert [MessageChain.of(item["content"]).extract_plain_text() for item in wire] == [
+        "A first paragraph.", "A second paragraph.",
+    ]
+    assert state.delivered_texts == ["A first paragraph.", "A second paragraph."]
 
 
 @pytest.mark.parametrize("reference", ["message_" + "a" * 32, "raw-platform-id", "", None])

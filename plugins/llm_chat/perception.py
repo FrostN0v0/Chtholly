@@ -29,6 +29,13 @@ class MentionedParticipant(TypedDict):
     participant_ref: NotRequired[str]
 
 
+class MessageImageState(TypedDict):
+    native_message_id: str
+    revision: int
+    content: str
+    image_count: int
+
+
 class ChannelPerceptionLike(Protocol):
     async def resolve_current_participant(self, session: Session) -> ParticipantSnapshotLike: ...
     async def resolve_participant_by_platform_user(
@@ -58,6 +65,12 @@ class ChannelPerceptionLike(Protocol):
     async def replied_message(self, session: Session) -> dict[str, object] | None: ...
 
     async def message_image_sources(self, session: Session, cursor: str) -> list[str]: ...
+
+    async def message_image_state(
+        self, platform: str, account_id: str, channel_id: str, cursor: str
+    ) -> MessageImageState | None: ...
+
+    async def message_file_target(self, session: Session, cursor: str) -> tuple[str, str] | None: ...
 
 
     async def find_participants(

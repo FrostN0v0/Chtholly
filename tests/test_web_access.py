@@ -581,6 +581,9 @@ async def test_public_browser_page_rethrows_errors_suppressed_by_browser_context
         async def route_web_socket(self, *_args: object) -> None:
             return None
 
+        async def add_init_script(self, *_args: object) -> None:
+            return None
+
     class Page:
         context = PageContext()
 
@@ -680,19 +683,16 @@ def test_webpage_screenshot_and_page_read_share_generation_budget(web_access_mod
             web_access_module.consume_llm_chat_web_access("screenshot_web_page")
 
 
-def test_web_reference_capture_budget_requires_independent_current_turn_authorization(
-    web_access_module: ModuleType,
-) -> None:
-    limits = web_access_module.WebAccessLimits(0, 2, 2)
-
+def test_web_reference_capture_shares_read_and_total_budgets(web_access_module: ModuleType) -> None:
+    limits = web_access_module.WebAccessLimits(1, 2, 3)
     with web_access_module.llm_chat_web_access_scope(limits):
-        with pytest.raises(web_access_module.WebAccessError, match="explicit web-reference image request"):
-            web_access_module.consume_llm_chat_web_access("capture_web_reference")
-        web_access_module.consume_llm_chat_web_access("screenshot_web_page")
-
-    with web_access_module.llm_chat_web_access_scope(limits, allow_reference_capture=True):
         web_access_module.consume_llm_chat_web_access("capture_web_reference")
         web_access_module.consume_llm_chat_web_access("screenshot_web_page")
+        with pytest.raises(web_access_module.WebAccessError, match="read_web_page budget exhausted"):
+            web_access_module.consume_llm_chat_web_access("capture_web_reference")
+        web_access_module.consume_llm_chat_web_access("web_search")
+        with pytest.raises(web_access_module.WebAccessError, match="Web access budget exhausted"):
+            web_access_module.consume_llm_chat_web_access("capture_web_reference")
 
 
 def test_web_access_budget_enforces_specific_and_total_limits(web_access_module: ModuleType) -> None:
