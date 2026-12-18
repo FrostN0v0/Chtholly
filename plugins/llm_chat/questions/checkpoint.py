@@ -134,16 +134,27 @@ def build_checkpoint(
 
 def checkpoint_media(checkpoint: Mapping[str, object]) -> list[dict[str, object]]:
     media = checkpoint.get("media")
-    if isinstance(media, list):
-        return media
     resources = checkpoint.get("resources")
+    items = list(media) if isinstance(media, list) else []
     if not isinstance(resources, list):
-        return []
-    return [
-        {**item, "role": item["required_role"]}
-        for item in resources
-        if isinstance(item, dict) and item.get("required_role") in {"source", "reference"}
-    ]
+        return items
+    # A history read can leave scoped assets with no assigned role. They are
+    # candidates, not preselected bases. Reauthorization issues their new refs.
+    known = {item.get("resource_ref") for item in items}
+    for asset in resources:
+        if not isinstance(asset, dict):
+            continue
+        ref = asset.get("resource_ref")
+        role = asset.get("required_role")
+        if ref and ref in known:
+            continue
+        if role not in {"source", "reference"}:
+            if not ref or asset.get("source") not in {"direct", "quoted", "channel"}:
+                continue
+            role = "input"
+        items.append({**asset, "role": role})
+        known.add(ref)
+    return items
 
 
 def visible_checkpoint(checkpoint: Mapping[str, object]) -> dict[str, object]:
@@ -163,18 +174,18 @@ def visible_checkpoint(checkpoint: Mapping[str, object]) -> dict[str, object]:
 
 
 def _merge_media(previous: Mapping[str, object], current: Mapping[str, object]) -> list[dict[str, object]]:
-    # The first established base stays the base. Keep all ordered references,
-    # distinguishing positions even when two pictures have identical pixels.
+    # Preserve independently selected sources and ordered references across re-asks.
     selected: dict[tuple[object, ...], dict[str, object]] = {}
     for item in (*checkpoint_media(previous), *checkpoint_media(current)):
         role, record = item["role"], item.get("record")
-        if role == "source":
-            key = (role,)
+        if ref := item.get("resource_ref"):
+            key = ("asset", ref)
         elif isinstance(record, Mapping):
-            key = (role, record["native_id"], record["revision"], record["index"])
+            key = ("record", record["native_id"], record["revision"], record["index"])
         else:
-            key = (role, item.get("resource_ref") or item.get("digest") or arguments_digest(item))
-        selected.setdefault(key, item)
+            key = (role, item.get("digest") or arguments_digest(item))
+        if key not in selected or (selected[key]["role"] == "input" and role != "input"):
+            selected[key] = item
     return list(selected.values())
 
 

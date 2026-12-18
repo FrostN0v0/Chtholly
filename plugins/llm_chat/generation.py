@@ -76,11 +76,12 @@ _MEDIA_RECOVERY_SUFFIX = (
     "[MEDIA_UNAVAILABLE], or explicitly decline. Never claim unsent media was sent."
 )
 _IMAGE_EDIT_GUIDANCE = (
-    "Edit the exact original requested by the user. If they replied to an image, use that native quote's "
-    "image_ref, not an attachment from another message. If its image_ref is missing or unavailable, first call "
-    "read_channel_messages(quoted=true) for that one message. Without a supplied target, use authorized history "
-    "to locate the intended original; ask for a resend only when the intended image cannot be recovered. "
-    "Never replace a specified original with a similar image or new generation."
+    "Select the requested originals from current authorized inputs and task context. When the user means "
+    "the image they replied to, use that exact message's image_ref; if missing, read_channel_messages(quoted=true). "
+    "A quoted text question is not an image source. For earlier images use task_image_recovery, reacquired assets "
+    "or relevant history. If several originals need independent edits, call edit_image once per original and "
+    "send each result. Never substitute another image or a new generation. Ask for missing input only if a target "
+    "cannot be identified or recovered; do not ask the user to change how they reply."
 )
 _WEB_REFERENCE_GUIDANCE = (
     "Use matched original web image pixels issued by the authorized web tools as visual reference inputs, "

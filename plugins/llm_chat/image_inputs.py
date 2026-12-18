@@ -12,7 +12,7 @@ from secrets import token_hex
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace, dataclass
-from collections.abc import Mapping, Callable, Hashable, Iterator, Sequence, Awaitable
+from collections.abc import Mapping, Callable, Hashable, Iterator, Awaitable
 
 from arclet.entari import Session
 from utils.request_text import request_clauses
@@ -111,6 +111,7 @@ class _Input:
     source_message_id: str = ""
     source_index: int = 0
     source_cursor: str = ""
+    source_version: tuple[str, int] | None = None
     produced: bool = False
     source_site: str = ""
 
@@ -158,8 +159,7 @@ class ImageInputs:
         self._input_offsets: dict[tuple[str, ...], int] = {}
         self._byte_count = 0
         self._inspections: dict[str, ImageInspection] = {}
-        self._bound_source_owner: tuple[str, ...] | None = None
-        self._task_image_candidates: frozenset[str] | None = None
+        self._edit_request_owner: tuple[str, ...] | None = None
 
     def _check(self, session: Session) -> tuple[str, ...]:
         if self._closed or (self._steering is not None and self._steering.closed):
@@ -392,6 +392,9 @@ class ImageInputs:
         if purpose == "collect" and self._owner is not None and entry.owner[:4] != self._owner[:4]:
             raise ImageInputError("Another participant's image cannot enter the current user's collection")
         if entry.snapshot is not None:
+            if entry.source_version is not None and purpose in {"edit", "reference"}:
+                await self._validate_snapshot_source(session, entry)
+                self._check(session)
             return entry.snapshot
         acquisition = entry.acquisition
         if acquisition.error:
@@ -459,16 +462,23 @@ class ImageInputs:
         from .image_resources.store import source_state
 
         state = await source_state(access.scope_id, entry.source_message_id, entry.source_cursor)
+        if state is not None and state["deleted"]:
+            raise ImageInputError("The historical image source is no longer visible")
+        version = (state["message_ref"], state["revision"]) if state is not None else None
+        if entry.source_version is not None and version != entry.source_version:
+            raise ImageInputError("The historical image source changed or is no longer visible")
         if entry.source == "channel" and entry.source_cursor:
             if (
                 state is None
-                or state["deleted"]
                 or not 0 < entry.source_index <= state["image_count"]
                 or (state["platform"], state["account_id"], state["channel_id"]) != _session_owner(session)[:3]
             ):
                 raise ImageInputError("The historical image source is no longer visible")
             entry.source_message_id = state["native_message_id"]
-        if state is not None and (state["deleted"] or state["no_save"]):
+        entry.source_version = version
+        if state is not None and state["no_save"]:
+            if entry.snapshot is not None and not entry.snapshot.no_save:
+                raise ImageInputError("The image source was restricted after acquisition")
             entry.no_save = True
 
     async def _persist_snapshot(self, session: Session, entry: _Input) -> None:
@@ -544,113 +554,53 @@ class ImageInputs:
         if entry.owner == owner and entry.source == "channel":
             entry.source_message_id = self._quote_id(session)
 
-    def bind_task_image_candidates(self, refs: Sequence[str]) -> None:
-        """Restrict unresolved source selection to the exact restored task inputs."""
-        self._task_image_candidates = frozenset(refs)
-
-    def refresh_edit_target(self, session: Session) -> Session:
-        target_session = self.edit_request_session(session)
+    def refresh_edit_target(self, session: Session) -> None:
+        """A new edit request from steer needs fresh results, not a second permission check on the quote."""
+        owner = _session_owner(self.edit_request_session(session))
         requirements = current_media_requirements()
-        if (
-            requirements is not None and self._bound_source_owner is not None
-            and self._bound_source_owner != _session_owner(target_session)
-        ):
-            requirements.required_source = None
+        if requirements is not None and self._edit_request_owner not in (None, owner):
+            requirements.edit_sources.clear()
             requirements.receipts[:] = [receipt for receipt in requirements.receipts if receipt[0] != "image"]
-            self._bound_source_owner = None
-        return target_session
+        self._edit_request_owner = owner
 
-    async def bind_media_requirements(self, session: Session, *, edit_ref: str | None = None) -> None:
-        """Resolve the actual input, never infer a replacement from a selected tool reference."""
+    async def bind_generation_reference(self, session: Session) -> None:
+        """Carry a single supplied reference for creation, never infer an edit source."""
         from .agent_context import current_agent_access
         from .image_resources.store import mark_required_resource
 
         requirements = current_media_requirements()
-        if requirements is None:
+        if requirements is None or requirements.intent.requires_source_edit or requirements.required_references:
             return
         access = current_agent_access()
         raw = " ".join(request_clauses(access.raw_user_text)) if access is not None else ""
-        editing = requirements.intent.requires_source_edit
         reference_requested = (
             requirements.intent.media_requested
             and not requirements.intent.requires_web_reference
             and bool(re.search(r"参考|参照|仿照|照着|根据.{0,12}(?:图|照片)|based on|reference", raw, re.IGNORECASE))
         )
-        if not editing and not reference_requested:
-            return
-        target_session = self.refresh_edit_target(session) if editing else session
-        owner = self._check(target_session)
-        if (editing and requirements.required_source is not None) or (not editing and requirements.required_references):
-            exact_source = requirements.required_source
-            if edit_ref is not None and exact_source is not None and edit_ref != exact_source[0]:
-                raise ImageInputError("This edit must use the previously selected exact source image")
+        if not reference_requested:
             return
 
-        task_candidates = self._task_image_candidates if editing else None
-        quote_id = self._quote_id(target_session) if editing and task_candidates is None else ""
-        if task_candidates is not None:
-            originals = {ref: self._entries[ref] for ref in task_candidates if ref in self._entries}
-            if edit_ref is not None and edit_ref not in originals:
-                raise ImageInputError("The edit requires one of the exact original task images; do not substitute a new image")
-        elif quote_id:
-            originals = {
-                ref: entry for ref, entry in self._entries.items()
-                if entry.owner == owner and entry.source in {"quoted", "channel"}
-                and entry.source_message_id == quote_id
-            }
-        else:
-            originals = {
-                ref: entry for ref, entry in self._entries.items()
-                if entry.owner == owner and entry.source in {"direct", "quoted"}
-                and (entry.index > 0 or not entry.resource_ref)
-            }
+        owner = self._check(session)
+        originals = {
+            ref: entry for ref, entry in self._entries.items()
+            if entry.owner == owner and entry.source in {"direct", "quoted"}
+            and (entry.index > 0 or not entry.resource_ref)
+        }
         ordinal = re.search(r"第\s*([1-9][0-9]?|[一二三四五六七八九十])\s*(?:张|幅|个)?\s*(?:图|照片)", raw)
-        if ordinal and (originals or quote_id) and task_candidates is None:
+        if ordinal:
             value = ordinal.group(1)
             position = int(value) if value.isdigit() else "一二三四五六七八九十".index(value) + 1
             originals = {
                 ref: entry for ref, entry in originals.items()
-                if (entry.source_index if quote_id else entry.original_index) == position
+                if entry.original_index == position
             }
-            if not originals and edit_ref is not None:
-                raise ImageInputError("The requested original image position is unavailable")
-        if edit_ref is not None and (originals or quote_id) and edit_ref not in originals:
-            if quote_id and not originals:
-                raise ImageInputError("Read the exact quoted message with read_channel_messages(quoted=true) for its original image")
-            raise ImageInputError("The selected image is not the original requested for this edit")
-
-        selected = edit_ref if edit_ref in originals else next(iter(originals), None) if len(originals) == 1 else None
-        if selected is None and edit_ref is not None:
-            candidate = self._entries.get(edit_ref)
-            if candidate is not None and (
-                candidate.source == "channel" or not raw
-                or candidate.source == "avatar" and re.search(r"头像|\bavatar\b", raw, re.IGNORECASE)
-                or candidate.source in {"web", "web_page"}
-                and (re.search(r"网上|网页|\b(?:web|online)\b", raw, re.IGNORECASE)
-                     or access is not None and re.search(r"https?://", access.raw_user_text, re.IGNORECASE))
-                or candidate.source == "forward" and re.search(r"转发|\bforward(?:ed)?\b", raw, re.IGNORECASE)
-                or candidate.source == "generated" and candidate.produced
-                and re.search(r"(?:刚才|刚|生成的|画的).{0,12}(?:图|照片)|\b(?:generated|created) (?:image|picture)\b", raw, re.IGNORECASE)
-            ):
-                selected = edit_ref
-            elif candidate is not None:
-                raise ImageInputError("Find the intended original through channel history before editing; never use a substitute")
-        if selected is None:
+        if len(originals) != 1:
             return
-        role = "source" if editing else "reference"
-        try:
-            snapshot = await self.resolve(session, selected, purpose="edit" if editing else "reference")
-        except ImageInputError as exc:
-            if quote_id and self._entries[selected].source != "channel":
-                raise ImageInputError("Read the exact quoted message with read_channel_messages(quoted=true) for its original image") from exc
-            raise
-        if editing:
-            requirements.bind_source(snapshot.image_ref, snapshot.digest)
-            self._bound_source_owner = owner
-        else:
-            requirements.bind_references(((snapshot.image_ref, snapshot.digest),))
+        snapshot = await self.resolve(session, next(iter(originals)), purpose="reference")
+        requirements.bind_references(((snapshot.image_ref, snapshot.digest),))
         if snapshot.resource_ref:
-            await mark_required_resource(snapshot.resource_ref, role)
+            await mark_required_resource(snapshot.resource_ref, "reference")
 
     def native_image_location(self, image_ref: str) -> tuple[str, int, str, bool] | None:
         """Expose the native image position internally, never as a model capability."""

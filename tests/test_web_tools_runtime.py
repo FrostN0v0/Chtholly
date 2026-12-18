@@ -5154,6 +5154,7 @@ async def test_send_progress_before_reference_edit_without_leaking_internal_refe
                 provenance=ImageProvenance(
                     "edited",
                     source_image_ref=source_ref,
+                    source_digest=sha256(_PNG_BYTES).hexdigest(),
                     reference_image_refs=(web_ref,),
                     reference_sources=("web",),
                 ),

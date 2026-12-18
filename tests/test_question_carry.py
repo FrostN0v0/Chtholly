@@ -8,20 +8,20 @@ from dataclasses import replace
 import pytest
 from satori import Channel, ChannelType, MessageObject
 from sqlalchemy import update
-from test_image_resources import RED, BLUE, GREEN, pixel, generation
-from test_image_resources import resources as resources
-from test_questions_workflow import open_question
-from test_questions_workflow import questions_db as questions_db
+from test_image_resources import RED, BLUE, GREEN, Dispatcher, pixel, resources as resources, generation
+from test_questions_workflow import questions_db as questions_db, open_question
 from test_message_image_protocol import inline
 
 from plugins.llm_chat.models import AgentTurn
 from plugins.llm_chat.questions import store, runtime
-from plugins.llm_chat.agent_context import agent_access_scope, current_agent_access
 from plugins.llm_chat.image_inputs import ImageInputError
-from plugins.llm_chat.core.media_delivery import MediaIntent, media_intent_scope
-from plugins.llm_chat.image_resources import blobs
+from plugins.llm_chat.agent_context import agent_access_scope, current_agent_access
+from plugins.llm_chat.core.delivery import DeliveryError
+from plugins.llm_chat.image_resources import blobs, store as assets
 from plugins.llm_chat.questions.media import capture_question_media, restore_question_media
-from plugins.llm_chat.questions.checkpoint import build_checkpoint
+from plugins.llm_chat.tools.edit_image import ImageEditToolContext, register_edit_image
+from plugins.llm_chat.core.media_delivery import MediaIntent, build_media_intent, media_intent_scope
+from plugins.llm_chat.questions.checkpoint import build_checkpoint, checkpoint_media, merge_checkpoint
 from plugins.llm_chat.conversation_journal.models import JournalMessageVersion
 from plugins.llm_chat.conversation_journal.projection import project, incoming_message_elements
 
@@ -90,7 +90,6 @@ async def test_base_and_ordered_refs_survive_cache_loss_without_using_the_answer
                 )
                 for index, data in enumerate((RED, BLUE, GREEN), 1)
             ]
-            requirements.bind_source(originals[0].image_ref, originals[0].digest)
             requirements.bind_references([(image.image_ref, image.digest) for image in originals[1:]])
             checkpoint = build_checkpoint([], [], media=await capture_question_media(native))
         assert all(image.resource_ref for image in originals)
@@ -113,7 +112,7 @@ async def test_base_and_ordered_refs_survive_cache_loss_without_using_the_answer
             refs = [item["image_ref"] for item in facts]
             assert answer not in refs
             assert all(image.image_ref not in refs for image in originals)
-            assert requirements.required_source == (refs[0], originals[0].digest)
+            assert not requirements.edit_sources  # Restoring candidates is not another edit or delivery.
             assert requirements.required_references == ((refs[1], originals[1].digest), (refs[2], originals[2].digest))
             assert [
                 (await inputs.resolve(native, ref, purpose="reference")).data for ref in refs
@@ -143,7 +142,7 @@ async def test_exact_source_never_falls_back_to_unrelated_answer(resources, inva
         params["account"] = "other-bot"
     async with generation(resources, turn=2, **params) as (native, inputs):
         reads = _transport(native, message)
-        inputs.register_bytes(native, source="direct", key="answer", data=GREEN, index=1)
+        unrelated = inputs.register_bytes(native, source="direct", key="answer", data=GREEN, index=1)
         access = current_agent_access()
         assert access is not None
         with (
@@ -153,16 +152,17 @@ async def test_exact_source_never_falls_back_to_unrelated_answer(resources, inva
             facts = await restore_question_media(native, resume, session_factory=resources.factory)
             assert all("image_ref" not in item for item in facts)
             if invalid == "wrong-actor":
-                assert not facts and requirements.required_source is None
+                assert not facts
             else:
                 assert [item["available"] for item in facts if item["role"] == "source"] == [False]
-                assert requirements.required_source is not None
-                assert requirements.required_source[0].startswith("unavailable:")
+            assert not requirements.edit_sources
+            assert "image" in requirements.missing_kinds
+            assert all(item.get("image_ref") != unrelated for item in facts)
         assert reads == ([("room", "input")] if invalid == "wrong-body" else [])
 
 
 @pytest.mark.asyncio
-async def test_unresolved_base_selection_uses_original_candidates_only(resources):
+async def test_answer_can_choose_any_restored_input_without_inheriting_old_capabilities(resources):
     message = await _record(resources, RED, BLUE)
     async with generation(resources, raw="Edit this image") as (native, inputs):
         for index, data in enumerate((RED, BLUE), 1):
@@ -186,13 +186,62 @@ async def test_unresolved_base_selection_uses_original_candidates_only(resources
         ):
             restored = await restore_question_media(native, resume, session_factory=resources.factory)
             assert [item["input_index"] for item in restored] == [1, 2]
-            with pytest.raises(ImageInputError):
-                await inputs.bind_media_requirements(native, edit_ref=unrelated)
-            selected = str(restored[1]["image_ref"])
-            await inputs.bind_media_requirements(native, edit_ref=selected)
-            exact = await inputs.resolve(native, selected, purpose="edit")
-            assert requirements.required_source == (selected, exact.digest)
-            assert exact.data == BLUE
+            assert unrelated not in {item["image_ref"] for item in restored}
+            assert [
+                (await inputs.resolve(native, item["image_ref"], purpose="edit")).data for item in reversed(restored)
+            ] == [BLUE, RED]
+            assert not requirements.edit_sources
+
+
+@pytest.mark.asyncio
+async def test_text_answer_to_history_selection_reacquires_two_independent_originals(resources):
+    import base64
+
+    await _record(resources, RED, BLUE)
+    async with generation(resources, raw="把之前的合照改成漫画风") as (native, inputs):
+        previous = []
+        for index, data in enumerate((RED, BLUE), 1):
+            ref = inputs.register_bytes(
+                native, source="channel", key=index, data=data, source_message_id="input", source_index=index,
+            )
+            previous.append(await inputs.resolve(native, ref, purpose="inspect"))
+        candidates = await assets.resources_for_turn(1, "unified:actor", 1)
+        checkpoint = build_checkpoint([], candidates)
+    resume = replace(_resume(checkpoint), answer="两张都改", question="改哪张？")
+    uploads = []
+
+    async def provider(**kwargs):
+        uploads.append(kwargs["image"])
+        return {"data": [{"b64_json": base64.b64encode(GREEN).decode()}]}
+
+    edit = register_edit_image(Dispatcher(), ImageEditToolContext(
+        lambda _: SimpleNamespace(name="image", api_key="test", base_url="https://image.test", extra={}),
+        provider, pytest.fail, 2, "high", "png", 100,
+    ))
+    async with generation(resources, turn=2, raw=resume.answer) as (native, inputs):
+        native.quote = SimpleNamespace(id="text-question")
+        access = current_agent_access()
+        with (
+            agent_access_scope(replace(access, task_ref=resume.task_ref)),
+            media_intent_scope(build_media_intent(resume.answer, has_image_inputs=resume.has_task_images)),
+        ):
+            restored = await restore_question_media(native, resume)
+            sources = [item["image_ref"] for item in restored]
+            assert len(sources) == 2
+            with pytest.raises(DeliveryError, match="Unknown image reference"):
+                await edit(native, "改画风", previous[0].image_ref)
+            for ref in sources:
+                await edit(native, "改画风", ref)
+            assert sorted(uploads) == sorted([[RED], [BLUE]])
+            next_checkpoint = merge_checkpoint(checkpoint, build_checkpoint([], [], media=await capture_question_media(native)))
+            assert {item.get("resource_ref") for item in checkpoint_media(next_checkpoint) if item["role"] == "source"} == {
+                original.resource_ref for original in previous
+            }
+            async with resources.factory() as db, db.begin():
+                await db.execute(update(JournalMessageVersion).where(JournalMessageVersion.message_id == 1).values(deleted=True))
+            with pytest.raises(DeliveryError, match="no longer visible"):
+                await edit(native, "再次编辑", sources[0])
+            assert len(uploads) == 2
 
 
 @pytest.mark.asyncio

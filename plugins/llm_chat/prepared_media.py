@@ -229,13 +229,16 @@ async def validate_media_delivery(session: Session, items: Sequence[PreparedMedi
     if requirements is None or not any(item.kind == "image" for item in items):
         return
     inputs = current_image_inputs()
-    if inputs is not None and requirements.intent.requires_provenance:
+    if inputs is not None:
         try:
-            await inputs.bind_media_requirements(session)
-            if "image" in requirements.missing_kinds and requirements.intent.requires_source_edit:
-                for item in items:
-                    if item.kind == "image" and item.provenance is not None and item.provenance.source_image_ref:
-                        await inputs.bind_media_requirements(session, edit_ref=item.provenance.source_image_ref)
+            if requirements.intent.requires_source_edit:
+                inputs.refresh_edit_target(session)
+            for item in items:
+                proof = item.provenance
+                if item.kind == "image" and proof is not None and proof.source_image_ref:
+                    source = await inputs.resolve(session, proof.source_image_ref, purpose="edit")
+                    if source.digest != proof.source_digest:
+                        raise DeliveryRejected("The prepared edit does not match its original pixels")
         except ImageInputError as exc:
             raise DeliveryRejected(str(exc)) from None
     if "image" in requirements.missing_kinds and any(
@@ -302,9 +305,11 @@ def list_prepared_media() -> list[dict[str, JSONType]]:
 
 def pending_requested_media(requirements: MediaDeliveryRequirements) -> list[dict[str, JSONType]]:
     missing = requirements.missing_kinds
+    edits = requirements.missing_edit_sources
     return [
         item.describe() for item in _state().entries.values()
         if item.kind in missing and (item.kind != "image" or requirements.accepts(item.provenance))
+        and (item.kind != "image" or not edits or requirements.edit_sources.get(item.image_ref) in edits)
     ]
 
 

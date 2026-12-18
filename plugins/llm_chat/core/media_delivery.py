@@ -204,7 +204,8 @@ class ImageProvenance:
 @dataclass(slots=True)
 class MediaDeliveryRequirements:
     intent: MediaIntent
-    required_source: tuple[str, str] | None = None
+    # Prepared output -> actual uploaded base. Neither a quote nor a candidate is an obligation.
+    edit_sources: dict[str, tuple[str, str]] = field(default_factory=dict)
     required_references: tuple[tuple[str, str], ...] = ()
     contextual_kind: MediaKind | None = None
     receipts: list[tuple[MediaKind, ImageProvenance | None]] = field(default_factory=list)
@@ -222,27 +223,40 @@ class MediaDeliveryRequirements:
             requested |= {self.contextual_kind}
         if not requested and self.intent.media_requested:
             requested = frozenset({"image"})
-        return requested.difference(
+        missing = requested.difference(
             kind for kind, provenance in self.receipts if kind != "image" or self.accepts(provenance)
         )
 
-    def bind_source(self, image_ref: str, digest: str) -> None:
-        """Bind an explicitly selected source to its actual immutable pixels."""
-        self.required_source = (image_ref, digest)
+        if self.intent.requires_source_edit and self.edit_sources and self.missing_edit_sources:
+            return missing | {"image"}
+        return missing
+
+    @property
+    def missing_edit_sources(self) -> set[tuple[str, str]]:
+        pending = set(self.edit_sources.values())
+        for kind, proof in self.receipts:
+            if kind == "image" and proof is not None and proof.source_image_ref and self.accepts(proof):
+                pending.discard((proof.source_image_ref, proof.source_digest))
+        return pending
+
+    def record_edit(self, output_ref: str, proof: ImageProvenance) -> None:
+        """Track distinct edits only once prepared; an intermediate need not be sent too."""
+        if not self.intent.requires_source_edit or not proof.source_image_ref:
+            return
+        self.edit_sources.pop(proof.source_image_ref, None)
+        self.edit_sources[output_ref] = (proof.source_image_ref, proof.source_digest)
 
     def bind_references(self, images: Sequence[tuple[str, str]]) -> None:
         self.required_references = tuple(images)
 
     def accepts(self, provenance: ImageProvenance | None) -> bool:
-        if not self.intent.requires_provenance and self.required_source is None and not self.required_references:
+        if not self.intent.requires_provenance and not self.required_references:
             return True
         if provenance is None:
             return False
-        if self.intent.requires_source_edit and (provenance.kind != "edited" or not provenance.source_image_ref):
-            return False
-        if self.required_source is not None and (
-            provenance.source_image_ref, provenance.source_digest
-        ) != self.required_source:
+        if self.intent.requires_source_edit and (
+            provenance.kind != "edited" or not provenance.source_image_ref or not provenance.source_digest
+        ):
             return False
         if self.required_references and not set(self.required_references).issubset(
             zip(provenance.reference_image_refs, provenance.reference_digests)
@@ -292,6 +306,7 @@ _NEGATED_ACTION = re.compile(
 )
 _SOURCE_TARGET = re.compile(
     r"(?:这|那|原|源|上传|提供|刚才|群里|引用|回复|编辑|修复|修改).{0,12}(?:图|照片|头像)|头像|背景|底图|图中|图里|图片中|修图"
+    r"|照片|合照|人照|多张图|几张图|[一二两三四五六七八九十0-9]+张图"
     r"|\b(?:this|that|source|original|uploaded|quoted|replied-to|edit|retouch)\s+(?:an?\s+)?(?:image|picture|photo)"
     r"|\b(?:avatar|background)\b",
     re.IGNORECASE,
@@ -304,6 +319,8 @@ _EDIT_COMMAND = re.compile(
     rf"^(?:(?:请(?:你)?|帮我|给我|麻烦(?:你)?|能不能|可以|能否|你)\s*)*(?:把|将|给|在).{{0,100}}{_EDIT_ACTION}"
     rf"|^(?:(?:请(?:你)?|帮我|给我|麻烦(?:你)?|直接|你|能不能|可以|能否)\s*)*{_EDIT_ACTION}"
     rf"|^(?:这|那|原|引用|回复).{{0,8}}(?:图|照片).{{0,28}}{_EDIT_ACTION}"
+    r"|^(?:这|那|上面|刚才)?(?:[一二两三四五六七八九十几多0-9]+张|.{1,32}(?:照片|合照|人照|图片))"
+    rf"(?:图|照片|图片)?(?:都|各自|分别|一起|全都)\s*{_EDIT_ACTION}"
     r"|^(?:(?:please|can you|could you|would you)\s+)*(?:edit|replace|remove|erase|change|redraw|modify|retouch)\b",
     re.IGNORECASE,
 )

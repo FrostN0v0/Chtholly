@@ -132,7 +132,7 @@ def register_generate_image(
                 raise DeliveryError("image references require an active llm_chat generation")
             references = []
             if inputs is not None:
-                await inputs.bind_media_requirements(session)
+                await inputs.bind_generation_reference(session)
                 references = [await inputs.resolve(session, ref, purpose="reference") for ref in requested_refs]
                 if use_persona_reference:
                     references.append(await inputs.resolve_persona(session))

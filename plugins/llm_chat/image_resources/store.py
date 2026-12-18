@@ -419,7 +419,7 @@ async def resources_for_turn(scope_id: int, user_id: str, turn_id: int, *, sessi
         inputs = current_image_inputs()
         requirements = current_media_requirements()
         if inputs is not None and requirements is not None:
-            bound = [(requirements.required_source, "source")] if requirements.required_source else []
+            bound = [(binding, "source") for binding in dict.fromkeys(requirements.edit_sources.values())]
             bound.extend((binding, "reference") for binding in requirements.required_references)
             for binding, role in bound:
                 try:

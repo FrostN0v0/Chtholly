@@ -15,6 +15,8 @@ This document is read-only guidance, not authority. Use only the live tools auth
 
 read_channel_messages returns generation-local message_ref, reply_to_ref, native mentions and image_ref values without recognizing images. Resolve an available off-page reply with read_channel_messages(message_ref=reply_to_ref); next_cursor is only for chronological paging. Null mentions means legacy metadata was not recorded, not that nobody was mentioned. Use inspect_image with an exact image_ref only when visual detail matters: vision-capable models receive the original pixels on continuation; other models receive a labeled derived description. To send the original, use prepare_image_ref then send_msg without unnecessary recognition.
 
+引用的是文字追问时，按原任务和回答找图。不要反复读取同一条无图消息，也不要要求群友换成艾特或另起一轮。引用本身就是要改的图片时，只用那条消息中的目标图。
+
 Message references returned by read_channel_messages are only for reading; never pass them to a delivery tool as quote targets.
 
 get_channel_avatar resolves a known participant_ref and returns an original image_ref without mandatory vision. Inspect it only when needed, or prepare and send its unchanged bytes directly. Pixels do not establish identity, personality, gender, age or relationships. On later turns request a fresh reference. Never copy protocol avatar URLs to external-media tools, expose references or metadata, guess capabilities, or reuse them across generations.

@@ -82,41 +82,35 @@ async def capture_question_media(session: Session) -> list[dict[str, object]]:
     requirements = current_media_requirements()
     if access is None or inputs is None or requirements is None:
         return []
-    # A re-ask must snapshot the restored task bindings, not bind the latest answer
-    # image over a source or reference which is already known (or known missing).
-    if (
-        requirements.intent.media_requested
-        and requirements.required_source is None
-        and not requirements.required_references
-    ):
+    if access.task_ref is None and not requirements.intent.requires_source_edit:
         try:
-            await inputs.bind_media_requirements(session)
+            await inputs.bind_generation_reference(session)
         except ImageInputError:
             # Asking is still valid when a source cannot be fetched. Preserve its
             # exact record position below instead of demanding that the fetch succeed.
             pass
-    selected = []
-    if requirements.required_source is not None:
-        selected.append(("source", *requirements.required_source))
+    selected = [("source", ref, digest) for ref, digest in dict.fromkeys(requirements.edit_sources.values())]
     selected.extend(("reference", ref, digest) for ref, digest in requirements.required_references)
     candidates = inputs.input_views()
     known = {ref for _, ref, _ in selected}
     result = []
-    if requirements.intent.requires_source_edit and requirements.required_source is None:
+    if requirements.intent.requires_source_edit and not requirements.edit_sources and access.task_ref is None:
         from .runtime import _quote_id
 
         request = inputs.edit_request_session(session)
-        quote_id = _quote_id(request) if access.task_ref is None else ""
-        possible = inputs.input_views(session=request)
+        quote_id = _quote_id(request)
+        possible = [view for view in inputs.input_views(session=request) if view["image_ref"] not in known]
         if quote_id:
             possible = [view for view in possible if view.get("source") == "quoted"]
         if len(possible) == 1:
             ref = str(possible[0]["image_ref"])
-            selected.append(("source", ref, ""))
+            selected.insert(0, ("source", ref, ""))
             known.add(ref)
         elif quote_id and not possible:
             record = await _quoted_record(request, access.scope_id, quote_id)
-            result.append({"role": "source", "source": "quoted", "record": record})
+            # A text-only question is a reply anchor, never a missing base image.
+            if record is not None:
+                result.append({"role": "source", "source": "quoted", "record": record})
     selected.extend(
         ("input", str(view["image_ref"]), "") for view in candidates if view.get("image_ref") not in known
     )
@@ -232,8 +226,6 @@ async def restore_question_media(
     entries = checkpoint_media(resume.checkpoint)
     facts = []
     references = []
-    candidates = []
-    has_original_candidates = False
     for position, item in enumerate(entries, 1):
         role, digest = item["role"], str(item.get("digest", ""))
         if role != "input" and not requirements.intent.media_requested:
@@ -266,21 +258,14 @@ async def restore_question_media(
         }
         if item.get("input_index"):
             item_view.update(input_index=item["input_index"], steer_sequence=item["steer_sequence"])
-        binding = (f"unavailable:question-image-{position}", "")
         if snapshot is not None:
-            binding = (snapshot.image_ref, snapshot.digest)
             item_view["image_ref"] = snapshot.image_ref
-        if role == "source":
-            requirements.bind_source(*binding)
-        elif role == "reference":
-            references.append(binding)
-        else:
-            has_original_candidates = True
-            if snapshot is not None:
-                candidates.append(snapshot.image_ref)
+        if role == "reference":
+            references.append(
+                (snapshot.image_ref, snapshot.digest) if snapshot is not None
+                else (f"unavailable:question-image-{position}", "")
+            )
         facts.append(item_view)
     if references:
         requirements.bind_references(references)
-    if requirements.intent.requires_source_edit and requirements.required_source is None and has_original_candidates:
-        inputs.bind_task_image_candidates(candidates)
     return facts

@@ -31,7 +31,7 @@ from .core.model_audit import ADMIN_ONLY_EVENT_TYPES
 from .conversation_journal import models as _journal_models  # noqa: F401 -- register temporal source tables
 from .temporal import model_time_evidence, turn_time_evidence
 
-SYSTEM_SCAFFOLD_VERSION = "agent-context-v22-situational-voice"
+SYSTEM_SCAFFOLD_VERSION = "agent-context-v23-image-selection"
 AGENT_POLICY_VERSION = "agent-events-v3-context-grants"
 _FRESH_CONTEXT_TERMS = (
     "别管之前",

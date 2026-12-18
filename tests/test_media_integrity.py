@@ -2,32 +2,33 @@
 
 from __future__ import annotations
 
-import base64
-import json
 from io import BytesIO
-from types import SimpleNamespace
+import json
 import wave
+from types import SimpleNamespace
+import base64
 
-import pytest
-from arclet.entari import Audio, File, Image, MessageChain, Quote, Session, Text
-from arclet.entari.const import ITEM_SESSION
-from arclet.letoderea import Contexts
 from PIL import Image as PillowImage
+import pytest
 from satori import MessageObject
+from arclet.entari import File, Text, Audio, Image, Quote, Session, MessageChain
+from arclet.letoderea import Contexts
+from arclet.entari.const import ITEM_SESSION
+from native_chat_helpers import MODEL, response, tool_call, native_tools, install_provider
 
-from native_chat_helpers import MODEL, install_provider, native_tools, response, tool_call
-from plugins.llm_chat.channel_message_refs import ChannelMessageReferences, channel_message_scope
-from plugins.llm_chat.core.delivery import DeliveryError, DeliveryState, llm_chat_delivery_scope
-from plugins.llm_chat.core.media_delivery import build_media_intent, media_intent_scope
+from utils.turn_resolution_core import TurnResolution, turn_resolution_scope
 from plugins.llm_chat.generation import generate_chat_response
-from plugins.llm_chat.image_inputs import ImageInputs, image_inputs_scope
-from plugins.llm_chat.prepared_media import prepare_media, prepared_media_scope
-from plugins.llm_chat.tools._registration import register_tool
-from plugins.llm_chat.tools.edit_image import ImageEditToolContext, register_edit_image
-from plugins.llm_chat.tools.finish_turn import register_finish_turn
-from plugins.llm_chat.tools.read_channel_messages import register_read_channel_messages
-from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
 from plugins.llm_chat.web.policy import WebAccessLimits
+from plugins.llm_chat.image_inputs import ImageInputs, image_inputs_scope
+from plugins.llm_chat.core.delivery import DeliveryError, DeliveryState, llm_chat_delivery_scope
+from plugins.llm_chat.prepared_media import prepare_media, prepared_media_scope, pending_requested_media
+from plugins.llm_chat.tools.send_msg import SendMsgToolContext, register_send_msg
+from plugins.llm_chat.tools.edit_image import ImageEditToolContext, register_edit_image
+from plugins.llm_chat.tools.finish_turn import finish_turn, register_finish_turn
+from plugins.llm_chat.core.media_delivery import build_media_intent, media_intent_scope
+from plugins.llm_chat.tools._registration import register_tool
+from plugins.llm_chat.channel_message_refs import ChannelMessageReferences, channel_message_scope
+from plugins.llm_chat.tools.read_channel_messages import register_read_channel_messages
 
 pytest_plugins = ["native_chat_helpers"]
 
@@ -75,7 +76,7 @@ async def test_sparse_quote_edit_uses_only_exact_history_image(native_transport,
         return SimpleNamespace(data=[SimpleNamespace(b64_json=base64.b64encode(edited).decode("ascii"))])
 
     inputs = ImageInputs(attachment_root=tmp_path)
-    other_ref = inputs.register_bytes(session, source="direct", key="other", data=unrelated, index=1)
+    inputs.register_bytes(session, source="direct", key="other", data=unrelated, index=1)
     state = DeliveryState(clock=lambda: native_transport.clock.monotonic, sleep=native_transport.clock.sleep)
     try:
         async with native_tools() as dispatcher, prepared_media_scope():
@@ -89,14 +90,14 @@ async def test_sparse_quote_edit_uses_only_exact_history_image(native_transport,
                 media_intent_scope(build_media_intent(text, has_image_inputs=True)),
                 channel_message_scope(ChannelMessageReferences()),
             ):
-                with pytest.raises(DeliveryError, match="exact quoted message"):
-                    await edit(session, text, other_ref)
+                with pytest.raises(DeliveryError, match="Unknown image reference"):
+                    await edit(session, text, "target-native")
                 result = json.loads(await read(quoted=True, session=session))
                 assert quote_reads == ["target-native"]
                 if not quote_available:
                     assert result["messages"] == []
-                    with pytest.raises(DeliveryError, match="exact quoted message"):
-                        await edit(session, text, other_ref)
+                    with pytest.raises(DeliveryError, match="Unknown image reference"):
+                        await edit(session, text, "image_no_longer_readable")
                     assert source_reads == uploads == native_transport.network.wire == []
                     return
                 (image,) = result["messages"][0]["images"]
@@ -112,6 +113,55 @@ async def test_sparse_quote_edit_uses_only_exact_history_image(native_transport,
         (wire,) = native_transport.network.wire
         (image,) = MessageObject("sent", wire["content"]).message
         assert base64.b64decode(image.src.split(",", 1)[1]) == edited
+    finally:
+        await inputs.aclose()
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+async def test_two_authorized_edits_keep_independent_pixels_and_receipts(native_transport, tmp_path, quoted, batch):
+    text = "双人照和三人照都换成《海虎》画风"
+    content = MessageChain([Quote("question", content=[Text("改哪张？")]), Text(text)]) if quoted else text
+    session = native_transport.session(content=str(content))
+    inputs = ImageInputs(attachment_root=tmp_path)
+    first = inputs.register_bytes(session, source="channel", key="pair", data=_png("red"))
+    second = inputs.register_bytes(session, source="channel", key="trio", data=_png("blue"))
+    uploads = []
+    results = {_png("red"): _png("yellow"), _png("blue"): _png("green")}
+
+    async def edit_provider(**kwargs):
+        original, = kwargs["image"]
+        uploads.append(original)
+        return {"data": [{"b64_json": base64.b64encode(results[original]).decode()}]}
+
+    state = DeliveryState(clock=lambda: native_transport.clock.monotonic, sleep=native_transport.clock.sleep)
+    try:
+        async with native_tools() as dispatcher, prepared_media_scope():
+            edit = register_edit_image(dispatcher, ImageEditToolContext(
+                lambda _: MODEL, edit_provider, pytest.fail, 2.0, "auto", "png", 90,
+            )).callable_target
+            send = register_send_msg(dispatcher, SendMsgToolContext(_no_mention)).callable_target
+            with (
+                image_inputs_scope(inputs), llm_chat_delivery_scope(state), turn_resolution_scope(TurnResolution()),
+                media_intent_scope(build_media_intent(text)) as requirements,
+            ):
+                items = [await edit(session, text, ref) for ref in (first, second)]
+                assert uploads == [_png("red"), _png("blue")]
+                segments = [{"type": "media", "media_ref": item["media_ref"]} for item in items]
+                if batch:
+                    await send(session, segments)
+                else:
+                    await send(session, segments[:1])
+                    with pytest.raises(DeliveryError, match="provenance"):
+                        await finish_turn("delivered")
+                    assert [item["media_ref"] for item in pending_requested_media(requirements)] == [items[1]["media_ref"]]
+                    await send(session, segments[1:])
+                assert await finish_turn("delivered") == {"outcome": "delivered"}
+        assert [
+            base64.b64decode(element.src.split(",", 1)[1])
+            for payload in native_transport.network.wire
+            for element in MessageObject("sent", payload["content"]).message if isinstance(element, Image)
+        ] == [_png("yellow"), _png("green")]
     finally:
         await inputs.aclose()
 

@@ -69,9 +69,9 @@ def register_edit_image(
         """Edit an authorized source image and prepare its result without sending it.
 
         Select the exact source_image_ref, such as an incoming, forwarded, channel-history, avatar or web image.
-        For a reply-image edit, use the image of that exact quoted message, even when other images are visible.
-        If missing, read_channel_messages(quoted=true) first; never substitute another image. With no explicit
-        target, find the intended image in channel history before asking the user to send it again.
+        If editing a quoted picture, use that exact image; read_channel_messages(quoted=true) if necessary.
+        A quote of a text question continues the original task. Choose the requested source from task_image_recovery,
+        reacquired assets or authorized history. For independent edits call once per source and send each result.
         Its original pixels are always the first provider input. Subsequent images follow reference_image_refs order,
         with an optional persona image last. Explain each image's task-specific role in prompt: identity, style,
         composition, background, or another requested visual property. References are not limited to identity.
@@ -123,7 +123,7 @@ def register_edit_image(
             operation="edit",
         )
         try:
-            await inputs.bind_media_requirements(session, edit_ref=source_image_ref)
+            inputs.refresh_edit_target(session)
             source = await inputs.resolve(session, source_image_ref, purpose="edit")
             requested_refs = [] if reference_image_refs is None else reference_image_refs
             if not isinstance(requested_refs, list) or not all(isinstance(item, str) for item in requested_refs):
@@ -220,7 +220,7 @@ def register_edit_image(
             runtime.warn(f"edit_image failed: {type(exc).__name__}")
             raise DeliveryError("the configured image editing service is unavailable") from None
 
-        return await prepare_image_bytes(
+        prepared = await prepare_image_bytes(
             session,
             data,
             warn=runtime.warn,
@@ -231,6 +231,9 @@ def register_edit_image(
             collection_allowed=source.collection_allowed
             and all(reference.collection_allowed for reference in references),
         )
+        if requirements is not None:
+            requirements.record_edit(str(prepared["image_ref"]), provenance)
+        return prepared
 
     return register_tool(dispatcher, edit_image)
 
