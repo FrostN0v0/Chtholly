@@ -1,4 +1,4 @@
-"""Chat commands for persona selection and observable context-session lifecycle."""
+"""Channel-local model, persona and conversation commands."""
 
 from __future__ import annotations
 
@@ -11,10 +11,10 @@ from arclet.alconna import Args
 from arclet.letoderea import STOP
 from arclet.entari.filter import superusers
 from entari_plugin_database import get_session
-from entari_plugin_llm.config import get_model_config
 
 from .config import LLMChatConfig
 from .models import ChatScope
+from .chat_models import ChatModels
 from .personality import session_persona, persona_scope_lock, resolve_scope_persona, remember_session_persona
 from .tool_runtime import get_registered_tool_schemas
 from .channel_turns import cancel_resumed_participant_turns
@@ -44,17 +44,17 @@ _superuser_check = superusers().check
 
 
 async def _is_superuser(session: Session) -> bool:
-    return await _superuser_check(session) is not STOP
+    return current_agent_access() is None and await _superuser_check(session) is not STOP
 
 
 async def _baseline(scope: ChatScope, persona: ResolvedPersona):
+    async with get_session() as db, db.begin():
+        policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode)
     baseline = build_baseline_fingerprint(
-        model_name=get_model_config(config.chat.model, scope.channel_id).name,
+        model_name=ChatModels(config).name(policy.model_name),
         persona=persona.baseline_text,
         tool_schemas=get_registered_tool_schemas(),
     )
-    async with get_session() as db, db.begin():
-        policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode)
     return policy_baseline(baseline, policy.participation)
 
 
@@ -72,22 +72,108 @@ async def _existing_scope(session: Session) -> ChatScope | None:
         ).scalar_one_or_none()
 
 
-@command.on("llmchat participation {requested}", args={"requested": Args["requested?", str]})
+def _commands(*heads: str, argument: str = ""):
+    """Register each spelling with Entari's prefix matcher and plugin lifecycle."""
+    def register(handler):
+        for head in heads:
+            if argument:
+                command.on(f"{head} {{{argument}}}", args={argument: Args[f"{argument}?", str]})(handler)
+            else:
+                command.on(head)(handler)
+        return handler
+    return register
+
+
+@_commands("聊天帮助", "llmchat help")
+async def chat_help(session: Session) -> str:
+    """查看珂朵莉的聊天指令。"""
+    lines = ["/模型 · /角色 · /会话 · /会话详情", "我的提醒：/llmchat reminder list"]
+    if session.channel.type == ChannelType.TEXT:
+        lines.append("/群聊模式 · /llmchat knowledge")
+    if await _is_superuser(session):
+        lines.extend(("/模型 编号或别名 · /模型 默认", "/角色 角色名 · /新会话 · /续接会话 · /重置会话"))
+    return "\n".join(lines)
+
+
+async def _selected_model(scope: ChatScope | None) -> str:
+    if scope is None:
+        return ""
+    async with get_session() as db:
+        policy = await load_scope_policy(db, scope.id)
+    return policy.model_name if policy else ""
+
+
+@_commands("模型", "切换模型", "llmchat model", argument="requested")
+async def model_command(session: Session, requested: str = "") -> str:
+    """查看可用聊天模型，或按编号、别名、全名切换；默认恢复自动选择。"""
+    models = ChatModels(config)
+    scope = await _existing_scope(session)
+    requested = requested.strip()
+    if requested in {"", "列表", "list", "-l", "--list"}:
+        if not models.options:
+            return "还没有配置可用的聊天模型。"
+        selected = await _selected_model(scope)
+        current = models.effective(selected)
+        lines = []
+        if selected and selected not in models.options:
+            lines.append("原先指定的模型已移除，当前跟随默认。")
+        for index, model in enumerate(models.options.values(), 1):
+            tags = []
+            if model == current:
+                tags.append("当前" if selected in models.options else "当前 · 跟随默认")
+            if model == models.default and selected in models.options:
+                tags.append("默认")
+            suffix = f"［{'、'.join(tags)}］" if tags else ""
+            lines.append(f"{index}. {model.label}{suffix}")
+        if await _is_superuser(session):
+            lines.append("/模型 编号或别名 · /模型 默认")
+        return "\n".join(lines)
+    if not await _is_superuser(session):
+        return "权限不足：请由超级用户直接发送切换指令。"
+    reset = requested.casefold() in {"默认", "恢复默认", "default", "reset"}
+    model = models.default if reset else models.lookup(requested)
+    if model is None:
+        return "没有可用的默认聊天模型。" if reset else "没找到这个聊天模型。用 /模型 查看编号和别名。"
+    name = "" if reset else model.name
+    label = f"跟随默认（{model.label}）" if reset else model.label
+    if scope is None and reset:
+        return f"当前已是{label}。"
+    from .agent_runtime import initialize_agent_store
+
+    await initialize_agent_store()
+    if scope is None:
+        scope = await get_or_create_scope(await resolve_scope_identity(session))
+    async with persona_scope_lock(scope.id):
+        persona = await resolve_scope_persona(config, scope.id)
+        async with get_session() as db, db.begin():
+            policy = await ensure_scope_policy(db, scope, persona.key, default_mode=config.participation.default_mode)
+        if policy.model_name == name:
+            return f"当前已是{label}。"
+        await update_scope_policy(
+            scope.id, expected_revision=policy.revision, participation=policy.participation,
+            persona_key=policy.persona_key, model_name=name,
+        )
+    return f"已切换为 {label}，下轮生效。"
+
+
+@_commands("群聊模式", "llmchat participation", argument="requested")
 async def participation_command(session: Session, requested: str = "") -> str:
-    """Read or change how the bot can respond to new group messages."""
+    """查看或设置仅点名回应、连续对话、自然参与。"""
     if session.channel.type != ChannelType.TEXT:
         return "参与方式只用于群聊；私聊直接回应本人消息。"
     labels = PARTICIPATION_LABELS
+    modes = {title: key for key, title in labels.items()}
+    modes.update({"点名": "directed", "连续": "followup", "自然": "ambient"})
+    requested = modes.get(requested, requested)
     if not requested:
         scope = await _existing_scope(session)
         async with get_session() as db:
             policy = await load_scope_policy(db, scope.id) if scope else None
-        if policy is None:
-            return f"尚未设置；新群聊默认：{labels[config.participation.default_mode]}。"
-        return f"群聊参与方式：{labels[policy.participation]}。"
+        mode = policy.participation if policy else config.participation.default_mode
+        return f"群聊模式：{labels[mode]}\n/群聊模式 点名｜连续｜自然"
     if requested not in labels:
-        return "用法：/llmchat participation [directed|followup|ambient]"
-    if current_agent_access() is not None or not await _is_superuser(session):
+        return "用法：/群聊模式 点名｜连续｜自然"
+    if not await _is_superuser(session):
         return "权限不足：请由配置的超级用户直接发送设置指令。"
     from .agent_runtime import initialize_agent_store
 
@@ -117,9 +203,9 @@ async def _clean_session(scope: ChatScope, persona: ResolvedPersona, reason: str
     return created
 
 
-@command.on("llmchat new")
+@_commands("新会话", "llmchat new")
 async def new_session_command(session: Session) -> str:
-    """Start a clean topic while preserving factual profiles and long-term memory."""
+    """开启新话题，保留长期记忆。"""
     if not await _is_superuser(session):
         return "权限不足：仅配置的超级用户可切换群聊会话。"
     scope = await get_or_create_scope(await resolve_scope_identity(session))
@@ -130,9 +216,9 @@ async def new_session_command(session: Session) -> str:
     return f"已创建新会话（#{created.sequence}，{persona.name}），不会继承上一话题。"
 
 
-@command.on("llmchat handoff")
+@_commands("续接会话", "llmchat handoff")
 async def rollover_session_command(session: Session) -> str:
-    """Carry a structured handoff only if the captured session and persona remain current."""
+    """带着当前话题的交接摘要开启新会话。"""
     if not await _is_superuser(session):
         return "权限不足：仅配置的超级用户可切换群聊会话。"
     scope = await get_or_create_scope(await resolve_scope_identity(session))
@@ -147,7 +233,7 @@ async def rollover_session_command(session: Session) -> str:
     handoff = await generate_session_handoff(
         current,
         scope=scope,
-        model_name=config.chat.model,
+        model_name=baseline.model_name,
         timeout=config.context.handoff.timeout,
         source_max_chars=config.context.handoff.source_max_chars,
         output_max_chars=config.context.handoff.max_chars,
@@ -163,9 +249,9 @@ async def rollover_session_command(session: Session) -> str:
     return f"已续接新会话（#{created.sequence}，{persona.name}），结构化交接已保留。"
 
 
-@command.on("llmchat reset")
+@_commands("重置会话", "llmchat reset")
 async def hard_reset_session_command(session: Session) -> str:
-    """Seal prior sessions without deleting their audit events."""
+    """封存旧会话并重新开始。"""
     if not await _is_superuser(session):
         return "权限不足：仅配置的超级用户可重置群聊会话。"
     scope = await get_or_create_scope(await resolve_scope_identity(session))
@@ -181,9 +267,9 @@ async def hard_reset_session_command(session: Session) -> str:
     return f"已封存旧会话并创建全新会话（#{created.sequence}，{persona.name}）；审计事件未删除。"
 
 
-@command.on("llmchat persona {key}", args={"key": Args["key?", str]})
+@_commands("角色", "切换角色", "llmchat persona", argument="key")
 async def persona_command(session: Session, key: str = "") -> str:
-    """List configured personas or atomically select a persona and start a clean topic."""
+    """查看或切换当前角色。"""
     if not key:
         scope = await _existing_scope(session)
         selected = await resolve_scope_persona(config, scope.id) if scope else resolve_persona(config.persona)
@@ -196,16 +282,23 @@ async def persona_command(session: Session, key: str = "") -> str:
                 markers.append("默认")
             suffix = f"［{'、'.join(markers)}］" if markers else ""
             lines.append(f"{persona_key}：{definition.name}{suffix}")
-        lines.append("切换：/llmchat persona <角色键>（仅超级用户）")
+        if await _is_superuser(session):
+            lines.append("/角色 名称或角色键")
         return "\n".join(lines)
     if not await _is_superuser(session):
         return "权限不足：仅配置的超级用户可切换群聊角色。"
+    if key not in config.persona.personas:
+        matches = [k for k, definition in config.persona.personas.items() if definition.name == key]
+        if len(matches) > 1:
+            return "有同名角色，请用 /角色 查看并指定角色键。"
+        if matches:
+            key = matches[0]
     try:
         persona = resolve_persona(config.persona, key)
         if persona.reference_image and resolve_self_reference_image(persona.reference_image) is None:
             return "角色参考图当前不可用，未切换角色。请检查配置。"
     except ValueError:
-        return "角色键或配置无效，未切换角色。使用 /llmchat persona 查看可用角色。"
+        return "角色不存在或配置无效，用 /角色 查看可用角色。"
     scope = await _existing_scope(session)
     if scope is None and persona.key == config.persona.default_persona:
         return f"当前已使用角色 {persona.name}，无需创建新会话。"
@@ -229,17 +322,33 @@ def _count(value: object) -> str:
     return str(value) if isinstance(value, int) and not isinstance(value, bool) else "未知"
 
 
-@command.on("llmchat session")
-async def session_command(session: Session) -> str:
-    """Show recorded scope state without creating a scope, session, or model request."""
+@_commands("会话")
+async def current_session_command(session: Session) -> str:
+    """查看当前角色、下轮模型和话题。"""
     scope = await _existing_scope(session)
     if scope is None:
-        return f"当前没有活动会话\n当前角色：{resolve_persona(config.persona).name}"
+        return await session_command(session)
+    async with persona_scope_lock(scope.id):
+        persona = await resolve_scope_persona(config, scope.id)
+        model = ChatModels(config).effective(await _selected_model(scope))
+        current = await get_active_session(scope.id)
+    topic = f"会话 #{current.sequence} · {current.turn_count} 轮" if current else "当前没有活动会话"
+    return f"{topic}\n{persona.name} · {model.label if model else '没有可用的聊天模型'}"
+
+
+@_commands("会话详情", "llmchat session")
+async def session_command(session: Session) -> str:
+    """查看当前话题、角色、模型与用量。"""
+    scope = await _existing_scope(session)
+    choice = ChatModels(config).effective(await _selected_model(scope))
+    model_line = f"聊天模型：{choice.label if choice else '不可用'}"
+    if scope is None:
+        return f"当前没有活动会话\n当前角色：{resolve_persona(config.persona).name}\n{model_line}"
     async with persona_scope_lock(scope.id):
         selected = await resolve_scope_persona(config, scope.id)
         current = await get_active_session(scope.id)
         if current is None:
-            return f"当前没有活动会话\n当前角色：{selected.name}"
+            return f"当前没有活动会话\n当前角色：{selected.name}\n{model_line}"
         historic = await session_persona(current.id)
         usage = await session_usage(current.id)
         context = await session_context_summary(current.id)
@@ -248,7 +357,8 @@ async def session_command(session: Session) -> str:
         f"会话：#{current.sequence}",
         f"当前选择角色：{selected.name}",
         f"会话角色：{historic['name'] if historic else '未记录（历史会话）'}",
-        f"使用模型：{current.model_name or '未记录'}",
+        model_line,
+        *([f"会话原模型：{current.model_name}"] if choice and current.model_name != choice.name else []),
         f"状态：{statuses.get(current.status, '未知')}",
         f"对话轮数：{current.turn_count}",
         f"创建时间：{current.created_at.strftime('%Y-%m-%d %H:%M:%S')} UTC",

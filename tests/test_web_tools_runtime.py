@@ -4593,6 +4593,7 @@ async def test_native_reminder_resolve_survives_continuation_and_service_settlem
     from entari_plugin_database import Base
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+    from plugins.llm_chat.config import LLMChatConfig
     from plugins.llm_chat.models import AgentTurn, ReminderOccurrence
     from plugins.llm_chat.reminders import store, service as reminder_service
     from plugins.llm_chat.agent_context import AgentAccessContext, agent_access_scope
@@ -4628,7 +4629,7 @@ async def test_native_reminder_resolve_survives_continuation_and_service_settlem
         await connection.run_sync(Base.metadata.create_all)
     monkeypatch.setattr(store, "get_session", factory)
     monkeypatch.setattr(reminder_service, "migrate_turn_origin_columns", lambda: asyncio.sleep(0))
-    monkeypatch.setattr(reminder_service, "get_model_config", lambda *_: SimpleNamespace(name="test-model"))
+    monkeypatch.setattr("entari_plugin_llm.config._conf.models", [ScopedModel(name="test-model")])
     monkeypatch.setattr(reminder_service, "pin_main_model", lambda model: model)
     trace = ToolTraceRecorder()
     audit = AgentTurnRecorder()
@@ -4681,7 +4682,7 @@ async def test_native_reminder_resolve_survives_continuation_and_service_settlem
 
     monkeypatch.setattr(reminder_service, "prepare_scheduled_agent_turn", prepare)
     service = reminder_service.ReminderService(
-        SimpleNamespace(chat=SimpleNamespace(model="test-model")), accounts=lambda: [account], runner=runner
+        LLMChatConfig(chat={"model": "test-model"}), accounts=lambda: [account], runner=runner
     )
     try:
         task = await store.create_task(

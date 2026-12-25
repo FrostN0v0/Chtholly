@@ -26,3 +26,9 @@ class ScopeChannelKind(Base):
     __table_args__ = (CheckConstraint("kind IN ('text', 'direct')", name="ck_companion_scope_kind"),)
     scope_id: Mapped[int] = mapped_column(primary_key=True)
     kind: Mapped[str]
+
+
+class ScopeModelSelection(Base):
+    __tablename__ = "chat_scope_model_selections"
+    scope_id: Mapped[int] = mapped_column(primary_key=True)
+    model_name: Mapped[str]

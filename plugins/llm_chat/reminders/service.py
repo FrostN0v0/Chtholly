@@ -37,7 +37,7 @@ from .store import (
     try_claim_due,
     finalize_claim,
     get_occurrence,
-    get_task_guild_id,
+    reminder_channel_settings,
     get_agent_turn_ref,
     get_task_for_service,
     record_model_started,
@@ -52,6 +52,7 @@ from ..channel_turns import participant_turn_active
 from ..delivery_audit import delivery_audit_scope
 from ..group_delivery import group_delivery_scope
 from ..session_manager import migrate_turn_origin_columns
+from ..chat_models import chat_turn_config
 from ..agent_turn_setup import prepare_scheduled_agent_turn
 
 _LOGGER = log.wrapper("[llm_chat.reminders]")
@@ -330,7 +331,7 @@ class ReminderService(Service):
             else:
                 failure = "invalid_delivery_target"
                 return
-            guild_id = await get_task_guild_id(task.source_scope_id)
+            guild_id, selection = await reminder_channel_settings(task, channel.id)
             session = build_scheduled_session(account, task, channel, guild_id)
             if not await admission.enter_async_context(guardrail_turn(session)):
                 failure = "group_budget_or_queue"
@@ -359,6 +360,7 @@ class ReminderService(Service):
             ):
                 try:
                     try:
+                        turn_config = chat_turn_config(turn_config, selection)
                         model_name = pin_main_model(get_model_config(turn_config.chat.model, channel.id)).name
                     except Exception as exc:
                         _LOGGER.warning(f"reminder model resolution failed: {type(exc).__name__}")

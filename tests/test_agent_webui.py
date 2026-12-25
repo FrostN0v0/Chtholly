@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 import json
-from types import SimpleNamespace
 from pathlib import Path
 from datetime import UTC, datetime, timedelta
 
@@ -126,7 +125,9 @@ async def test_agent_sessions_api_exposes_timeline_context_payload_and_safe_rese
         await connection.run_sync(Base.metadata.create_all)
     for module in (agent_admin, agent_events, session_manager, session_inspection, personality):
         monkeypatch.setattr(module, "get_session", session_factory)
-    monkeypatch.setattr(agent_admin, "get_model_config", lambda *_args: SimpleNamespace(name="test-model"))
+    from entari_plugin_llm.config import _conf, ScopedModel
+
+    monkeypatch.setattr(_conf, "models", [ScopedModel(name="test-model")])
     await initialize_product_store("chtholly", session_factory=session_factory)
 
     baseline = BaselineFingerprint("test-model", "persona", "system", "tools", "policy")

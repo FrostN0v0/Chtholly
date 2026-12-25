@@ -14,11 +14,11 @@ from dataclasses import field, dataclass
 from sqlalchemy import JSON, case, func, select, type_coerce
 from sqlalchemy.orm import defer, load_only
 from entari_plugin_database import get_session
-from entari_plugin_llm.config import get_model_config
 from entari_plugin_llm.exception import ModelNotFoundError
 
 from . import channel_turns
 from .config import LLMChatConfig
+from .chat_models import ChatModels
 from .models import (
     AgentTurn,
     ChatScope,
@@ -131,14 +131,15 @@ class AgentAdminService:
             raise AgentAdminError("Invalid navigation cursor", code="invalid_cursor") from None
 
     async def _baseline(self, scope: ChatScope, persona: ResolvedPersona):
-        model_name = get_model_config(self.config.chat.model, scope.channel_id).name
-        baseline = build_baseline_fingerprint(
-            model_name=model_name,
-            persona=persona.baseline_text,
-            tool_schemas=self.tool_schemas,
-        )
         async with get_session() as db, db.begin():
             policy = await ensure_scope_policy(db, scope, persona.key, default_mode=self.config.participation.default_mode)
+        try:
+            model_name = ChatModels(self.config).name(policy.model_name)
+        except ModelNotFoundError as exc:
+            raise AgentAdminError("没有可用的聊天模型", code="invalid_model") from exc
+        baseline = build_baseline_fingerprint(
+            model_name=model_name, persona=persona.baseline_text, tool_schemas=self.tool_schemas,
+        )
         return policy_baseline(baseline, policy.participation)
 
     async def list_scopes(self, limit: int = 40, *, cursor: str = "", search: str = "") -> dict[str, object]:
@@ -285,14 +286,16 @@ class AgentAdminService:
                         raise AgentAdminError("范围策略尚未完成迁移，不能修改", code="policy_unavailable", status=409)
             revision = policy.revision if policy else 0
             participation = policy.participation if policy else self.config.participation.default_mode
+            models = ChatModels(self.config)
+            selected = policy.model_name if policy else ""
+            effective = models.effective(selected)
+            model = effective.name if effective else None
+            choices = [{"name": entry.name, "label": entry.label} for entry in models.options.values()]
+            default = models.default.name if models.default else None
             fingerprint = sha256(json.dumps([
                 scope.scope_ref, revision, participation, persona.baseline_text,
-                selection.persona_key if selection else None,
+                selection.persona_key if selection else None, selected, choices, default,
             ], ensure_ascii=False).encode()).hexdigest()[:24]
-            try:
-                model = get_model_config(self.config.chat.model, scope.channel_id).name
-            except (ValueError, ModelNotFoundError):
-                model = None
             return {
                 "scope_ref": scope.scope_ref, "persona_key": persona.key,
                 "persona_inherited": selection is None, "participation": participation,
@@ -301,6 +304,7 @@ class AgentAdminService:
                 "etag": f'"{scope.scope_ref}:{revision}:{fingerprint}"',
                 "personas": [{"key": key, "name": definition.name} for key, definition in self.config.persona.personas.items()],
                 "model": model,
+                "model_override": selected, "model_default": default, "model_options": choices,
                 "fast_requested": requests_fast_tier(model),
             }
 
@@ -329,7 +333,7 @@ class AgentAdminService:
         return {"status": decision.status, "rule": decision.rule, "retry_after_seconds": decision.retry_after_seconds}
 
     async def update_scope_settings(self, scope_ref: str, payload: dict[str, object], *, etag: str) -> dict[str, object]:
-        if set(payload) - {"persona_key", "participation"} or "participation" not in payload:
+        if set(payload) - {"persona_key", "participation", "model_override"} or "participation" not in payload:
             raise AgentAdminError("设置字段无效", code="invalid_settings")
         if not isinstance(payload["participation"], str) or payload["participation"] not in PARTICIPATION_LABELS:
             raise AgentAdminError("参与方式无效", code="invalid_settings")
@@ -341,6 +345,14 @@ class AgentAdminService:
             before = await self.scope_settings(scope_ref)
             if etag != before["etag"]:
                 raise AgentAdminError("频道设置已被其他操作修改，请重新读取后保存", code="settings_conflict", status=409)
+            model_name = payload.get("model_override", before["model_override"])
+            if not isinstance(model_name, str):
+                raise AgentAdminError("请选择可用的聊天模型", code="invalid_model")
+            models = ChatModels(self.config)
+            if "model_override" in payload and (
+                model_name not in models.options if model_name else models.default is None
+            ):
+                raise AgentAdminError("请选择可用的聊天模型", code="invalid_model")
             persona = resolve_persona(self.config.persona, payload["persona_key"] if explicit else before["persona_key"])
             persona_changed = persona.key != before["persona_key"]
             if persona_changed and persona.reference_image and resolve_self_reference_image(persona.reference_image) is None:
@@ -349,7 +361,7 @@ class AgentAdminService:
             if persona_changed:
                 try:
                     baseline = build_baseline_fingerprint(
-                        model_name=get_model_config(self.config.chat.model, scope.channel_id).name,
+                        model_name=models.name(model_name),
                         persona=persona.baseline_text, tool_schemas=self.tool_schemas,
                     )
                 except (ValueError, ModelNotFoundError) as exc:
@@ -360,6 +372,7 @@ class AgentAdminService:
                 policy = await update_scope_policy(
                     scope.id, expected_revision=before["revision"], participation=payload["participation"],
                     persona_key=persona.key,
+                    model_name=model_name if "model_override" in payload else None,
                     explicit_persona=explicit, session_factory=get_session,
                 )
             except ScopePolicyConflict as exc:
@@ -991,6 +1004,7 @@ class AgentAdminService:
             if not carry_handoff:
                 await invalidate_scope_participation(scope.id, session_factory=get_session)
             persona = await resolve_scope_persona(self.config, scope.id)
+            baseline = await self._baseline(scope, persona)
             handoff = "{}"
             reason = "webui_new"
             if carry_handoff:
@@ -998,7 +1012,7 @@ class AgentAdminService:
                 handoff = await generate_session_handoff(
                     context_session,
                     scope=scope,
-                    model_name=self.config.chat.model,
+                    model_name=baseline.model_name,
                     timeout=self.config.context.handoff.timeout,
                     source_max_chars=self.config.context.handoff.source_max_chars,
                     output_max_chars=self.config.context.handoff.max_chars,
@@ -1006,7 +1020,7 @@ class AgentAdminService:
             created = await rollover_session(
                 scope,
                 context_session,
-                await self._baseline(scope, persona),
+                baseline,
                 reason=reason,
                 handoff_json=handoff,
                 carry_handoff=carry_handoff,

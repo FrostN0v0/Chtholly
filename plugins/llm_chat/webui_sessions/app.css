@@ -388,7 +388,9 @@ pre { margin: 0; }
 #scope-settings > .scope-settings-status:not(:empty) { margin-top: 6px; }
 #scope-settings > .scope-trigger-probe { margin-top: 12px; }
 .scope-settings-fields, .scope-probe-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr)); gap: 8px 12px; }
+.scope-settings-fields { grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); }
 .scope-setting { align-content: start; color: var(--muted); }
+.scope-setting-model { grid-column: 1 / -1; }
 .scope-setting :is(select, input, textarea) { width: 100%; min-width: 0; color: var(--text); }
 .scope-setting textarea { min-height: 64px; resize: vertical; font: inherit; padding: 7px 10px; border: 1px solid var(--ui-border-strong); border-radius: 8px; background: var(--surface); }
 .scope-setting textarea:focus-visible { outline: 2px solid var(--ui-focus); outline-offset: 2px; }

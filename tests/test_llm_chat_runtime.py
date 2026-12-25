@@ -57,6 +57,7 @@ def native_generation_model(monkeypatch):
         name="test-model", provider="openai-compatible", vision=True,
         api_key="synthetic-not-a-credential", base_url="https://provider.invalid/v1", extra={},
     )
+    monkeypatch.setattr("entari_plugin_llm.config._conf.models", [model])
     monkeypatch.setattr("utils.llm_model_core.snapshot.get_model_config", lambda *_args, **_kwargs: model)
 
 from plugins.llm_chat import (

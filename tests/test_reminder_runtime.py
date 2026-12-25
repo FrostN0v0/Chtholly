@@ -96,8 +96,10 @@ async def task(**overrides):
 
 @pytest.fixture
 def fake_generation(monkeypatch):
+    from entari_plugin_llm.config import _conf, ScopedModel
+
     calls = []
-    monkeypatch.setattr(runtime, "get_model_config", lambda *_: SimpleNamespace(name="stub-model"))
+    monkeypatch.setattr(_conf, "models", [ScopedModel(name="stub-model", alias="default")])
     monkeypatch.setattr(runtime, "pin_main_model", lambda model: model)
 
     async def turn_ref(turn_id):

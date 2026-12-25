@@ -28,6 +28,7 @@ async def _is_operator(session: Session) -> bool:
 from utils.llm_model_core.snapshot import pin_main_model, main_model_scope
 
 from .config import LLMChatConfig
+from .chat_models import chat_turn_config
 from .identity import resolve_chat_identity, resolve_mentioned_participants
 from .steering import SteeringState, current_steering
 from .generation import generate_chat_response
@@ -209,11 +210,25 @@ async def _run_chat(
         await reaction.finish("failed")
         return BLOCK
 
+    from .questions.runtime import current_question_resume
     try:
+        if admission is not None:
+            selection = admission.policy.model_name
+        else:
+            from .db import session as read_session
+            from .scope_policy_store import load_scope_policy
+
+            resume = current_question_resume()
+            async with read_session() as db:
+                policy = await load_scope_policy(db, resume.scope_id) if resume is not None else None
+            selection = policy.model_name if policy else ""
+        active_config = chat_turn_config(config, selection)
         model_name = pin_main_model(get_model_config(active_config.chat.model, channel_id)).name
     except ModelNotFoundError as exc:
-        _LOGGER.warning(f"channel model resolve failed, using global default: {summarize_exception(exc)}")
-        model_name = None
+        _LOGGER.warning(f"channel model resolve failed: {summarize_exception(exc)}")
+        await send_with_delivery(session, "没有可用的聊天模型，请用 /模型 查看。", None)
+        await reaction.finish("failed")
+        return BLOCK
     supports_image_input = chat_accepts_image(
         active_config.operations, model_name, channel_id, has_image_inputs=has_images,
         legacy_supports_images=model_supports_image_input(model_name),
@@ -286,7 +301,6 @@ async def _run_chat(
         member_admission=admission,
     )
     inputs.commit_input_audit()
-    from .questions.runtime import current_question_resume
     from .participant_exchanges import begin_exchange, settle_exchange
 
     try:

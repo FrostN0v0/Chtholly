@@ -53,6 +53,16 @@ class ModelRoute:
                 self.index += 1
 
 
+def chat_compatible(name: str) -> bool:
+    catalog = model_cost.get(name, {})
+    mode = catalog.get("mode")
+    return (
+        (not mode or mode in {"chat", "responses"})
+        and catalog.get("supports_function_calling") is not False
+        and not name.rsplit("/", 1)[-1].lower().startswith(("gpt-image-", "text-embedding-", "dall-e-"))
+    )
+
+
 def model_route(
     task: ModelTask,
     preferred: str | None,
@@ -87,10 +97,10 @@ def model_route(
             model = resolve_model_snapshot(name, channel_id)
         else:
             raise ModelNotFoundError(f"llm_chat operations.routes.{task} refers to an unregistered model")
-        catalog = model_cost.get(model.name, {})
-        if (mode := catalog.get("mode")) and mode not in {"chat", "responses"}:
-            continue
-        if tool_task and catalog.get("supports_function_calling") is False:
+        if tool_task:
+            if not chat_compatible(model.name):
+                continue
+        elif (mode := model_cost.get(model.name, {}).get("mode")) and mode not in {"chat", "responses"}:
             continue
         if not image_input or supports_vision(model):
             matched.setdefault(model.name, model)

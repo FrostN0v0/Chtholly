@@ -1449,6 +1449,55 @@ async def test_scope_settings_are_read_only_on_get_and_require_origin_and_cas(ac
         assert (await client.get(path)).status_code == 409
 
 
+async def test_model_settings_use_channel_identity_and_do_not_revoke_followup(activity_db, monkeypatch):
+    from entari_plugin_llm.config import _conf, ScopedModel
+
+    from plugins.llm_chat.chat_models import chat_turn_config
+    from plugins.llm_chat.operations.routing import model_route
+    from plugins.llm_chat.scope_policy_store import ensure_scope_policy, load_scope_policy
+
+    primary = ScopedModel(name="openai/gpt-6.3-astra", alias="astra", vision=True, api_key="private-test-value")
+    alternate = ScopedModel(name="second-model", alias="second", vision=True)
+    image = ScopedModel(name="gpt-image-2.6", alias="image")
+    monkeypatch.setattr(_conf, "models", [image, alternate, primary])
+    factory, service = activity_db
+    service.config.operations.routes = {"chat": ["astra", "second"], "vision_chat": ["astra"], "memory": ["astra"]}
+    service.config.chat.model = "second"
+    async with factory.begin() as db:
+        scope = await _scope(db)
+        other = await _scope(db, account="other")
+        original = await ensure_scope_policy(db, scope, "chtholly")
+    before = await service.scope_settings(scope.scope_ref)
+    assert before["model"] == primary.name and before["fast_requested"]
+    assert [entry["name"] for entry in before["model_options"]] == [alternate.name, primary.name]
+    assert "private-test-value" not in json.dumps(before)
+    payload = {"participation": "followup"}
+    for value in (False, None, image.name, "bad", "second"):
+        with pytest.raises(AgentAdminError) as failed:
+            await service.update_scope_settings(scope.scope_ref, {**payload, "model_override": value}, etag=before["etag"])
+        assert failed.value.code == "invalid_model"
+    changed = await service.update_scope_settings(
+        scope.scope_ref, {**payload, "model_override": alternate.name}, etag=before["etag"],
+    )
+    assert changed["model"] == alternate.name and not changed["fast_requested"]
+    assert (await service.scope_settings(other.scope_ref))["model"] == primary.name
+    async with factory() as db:
+        selected = await load_scope_policy(db, scope.id)
+        assert selected == original and selected.model_name == alternate.name
+    with pytest.raises(AgentAdminError) as conflict:
+        await service.update_scope_settings(scope.scope_ref, payload, etag=before["etag"])
+    assert conflict.value.status == 409
+    pinned = chat_turn_config(service.config, selected.model_name)
+    assert pinned.operations.routes["memory"] == ["astra"]
+    assert model_route("vision_chat", None, settings=pinned.operations, image_input=True).model.name == alternate.name
+    cleared = await service.update_scope_settings(
+        scope.scope_ref, {**payload, "model_override": ""}, etag=changed["etag"],
+    )
+    assert cleared["model"] == primary.name and not cleared["model_override"]
+    assert service.config.operations.routes["chat"] == ["astra", "second"]
+    assert model_route("chat", None, settings=pinned.operations).model.name == alternate.name
+
+
 @pytest.mark.asyncio
 async def test_life_free_reviews_use_stable_session_keys_and_committed_reference_changes(activity_db):
     factory, service = activity_db

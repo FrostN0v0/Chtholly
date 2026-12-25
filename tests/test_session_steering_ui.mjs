@@ -1845,7 +1845,10 @@ test("scope settings preserve inheritance, require CAS, and keep conflicts visib
   const target = new ui.Element("section"); ui.document.body.append(target);
   const owner = { scope_ref: "scope" }, calls = [];
   const original = { persona_key: "alpha", persona_inherited: true, personas: [{ key: "alpha", name: "Alpha" }], participation: "followup", etag: '"revision:1"', channel_kind: "text" };
-  Object.assign(original, { model: "openai/gpt-6.3-astra", fast_requested: true });
+  Object.assign(original, {
+    model_override: "", model_default: "openai/gpt-6.3-astra",
+    model_options: [{ name: "openai/gpt-6.3-astra", label: "astra · openai/gpt-6.3-astra · Fast" }],
+  });
   let conflict = false, saved = 0;
   const editor = ui.settings.create({ ...ui.panel.hooks, async request(path, options = {}) {
     calls.push({ path, options });
@@ -1873,10 +1876,36 @@ test("scope settings preserve inheritance, require CAS, and keep conflicts visib
   assert.equal(target.querySelectorAll("button").find((item) => item.textContent === "保存频道设置").disabled, true);
 });
 
+test("scope model control selects the canonical name and can restore the automatic route", async () => {
+  const ui = page(); const target = new ui.Element("section"); ui.document.body.append(target);
+  const changes = [];
+  const item = {
+    persona_key: "alpha", personas: [{ key: "alpha", name: "Alpha" }], channel_kind: "direct",
+    participation: "directed", model_override: "", model_default: "main", etag: '"first"',
+    model_options: [{ name: "main", label: "main" }, { name: "other", label: "second · other" }],
+  };
+  const editor = ui.settings.create({ ...ui.panel.hooks, async request(path, options = {}) {
+    if (options.method) {
+      const body = JSON.parse(options.body); changes.push(body);
+      return { item: { ...item, model_override: body.model_override } };
+    }
+    return { item };
+  }, saved() {} });
+  await editor.open(target, { scope_ref: "direct" });
+  for (const value of ["other", ""]) {
+    target.querySelectorAll("select")[1].value = value;
+    await click(target.querySelectorAll("button").find(button => button.textContent === "保存频道设置"));
+    assert.equal(target.querySelectorAll("select")[1].value, value);
+  }
+  assert.deepEqual(changes, [{ participation: "directed", model_override: "other" }, { participation: "directed", model_override: "" }]);
+});
+
 test("late scope settings reads and writes cannot replace the newly selected scope", async () => {
   const ui = page(); const target = new ui.Element("section"); ui.document.body.append(target);
   let finishRead, finishWrite, saved = 0;
-  const item = (key) => ({ persona_key: key, personas: [{ key, name: key }], participation: "followup", etag: '"v1"', channel_kind: key === "new" ? "direct" : "text" });
+  const item = (key) => ({ persona_key: key, personas: [{ key, name: key }], participation: "followup",
+    model_override: "", model_default: key, model_options: [{ name: key, label: key }],
+    etag: '"v1"', channel_kind: key === "new" ? "direct" : "text" });
   const editor = ui.settings.create({ ...ui.panel.hooks, request(path, options = {}) {
     if (path.includes("/slow/")) return new Promise((resolve) => { finishRead = resolve; });
     if (options.method === "PUT") return new Promise((resolve) => { finishWrite = resolve; });
@@ -1890,7 +1919,8 @@ test("late scope settings reads and writes cannot replace the newly selected sco
   await editor.open(target, { scope_ref: "new" });
   finishWrite({ item: item("old") }); await flush();
   assert.equal(target.querySelector("select").value, "new");
-  assert.equal(target.querySelectorAll("select").length, 1);
+  assert.equal(target.querySelectorAll("select").length, 2);
+  assert.match(target.querySelectorAll("select")[1].textContent, /跟随默认 · new/);
   assert.equal(saved, 0);
   assert.doesNotMatch(target.textContent, /频道设置已保存/);
 });

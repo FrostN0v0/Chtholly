@@ -460,14 +460,20 @@ async def bind_turn_ref(claim: ReminderClaim, turn_ref: str) -> bool:
         return result.rowcount == 1
 
 
-async def get_task_guild_id(source_scope_id: int | None) -> str:
-    if source_scope_id is None:
-        return ""
+async def reminder_channel_settings(task: ReminderTask, channel_id: str) -> tuple[str, str]:
+    """The guild belongs to the source; the model belongs to the delivery channel."""
     from ..models import ChatScope
+    from ..scope_policy_models import ScopeModelSelection
 
     async with get_session() as db:
-        scope = await db.get(ChatScope, source_scope_id)
-        return str(scope.guild_id or "") if scope is not None else ""
+        source = await db.get(ChatScope, task.source_scope_id) if task.source_scope_id is not None else None
+        model = await db.scalar(
+            select(ScopeModelSelection.model_name)
+            .join(ChatScope, ChatScope.id == ScopeModelSelection.scope_id)
+            .where(ChatScope.platform == task.platform, ChatScope.account_id == task.account_id,
+                   ChatScope.channel_id == channel_id)
+        )
+        return (source.guild_id or "" if source else ""), model or ""
 
 
 async def get_task(

@@ -213,6 +213,37 @@ def test_config_audit_is_durable_before_mutation_and_never_records_secret_values
     assert list(audit_root.glob("*.json")) == [entry_path]
 
 
+def test_removed_channel_model_does_not_rebind_to_alias_or_native_session(monkeypatch):
+    from entari_plugin_llm.config import _conf
+
+    from plugins.llm_chat.config import LLMChatConfig
+    from plugins.llm_chat.chat_models import ChatModels, chat_turn_config
+    from plugins.llm_chat.operations.routing import model_route
+
+    config = LLMChatConfig()
+    config.media.images.generation.model = "images"
+    monkeypatch.setattr(_conf, "models", [
+        ScopedModel(name="image-engine", alias="images"),
+        ScopedModel(name="first-chat", alias="first"),
+        ScopedModel(name="second-chat", alias="removed"),
+    ])
+    def no_native_state(*_args):
+        raise AssertionError("must not read native LLM session defaults")
+
+    monkeypatch.setattr("entari_plugin_llm.config.get_default_model", no_native_state)
+    assert ChatModels(config).lookup("1").name == "first-chat"
+    assert chat_turn_config(config, "removed").chat.model == "first-chat"
+    assert chat_turn_config(config, "second-chat").chat.model == "second-chat"
+    assert config.chat.model is None and config.operations.routes == {}
+    config.operations.routes = {"chat": ["$current", "first"]}
+    config.chat.model = "removed"
+    automatic = chat_turn_config(config, "")
+    assert automatic.chat.model == "second-chat"
+    assert model_route("chat", automatic.chat.model, settings=automatic.operations).model.name == "second-chat"
+    fixed = chat_turn_config(config, "first-chat")
+    assert model_route("chat", fixed.chat.model, settings=fixed.operations).model.name == "first-chat"
+
+
 def test_saved_model_routes_require_registered_names_or_aliases():
     routes = {"chat": ["$current", "main", "native-model"]}
     config = {"plugins": {

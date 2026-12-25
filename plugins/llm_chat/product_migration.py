@@ -13,13 +13,13 @@ from .models import MigrationState
 from .memory.models import OWNED_TABLES as MEMORY_TABLES
 from .memory.migration import migrate_memory_evidence
 from .db import transaction
-from .scope_policy_models import ScopeChannelKind, ScopePolicy
+from .scope_policy_models import ScopePolicy, ScopeChannelKind, ScopeModelSelection
 from .legacy_evidence_schema import migrate_evidence_identity
 from .scope_policy_migration import migrate_scope_policies
 from .participant_exchanges import initialize_exchanges
 
 MIGRATION_KEY = "product_domains_v2"
-_TABLES = (*MEMORY_TABLES, ScopePolicy.__table__, ScopeChannelKind.__table__)
+_TABLES = (*MEMORY_TABLES, ScopePolicy.__table__, ScopeChannelKind.__table__, ScopeModelSelection.__table__)
 
 
 async def migrate_product_state(db: AsyncSession, *, now: datetime, default_persona: str) -> bool:

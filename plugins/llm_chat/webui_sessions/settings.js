@@ -21,7 +21,7 @@
 
   function create({ node, button, request, saved }) {
     let version = 0, scope = null, target = null, current = null, busy = false;
-    let persona, participation, message, save, reload;
+    let persona, participation, model, message, save, reload;
     function cancel() { ++version; scope = null; busy = false; current = null; }
     function triggerProbe() {
       const panel = node("details", "scope-trigger-probe");
@@ -76,7 +76,7 @@
     }
     function render(item) {
       current = item;
-      const heading = node("h3", "", "角色与回应");
+      const heading = node("h3", "", "聊天设置");
       const fields = node("div", "scope-settings-fields");
       persona = node("select");
       for (const { key, name } of item.personas) persona.append(option(node, key, `${name}（${key}）`));
@@ -98,14 +98,28 @@
         const supplement = node("p", "muted", "处理中可以直接补充，不必重复点名。连续对话和自然参与模式下，引用群友正在处理的原消息可共同补充。");
         help.append(explanations, supplement); target.append(help);
       }
+      model = node("select");
+      const choices = item.model_options;
+      const defaultModel = choices.find(entry => entry.name === item.model_default);
+      const automatic = option(node, "", defaultModel ? `跟随默认 · ${defaultModel.label}` : "未配置默认模型");
+      automatic.disabled = !defaultModel;
+      model.append(automatic);
+      for (const entry of choices) model.append(option(node, entry.name, entry.label));
+      if (item.model_override && !choices.some(entry => entry.name === item.model_override)) {
+        const stale = option(node, item.model_override, `原模型已移除 · 当前使用 ${item.model || "无"}`);
+        stale.disabled = true;
+        model.append(stale);
+      }
+      model.value = item.model_override;
+      model.disabled = !choices.length;
+      fields.append(field(node, "聊天模型", model, "scope-setting scope-setting-model"));
 
       message = node("p", "scope-settings-status muted"); message.setAttribute("role", "status");
       save = button("保存频道设置", submit, "primary");
       reload = button("重新读取", () => open(target, scope));
       const actions = node("div", "actions");
       actions.append(save, reload);
-      const tier = item.fast_requested ? " · Fast（优先请求）" : "";
-      target.append(node("p", "muted", item.model ? `当前模型：${item.model}${tier}` : "当前模型不可用"), actions, message);
+      target.append(actions, message);
       if (item.channel_kind === "text") target.append(triggerProbe());
     }
     async function open(element, selected) {
@@ -126,6 +140,7 @@
       const generation = version, owner = scope, before = current;
       const payload = { participation: participation?.value ?? before.participation };
       if (persona.value !== before.persona_key) payload.persona_key = persona.value;
+      if (model.value !== before.model_override) payload.model_override = model.value;
       const previousSave = save;
       const saveWasFocused = document.activeElement === previousSave;
       const shouldRestoreFocus = () => saveWasFocused && (document.activeElement === previousSave || document.activeElement === document.body);

@@ -85,12 +85,13 @@ async def main(phase: str) -> None:
                 "base_url": "https://provider.invalid/v1",
                 "models": [
                     {"name": f"{name}-question-probe", "alias": name, "provider": "openai-compatible"}
-                    for name in ("dialogue", "evaluation")
+                    for name in ("dialogue", "evaluation", "alternate")
                 ],
             },
             "llm_chat": {
                 "$filter": "channel.type is public",
                 "chat": {"model": "dialogue", "questions": {"enabled": True, "expiry_hours": 24}},
+                "operations": {"routes": {"chat": ["dialogue"], "vision_chat": ["dialogue"]}},
                 "memory": {"extraction": {"model": "evaluation"}, "enabled": False},
                 "media": {"images": {"tagging": {"enabled": False}}},
                 "web": {"enabled": False},
@@ -124,7 +125,8 @@ async def main(phase: str) -> None:
                     }
                 ),
             )
-        assert model == "dialogue-question-probe", model
+        expected_model = "alternate" if operation in {"addressed_exchange", "member_followup"} else "dialogue"
+        assert model == expected_model + "-question-probe", (operation, model)
         first_content = payload["messages"][0].get("content", "")
         if isinstance(first_content, str) and first_content.startswith("Classify whether the real member"):
             assert operation == "resume_group", (operation, payload)
@@ -316,6 +318,10 @@ async def main(phase: str) -> None:
             )
             return scope
 
+        async def chat_command(text, user="alice", channel="exchange"):
+            source = Session(account, event(channel, user, "control-" + text, text))
+            return await execute(text, source)
+
         if phase == "prepare":
             async def must_stay_silent(channel, user, message):
                 before = len(provider_wire.requests), len(attempts)
@@ -331,6 +337,21 @@ async def main(phase: str) -> None:
             assert "自然参与" in await participation("alice", "ambient")
             assert "连续对话" in await participation("alice", "followup")
             assert "用法" in await participation("alice", "outreach")
+            assert "/模型" in await chat_command("聊天帮助")
+            listing = await chat_command("模型")
+            assert "3. alternate" in listing and "当前 · 跟随默认" in listing
+            assert "synthetic-question-probe-key" not in listing and "provider.invalid" not in listing
+            assert "当前 · 跟随默认" in await chat_command("llmchat model")
+            assert "连续对话" in await chat_command("群聊模式 连续")
+            assert "权限不足" in await chat_command("模型 3", user="peer")
+            assert "没找到" in await chat_command("模型 99")
+            assert "alternate-question-probe" in await chat_command("切换模型 3")
+            assert "当前已是" in await chat_command("llmchat model alternate")
+            assert "当前已是" in await chat_command("模型 alternate-question-probe")
+            assert "alternate-question-probe" in await chat_command("会话")
+            assert "dialogue-question-probe" in await chat_command("会话", channel="group")
+            assert "Alpha" in await chat_command("角色 Alpha")
+            assert not provider_wire.requests, "Inspecting or choosing a model started a model call"
             operation = "addressed_exchange"
             await publish(event("exchange", "alice", "hello", "Can you help?", directed=True))
             assert "REPLIED_addressed_exchange" in receipts[-1]["content"]
@@ -428,6 +449,9 @@ async def main(phase: str) -> None:
         else:
             state = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             assert attempts == [], "Startup replayed transport while questions were waiting"
+            assert "alternate-question-probe" in await chat_command("会话")
+            assert "dialogue-question-probe" in await chat_command("模型 默认")
+            assert "dialogue-question-probe" in await chat_command("会话详情")
             assert receipts == [], "Startup replayed delivery while questions were waiting"
             for mode in MODES:
                 saved = await question_for(mode)

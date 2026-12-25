@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, replace
+from dataclasses import field, replace, dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 
 from .db import session, transaction
 from .models import ChatScope, MigrationState, ScopePersonaSelection
-from .scope_policy_models import ScopeChannelKind, ScopePolicy
+from .scope_policy_models import ScopePolicy, ScopeChannelKind, ScopeModelSelection
 from .scope_policy_migration import MIGRATION_KEY
 
 if TYPE_CHECKING:
@@ -26,6 +26,8 @@ class ScopePolicySnapshot:
     participation: str
     revision: int
     persona_key: str
+    # Changing the next model must not invalidate live Steer or follow-up rights.
+    model_name: str = field(default="", compare=False)
 
     @property
     def allows_followup(self) -> bool:
@@ -42,8 +44,8 @@ def policy_baseline(baseline: BaselineFingerprint, participation: str) -> Baseli
     return replace(baseline, policy_version=f"{baseline.policy_version}:participation:{participation}:v2")
 
 
-def _snapshot(row: ScopePolicy) -> ScopePolicySnapshot:
-    return ScopePolicySnapshot(row.scope_id, row.participation, row.revision, row.persona_key)
+def _snapshot(row: ScopePolicy, model_name: str = "") -> ScopePolicySnapshot:
+    return ScopePolicySnapshot(row.scope_id, row.participation, row.revision, row.persona_key, model_name)
 
 
 def _now(now):
@@ -52,8 +54,12 @@ def _now(now):
 
 
 async def load_scope_policy(db, scope_id: int) -> ScopePolicySnapshot | None:
-    row = await db.get(ScopePolicy, scope_id)
-    return _snapshot(row) if row is not None else None
+    row = (await db.execute(
+        select(ScopePolicy, ScopeModelSelection.model_name)
+        .outerjoin(ScopeModelSelection, ScopeModelSelection.scope_id == ScopePolicy.scope_id)
+        .where(ScopePolicy.scope_id == scope_id)
+    )).one_or_none()
+    return _snapshot(row[0], row[1] or "") if row else None
 
 
 async def ensure_scope_policy(db, scope, persona_key: str, *, default_mode: str = "followup", now=None) -> ScopePolicySnapshot:
@@ -92,14 +98,24 @@ async def invalidate_scope_participation(scope_id: int, *, session_factory=None)
 
 async def _update_scope_policy(scope_id: int, *, expected_revision: int, participation: str,
                               persona_key: str, now=None, session_factory=None,
-                              explicit_persona: bool = False) -> ScopePolicySnapshot:
+                              explicit_persona: bool = False, model_name: str | None = None) -> ScopePolicySnapshot:
     if participation not in PARTICIPATION_LABELS or not persona_key:
         raise ValueError("Invalid scope policy")
     async with transaction(session_factory) as db:
         row = await db.get(ScopePolicy, scope_id)
         if row is None or row.revision != expected_revision:
             raise ScopePolicyConflict("Scope policy revision changed")
-        current = _snapshot(row)
+        selected = await db.get(ScopeModelSelection, scope_id)
+        if model_name is not None:
+            if not model_name and selected is not None:
+                await db.delete(selected)
+            elif model_name and selected is None:
+                db.add(ScopeModelSelection(scope_id=scope_id, model_name=model_name))
+            elif selected is not None:
+                selected.model_name = model_name
+        else:
+            model_name = selected.model_name if selected else ""
+        current = _snapshot(row, model_name)
         selection_changed = False
         if explicit_persona:
             selection = await db.get(ScopePersonaSelection, scope_id)
@@ -119,17 +135,17 @@ async def _update_scope_policy(scope_id: int, *, expected_revision: int, partici
         if result.rowcount != 1:
             raise ScopePolicyConflict("Scope policy revision changed")
     await invalidate_scope_participation(scope_id, session_factory=session_factory)
-    return ScopePolicySnapshot(scope_id, participation, expected_revision + 1, persona_key)
+    return ScopePolicySnapshot(scope_id, participation, expected_revision + 1, persona_key, model_name)
 
 
 async def update_scope_policy(scope_id: int, *, expected_revision: int, participation: str,
                               persona_key: str, now=None, session_factory=None,
-                              explicit_persona: bool = False) -> ScopePolicySnapshot:
+                              explicit_persona: bool = False, model_name: str | None = None) -> ScopePolicySnapshot:
     from .personality import persona_scope_lock
     async with persona_scope_lock(scope_id):
         return await _update_scope_policy(scope_id, expected_revision=expected_revision,
             participation=participation, persona_key=persona_key,
-            now=now, session_factory=session_factory, explicit_persona=explicit_persona)
+            now=now, session_factory=session_factory, explicit_persona=explicit_persona, model_name=model_name)
 
 
 async def rebind_scope_persona(scope_id: int, persona_key: str, *, now=None, session_factory=None,

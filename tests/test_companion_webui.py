@@ -248,7 +248,7 @@ async def companion_webui(tmp_path, monkeypatch):
     def forbidden_model(*args, **kwargs):
         raise AssertionError("Read-only companion inspection must not resolve or call a current model")
 
-    monkeypatch.setattr(agent_admin, "get_model_config", forbidden_model)
+    monkeypatch.setattr(agent_admin, "ChatModels", forbidden_model)
     moment = datetime.now(UTC).replace(tzinfo=None)
     async with factory() as db, db.begin():
         scope = ChatScope(

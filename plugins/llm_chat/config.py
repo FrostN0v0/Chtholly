@@ -69,7 +69,7 @@ class QuestionSettings(ConfigSection):
 
 
 class ChatSettings(ConfigSection):
-    model: str | None = Field(default=None, title='主聊天模型', description='会话使用的模型别名；留空时使用 LLM 插件默认模型。', json_schema_extra={'x-model-reference': True})
+    model: str | None = Field(default=None, title='主聊天模型', description='未指定聊天路由时使用的模型名或别名；留空使用首个可聊天的模型。频道可用 /模型 单独选择。', json_schema_extra={'x-model-reference': True})
     request_timeout: float = Field(default=90.0, title='主模型请求超时', description='普通聊天模型单次请求的超时时间（秒）。')
     media_request_timeout: float = Field(default=300.0, title='媒体请求超时', description='用户明确请求媒体时，单次模型请求的超时时间（秒）。')
     questions: QuestionSettings = Field(default_factory=QuestionSettings, title='追问')
